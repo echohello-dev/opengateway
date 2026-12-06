@@ -87,9 +87,10 @@ class OpenAIProvider(BaseProvider):
             response.raise_for_status()
             async for line in response.aiter_lines():
                 line = line.strip()
-                if not line.startswith("data: "):
+                if not line.startswith("data:"):
                     continue
-                data_str = line[6:]
+                data_str = line[5:].removeprefix(" ")
                 if data_str == "[DONE]":
                     break
-                yield data_str
+                if data_str:
+                    yield data_str
