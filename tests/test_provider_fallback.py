@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 import pytest
 
-from opengateway.mojo_bridge import handle_chat
+from opengateway.mojo_bridge import handle_chat, handle_chat_stream
 from opengateway.mojo_bridge.auth import _hash_key
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
@@ -452,64 +452,45 @@ def _drain_stream(handle: Any) -> list[str]:
     raise AssertionError("stream never reached EOF")
 
 
-def test_stream_falls_back_before_first_frame(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("primary_frames", "expected_frame"),
+    [
+        pytest.param([], "frame-from-anthropic", id="before-first-frame"),
+        pytest.param(["frame-from-openai"], "frame-from-openai", id="after-first-frame"),
+    ],
+)
+def test_stream_falls_back_only_before_first_frame(
+    monkeypatch: pytest.MonkeyPatch, primary_frames: list[str], expected_frame: str
 ) -> None:
-    """Primary stream that errors before its first chunk triggers fallback."""
-    import asyncio
-
     _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
 
-    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
-    response = httpx.Response(503, request=request)
-    primary_exc = httpx.HTTPStatusError("down", request=request, response=response)
-
     import opengateway.providers.anthropic as anthropic_mod
     import opengateway.providers.openai as openai_mod
-    from opengateway.providers.base import BaseProvider, ChatResponse
+    from opengateway.providers.base import BaseProvider
 
     class _Boom(BaseProvider):
-        async def chat(self, request: Any) -> ChatResponse:  # pragma: no cover
-            raise NotImplementedError
-
         async def chat_stream(self, request: Any):
-            raise primary_exc
-            yield ""  # pragma: no cover
-
-        async def close(self) -> None:
-            return None
+            for frame in primary_frames:
+                yield frame
+            raise httpx.ReadTimeout("primary stopped sending frames")
 
     class _Ok(BaseProvider):
-        async def chat(self, request: Any) -> ChatResponse:  # pragma: no cover
-            raise NotImplementedError
-
         async def chat_stream(self, request: Any):
             yield "frame-from-anthropic"
-
-        async def close(self) -> None:
-            return None
 
     monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
     monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Ok)
 
-    import threading
-
-    cancel = threading.Event()
-    frames = []
-
-    async def collect() -> None:
-        async for frame in chat_stream_with_fallback(
-            body={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-            primary_module="opengateway.providers.openai",
-            fallback_module="opengateway.providers.anthropic",
-            cancel=cancel,
-        ):
-            frames.append(frame)
-
-    asyncio.run(collect())
-    assert frames == ["frame-from-anthropic"]
+    envelope = handle_chat_stream(
+        body={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        authorization="Bearer sk-root-good",
+        provider_module="opengateway.providers.openai",
+    )
+    assert envelope["status"] == 200
+    assert _drain_stream(envelope["handle"]) == [f"data: {expected_frame}\n\n", "data: [DONE]\n\n"]
 
 
 def test_stream_does_not_swallow_non_retryable_errors(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -159,7 +159,7 @@ class StreamHandle:
             self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
             logger.warning(
-                "streaming failed before any frame could be served",
+                "upstream streaming failure",
                 extra={
                     "primary": self._primary_module,
                     "fallback": self._fallback_module,
@@ -170,9 +170,7 @@ class StreamHandle:
             # We've already committed to a stream response, so we
             # can't switch to a JSON error envelope. Close the stream
             # cleanly with the canonical terminator and let the
-            # client surface the truncation. (Streaming providers
-            # that error after frames are already sent are handled the
-            # same way — see the catch-all in the helper.)
+            # client surface the truncation.
             if not self._cancel.is_set():
                 self._offer(_DONE_FRAME)
         except Exception:

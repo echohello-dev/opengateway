@@ -326,12 +326,14 @@ async def chat_stream_with_fallback(
     # ── Primary attempt ─────────────────────────────────────────────────
     primary = _instantiate_provider(primary_module, body)
     primary_failed: BaseException | None = None
+    primary_started = False
     try:
         request = _to_chat_request(body, stream=True)
         iterator = primary.chat_stream(request)
         first = await _anext_or_none(iterator)
         if first is None:
             return
+        primary_started = True
         yield first
         if cancel.is_set():
             return
@@ -341,7 +343,7 @@ async def chat_stream_with_fallback(
             yield chunk
         return
     except Exception as exc:
-        if not is_retryable_error(exc):
+        if primary_started or not is_retryable_error(exc):
             raise StreamFallbackError(exc, on_fallback=False) from exc
         primary_failed = exc
         logger.info(
