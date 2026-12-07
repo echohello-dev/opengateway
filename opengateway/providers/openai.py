@@ -58,9 +58,8 @@ class OpenAIProvider(BaseProvider):
     async def chat_stream(self, request: ChatRequest) -> AsyncGenerator[str, None]:
         """Send a streaming chat completion request to OpenAI.
 
-        Yields the raw ``data:`` payload of each upstream SSE frame
-        verbatim, so downstream clients see the exact
-        ``chat.completion.chunk`` envelope OpenAI emitted.
+        Yields one payload per upstream SSE event, joining consecutive
+        data fields with newlines as specified by SSE.
         """
         payload: dict[str, Any] = {
             "model": request.model,
@@ -85,12 +84,18 @@ class OpenAIProvider(BaseProvider):
             json=payload,
         ) as response:
             response.raise_for_status()
+            data_lines: list[str] = []
             async for line in response.aiter_lines():
-                line = line.strip()
-                if not line.startswith("data:"):
+                if line:
+                    field, _, value = line.partition(":")
+                    if field == "data":
+                        data_lines.append(value.removeprefix(" "))
                     continue
-                data_str = line[5:].removeprefix(" ")
-                if data_str == "[DONE]":
+
+                data = "\n".join(data_lines)
+                data_lines.clear()
+                stripped_data = data.strip()
+                if stripped_data == "[DONE]":
                     break
-                if data_str:
-                    yield data_str
+                if stripped_data:
+                    yield data

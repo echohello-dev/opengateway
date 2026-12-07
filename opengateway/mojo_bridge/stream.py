@@ -37,6 +37,7 @@ from opengateway.mojo_bridge.routing import (
     chat_stream_with_fallback,
     resolve_route,
 )
+from opengateway.sse import format_data_event
 
 logger = logging.getLogger("opengateway.mojo_bridge.stream")
 
@@ -155,7 +156,7 @@ class StreamHandle:
                 cancel=self._cancel,
             ):
                 total_tokens = _extract_total_tokens(chunk) or total_tokens
-                self._offer(f"data: {chunk}\n\n")
+                self._offer(format_data_event(chunk))
             self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
             logger.warning(
