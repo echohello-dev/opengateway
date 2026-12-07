@@ -84,6 +84,8 @@ class OpenAIProvider(BaseProvider):
             json=payload,
         ) as response:
             response.raise_for_status()
+            # SSE uses UTF-8 regardless of the charset and permits one leading BOM.
+            response.encoding = "utf-8-sig"
             data_lines: list[str] = []
             async for line in response.aiter_lines():
                 if line:
