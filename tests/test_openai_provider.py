@@ -1,6 +1,9 @@
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from opengateway.main import app
+from opengateway.mojo_bridge import handle_chat_stream
 from opengateway.providers.base import ChatRequest
 from opengateway.providers.openai import OpenAIProvider
 
@@ -29,3 +32,54 @@ async def test_chat_stream_accepts_optional_data_field_space(
         )
 
         assert [frame async for frame in provider.chat_stream(request)] == [chunk]
+
+
+@pytest.mark.parametrize("server", ["fastapi", "mojo-bridge"])
+@pytest.mark.parametrize(
+    "tail",
+    ["data: [DONE]\n\ndata: after done\n\n", "data: incomplete event\n"],
+    ids=["done", "incomplete"],
+)
+def test_chat_stream_preserves_multiline_event(
+    server: str, tail: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = (
+        "\r\n".join(
+            [
+                'data: {"choices":[',
+                ": keep-alive",
+                'data:{"delta":{"content":"hi"}}]}',
+                "",
+                "",
+            ]
+        )
+        + tail
+    )
+    expected_frame = 'data: {"choices":[\ndata: {"delta":{"content":"hi"}}]}\n\n'
+    done_frame = "data: [DONE]\n\n"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, text=stream, headers={"Content-Type": "text/event-stream"}
+        )
+    )
+    upstream_client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: upstream_client)
+    monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://upstream.test/v1")
+    body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+    auth = "Bearer sk-root-change-me"
+
+    if server == "fastapi":
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions", json=body, headers={"Authorization": auth}
+            )
+        assert response.status_code == 200
+        assert response.text == expected_frame + done_frame
+    else:
+        envelope = handle_chat_stream(body, auth, "opengateway.providers.openai")
+        assert envelope["status"] == 200
+        handle = envelope["handle"]
+        assert handle.next_chunk(2.0) == (0, expected_frame)
+        assert handle.next_chunk(2.0) == (0, done_frame)
+        assert handle.next_chunk(2.0) == (2, "")

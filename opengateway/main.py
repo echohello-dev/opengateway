@@ -11,6 +11,7 @@ from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
 from opengateway.providers.base import ChatRequest
 from opengateway.router import ProviderNotConfiguredError, Router
+from opengateway.sse import format_data_event
 
 
 class ChatCompletionRequest(BaseModel):
@@ -93,7 +94,7 @@ async def chat_completions(
 
         async def stream_generator() -> AsyncGenerator[str, None]:
             async for chunk in provider.chat_stream(chat_req):
-                yield f"data: {chunk}\n\n"
+                yield format_data_event(chunk)
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(
