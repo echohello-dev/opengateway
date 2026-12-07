@@ -164,8 +164,28 @@ def test_is_retryable_error_rejects_4xx_other_than_429() -> None:
 
 
 def test_is_retryable_error_classifies_connection_errors() -> None:
+    """Connection and timeout failures are retryable on httpx 0.28.
+
+    ``ConnectTimeout`` is not a ``ConnectError``. ``ReadError`` and
+    ``WriteError`` are not either. All three must still fall back.
+    """
     assert is_retryable_error(httpx.ConnectError("nope"))
+    assert is_retryable_error(httpx.ReadError("reset"))
+    assert is_retryable_error(httpx.WriteError("reset"))
+    assert is_retryable_error(httpx.ConnectTimeout("slow-connect"))
     assert is_retryable_error(httpx.ReadTimeout("slow"))
+    assert is_retryable_error(httpx.WriteTimeout("slow-write"))
+    assert is_retryable_error(httpx.PoolTimeout("pool"))
+    assert is_retryable_error(httpx.RemoteProtocolError("malformed"))
+    assert is_retryable_error(ConnectionError("reset"))
+
+
+def test_is_retryable_error_rejects_non_transient_transport_errors() -> None:
+    """Client-side and post-response transport errors do not fall back."""
+    assert is_retryable_error(httpx.CloseError("close")) is False
+    assert is_retryable_error(httpx.LocalProtocolError("client")) is False
+    assert is_retryable_error(httpx.DecodingError("decode")) is False
+    assert is_retryable_error(httpx.UnsupportedProtocol("ftp://example.com")) is False
 
 
 # ── chat_with_fallback (non-streaming) ─────────────────────────────────────
@@ -229,6 +249,61 @@ def test_chat_falls_back_on_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert used == "opengateway.providers.anthropic"
     assert "fallback-ok" in json.dumps(result)
+
+
+def test_chat_falls_back_on_connect_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connect timeout is retryable even though it is not a ConnectError."""
+    from opengateway.providers.base import BaseProvider, ChatResponse
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+
+    import opengateway.providers.anthropic as anthropic_mod
+    import opengateway.providers.openai as openai_mod
+
+    class _Timeout(BaseProvider):
+        async def chat(self, request: Any) -> Any:
+            raise httpx.ConnectTimeout("timed out")
+
+        async def chat_stream(self, request: Any):
+            if False:
+                yield ""
+
+        async def close(self) -> None:
+            return None
+
+    class _Ok(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            return ChatResponse(
+                id="chatcmpl-timeout-fb",
+                model=request.model,
+                content="fallback-after-timeout",
+                usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                finish_reason="stop",
+            )
+
+        async def chat_stream(self, request: Any):
+            if False:
+                yield ""
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Timeout)
+    monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Ok)
+
+    import asyncio
+
+    result, used = asyncio.run(
+        chat_with_fallback(
+            body={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            primary_module="opengateway.providers.openai",
+            fallback_module="opengateway.providers.anthropic",
+        )
+    )
+    assert used == "opengateway.providers.anthropic"
+    assert "fallback-after-timeout" in json.dumps(result)
 
 
 def test_chat_does_not_fall_back_on_400(monkeypatch: pytest.MonkeyPatch) -> None:
