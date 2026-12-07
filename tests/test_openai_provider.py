@@ -1,3 +1,5 @@
+from codecs import BOM_UTF8
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -36,30 +38,39 @@ async def test_chat_stream_accepts_optional_data_field_space(
 
 @pytest.mark.parametrize("server", ["fastapi", "mojo-bridge"])
 @pytest.mark.parametrize(
+    ("prefix", "content_type"),
+    [
+        (b"", "text/event-stream"),
+        (BOM_UTF8, "text/event-stream"),
+        (b"", "text/event-stream; charset=iso-8859-1"),
+    ],
+    ids=["utf8", "utf8-bom", "mismatched-charset"],
+)
+@pytest.mark.parametrize(
     "tail",
     ["data: [DONE]\n\ndata: after done\n\n", "data: incomplete event\n"],
     ids=["done", "incomplete"],
 )
 def test_chat_stream_preserves_multiline_event(
-    server: str, tail: str, monkeypatch: pytest.MonkeyPatch
+    server: str, prefix: bytes, content_type: str, tail: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stream = (
         "\r\n".join(
             [
                 'data: {"choices":[',
                 ": keep-alive",
-                'data:{"delta":{"content":"hi"}}]}',
+                'data:{"delta":{"content":"caf\u00e9"}}]}',
                 "",
                 "",
             ]
         )
         + tail
     )
-    expected_frame = 'data: {"choices":[\ndata: {"delta":{"content":"hi"}}]}\n\n'
+    expected_frame = 'data: {"choices":[\ndata: {"delta":{"content":"caf\u00e9"}}]}\n\n'
     done_frame = "data: [DONE]\n\n"
     transport = httpx.MockTransport(
         lambda request: httpx.Response(
-            200, text=stream, headers={"Content-Type": "text/event-stream"}
+            200, content=prefix + stream.encode("utf-8"), headers={"Content-Type": content_type}
         )
     )
     upstream_client = httpx.AsyncClient(transport=transport)
