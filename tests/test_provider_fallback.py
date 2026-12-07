@@ -531,3 +531,350 @@ def test_stream_does_not_swallow_non_retryable_errors(monkeypatch: pytest.Monkey
     with pytest.raises(StreamFallbackError) as ei:
         asyncio.run(collect())
     assert ei.value.on_fallback is False
+
+
+# ── FastAPI server parity (issue #61) ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "primary_error",
+    [
+        pytest.param(
+            httpx.HTTPStatusError(
+                "unavailable",
+                request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+                response=httpx.Response(503),
+            ),
+            id="http-503",
+        ),
+        pytest.param(
+            httpx.HTTPStatusError(
+                "rate-limited",
+                request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+                response=httpx.Response(429),
+            ),
+            id="http-429",
+        ),
+        pytest.param(httpx.ConnectError("connection refused"), id="connect-error"),
+    ],
+)
+def test_fastapi_chat_uses_fallback_on_retryable_error(
+    monkeypatch: pytest.MonkeyPatch, primary_error: Exception
+) -> None:
+    """FastAPI retries once on the configured fallback and closes both providers."""
+    from fastapi.testclient import TestClient
+
+    import opengateway.providers.anthropic as anthropic_mod
+    import opengateway.providers.openai as openai_mod
+    from opengateway.main import app
+    from opengateway.providers.base import BaseProvider, ChatResponse
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+
+    closed: list[str] = []
+
+    class _Boom(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            raise primary_error
+
+        async def close(self) -> None:
+            closed.append("primary")
+
+    class _Ok(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            return ChatResponse(
+                id="chatcmpl-fb",
+                model=request.model,
+                content="via-anthropic",
+                usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+                finish_reason="stop",
+            )
+
+        async def close(self) -> None:
+            closed.append("fallback")
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+    monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Ok)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer sk-root-good"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "via-anthropic"
+    assert closed == ["primary", "fallback"]
+
+
+def test_fastapi_chat_does_not_fall_back_on_400_and_returns_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-retryable upstream 4xx returns 502 without invoking the fallback."""
+    from fastapi.testclient import TestClient
+
+    import opengateway.providers.anthropic as anthropic_mod
+    import opengateway.providers.openai as openai_mod
+    from opengateway.main import app
+    from opengateway.providers.base import BaseProvider, ChatResponse
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+
+    fallback_calls = 0
+    bad_req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    primary_exc = httpx.HTTPStatusError(
+        "bad request", request=bad_req, response=httpx.Response(400, request=bad_req)
+    )
+
+    class _Boom(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            raise primary_exc
+
+        async def close(self) -> None:
+            return None
+
+    class _Ok(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return ChatResponse(
+                id="x", model=request.model, content="x", usage={}, finish_reason="stop"
+            )
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+    monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Ok)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer sk-root-good"},
+        )
+
+    assert response.status_code == 502
+    assert fallback_calls == 0
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "no-fallback-model"])
+def test_fastapi_chat_returns_502_when_upstream_exhausted(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """FastAPI maps exhausted primary (and fallback, when set) to 502, not 500."""
+    from fastapi.testclient import TestClient
+
+    import opengateway.providers.anthropic as anthropic_mod
+    import opengateway.providers.openai as openai_mod
+    from opengateway.main import app
+    from opengateway.providers.base import BaseProvider, ChatResponse
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+
+    class _Boom(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            raise httpx.ConnectError("upstream down")
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+    monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Boom)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer sk-root-good"},
+        )
+
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize(
+    ("primary_frames", "expected_frame", "expected_fallback_calls", "expected_closed"),
+    [
+        pytest.param(
+            [],
+            "frame-from-anthropic",
+            1,
+            ["primary", "fallback"],
+            id="before-first-frame",
+        ),
+        pytest.param(
+            ["frame-from-openai"],
+            "frame-from-openai",
+            0,
+            ["primary"],
+            id="after-first-frame",
+        ),
+    ],
+)
+def test_fastapi_stream_falls_back_only_before_first_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    primary_frames: list[str],
+    expected_frame: str,
+    expected_fallback_calls: int,
+    expected_closed: list[str],
+) -> None:
+    """FastAPI streams fall back before the first frame, never mid-stream."""
+    from fastapi.testclient import TestClient
+
+    import opengateway.providers.anthropic as anthropic_mod
+    import opengateway.providers.openai as openai_mod
+    from opengateway.main import app
+    from opengateway.providers.base import BaseProvider
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+
+    fallback_calls = 0
+    closed: list[str] = []
+
+    class _Boom(BaseProvider):
+        async def chat_stream(self, request: Any):
+            for frame in primary_frames:
+                yield frame
+            raise httpx.ReadTimeout("primary stopped sending frames")
+
+        async def close(self) -> None:
+            closed.append("primary")
+
+    class _Ok(BaseProvider):
+        async def chat_stream(self, request: Any):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            yield "frame-from-anthropic"
+
+        async def close(self) -> None:
+            closed.append("fallback")
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+    monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Ok)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+            headers={"Authorization": "Bearer sk-root-good"},
+        )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.text == f"data: {expected_frame}\n\ndata: [DONE]\n\n"
+    assert fallback_calls == expected_fallback_calls
+    assert closed == expected_closed
+
+
+def test_fastapi_stream_returns_502_on_non_retryable_pre_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-retryable failure before the first frame returns 502, not an empty 200 stream."""
+    from fastapi.testclient import TestClient
+
+    import opengateway.providers.anthropic as anthropic_mod
+    import opengateway.providers.openai as openai_mod
+    from opengateway.main import app
+    from opengateway.providers.base import BaseProvider
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+
+    fallback_calls = 0
+    bad_req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    primary_exc = httpx.HTTPStatusError(
+        "bad request", request=bad_req, response=httpx.Response(400, request=bad_req)
+    )
+
+    class _Boom(BaseProvider):
+        async def chat_stream(self, request: Any):
+            raise primary_exc
+            yield ""  # pragma: no cover
+
+        async def close(self) -> None:
+            return None
+
+    class _Ok(BaseProvider):
+        async def chat_stream(self, request: Any):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            yield "frame-from-anthropic"
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+    monkeypatch.setattr(anthropic_mod, "AnthropicProvider", _Ok)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+            headers={"Authorization": "Bearer sk-root-good"},
+        )
+
+    assert response.status_code == 502
+    assert fallback_calls == 0
+
+
+def test_fastapi_stream_returns_502_when_fallback_unconfigured_or_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When primary fails before the first frame and fallback has no key, return 502."""
+    from fastapi.testclient import TestClient
+
+    import opengateway.providers.openai as openai_mod
+    from opengateway.main import app
+    from opengateway.providers.base import BaseProvider
+
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    class _Boom(BaseProvider):
+        async def chat_stream(self, request: Any):
+            raise httpx.ConnectError("primary down")
+            yield ""  # pragma: no cover
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+            headers={"Authorization": "Bearer sk-root-good"},
+        )
+
+    assert response.status_code == 502
