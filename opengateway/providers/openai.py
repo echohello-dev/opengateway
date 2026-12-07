@@ -42,17 +42,27 @@ class OpenAIProvider(BaseProvider):
         data = response.json()
 
         choice = data["choices"][0]
+        message = choice.get("message") or {}
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else None
+        raw_tools = message.get("tool_calls")
+        tool_calls = (
+            raw_tools
+            if isinstance(raw_tools, list) and all(isinstance(item, dict) for item in raw_tools)
+            else None
+        )
         usage = data.get("usage", {})
         return ChatResponse(
             id=data.get("id", f"chatcmpl-{uuid.uuid4().hex[:8]}"),
             model=data.get("model", request.model),
-            content=choice["message"]["content"],
+            content=content,
             usage={
                 "prompt_tokens": usage.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0),
                 "total_tokens": usage.get("total_tokens", 0),
             },
             finish_reason=choice.get("finish_reason"),
+            tool_calls=tool_calls,
         )
 
     async def chat_stream(self, request: ChatRequest) -> AsyncGenerator[str, None]:

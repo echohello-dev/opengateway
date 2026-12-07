@@ -1,3 +1,4 @@
+import json
 from codecs import BOM_UTF8
 
 import httpx
@@ -5,9 +6,34 @@ import pytest
 from fastapi.testclient import TestClient
 
 from opengateway.main import app
-from opengateway.mojo_bridge import handle_chat_stream
+from opengateway.mojo_bridge import handle_chat, handle_chat_stream
 from opengateway.providers.base import ChatRequest
 from opengateway.providers.openai import OpenAIProvider
+
+_TOOL_CALL = {
+    "id": "call_melbourne",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city":"Melbourne"}'},
+}
+
+
+def _tool_call_upstream() -> dict[str, object]:
+    return {
+        "id": "chatcmpl-tools",
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [_TOOL_CALL],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+    }
 
 
 @pytest.mark.parametrize("space", [" ", ""], ids=["with-space", "without-space"])
@@ -94,3 +120,57 @@ def test_chat_stream_preserves_multiline_event(
         assert handle.next_chunk(2.0) == (0, expected_frame)
         assert handle.next_chunk(2.0) == (0, done_frame)
         assert handle.next_chunk(2.0) == (2, "")
+
+
+@pytest.mark.parametrize("server", ["fastapi", "mojo-bridge"])
+def test_chat_preserves_tool_calls(server: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A function-call completion keeps null content and the tool_calls array."""
+    upstream = _tool_call_upstream()
+    seen: list[httpx.Request] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=upstream)
+
+    transport = httpx.MockTransport(_respond)
+    upstream_client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: upstream_client)
+    monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://upstream.test/v1")
+    body = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "Weather in Melbourne?"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+    }
+    auth = "Bearer sk-root-change-me"
+
+    if server == "fastapi":
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions", json=body, headers={"Authorization": auth}
+            )
+        assert response.status_code == 200
+        payload = response.json()
+    else:
+        envelope = handle_chat(body, auth, "opengateway.providers.openai")
+        assert envelope["status"] == 200
+        payload = json.loads(envelope["body"])
+
+    message = payload["choices"][0]["message"]
+    assert message == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [_TOOL_CALL],
+    }
+    assert payload["choices"][0]["finish_reason"] == "tool_calls"
+    sent = json.loads(seen[0].content)
+    assert sent["tools"][0]["function"]["name"] == "get_weather"
+    assert sent["stream"] is False

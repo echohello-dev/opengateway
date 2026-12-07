@@ -30,20 +30,33 @@ class ChatResponse:
 
     id: str
     model: str
-    content: str
+    content: str | None
     usage: dict[str, int]
     finish_reason: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+    def openai_message(self) -> dict[str, Any]:
+        """Assistant message in the OpenAI chat completion shape.
+
+        ``content`` is null when the model returned tool calls instead of
+        text. ``tool_calls`` is omitted for ordinary text completions.
+        """
+        message: dict[str, Any] = {"role": "assistant", "content": self.content}
+        if self.tool_calls:
+            message["tool_calls"] = self.tool_calls
+        return message
 
     def model_dump_json(self) -> str:
-        return json.dumps(
-            {
-                "id": self.id,
-                "model": self.model,
-                "content": self.content,
-                "usage": self.usage,
-                "finish_reason": self.finish_reason,
-            }
-        )
+        payload: dict[str, Any] = {
+            "id": self.id,
+            "model": self.model,
+            "content": self.content,
+            "usage": self.usage,
+            "finish_reason": self.finish_reason,
+        }
+        if self.tool_calls:
+            payload["tool_calls"] = self.tool_calls
+        return json.dumps(payload)
 
 
 class BaseProvider:
