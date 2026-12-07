@@ -70,6 +70,37 @@ class TestRoutingErrors:
         assert "opengateway.providers.openai" in detail
 
 
+class TestRoutedModelWithoutPrefix:
+    def test_fastapi_serves_routed_model_without_prefix(self, client, monkeypatch):
+        """A ROUTES_JSON model that matches no legacy prefix is served.
+
+        The Mojo server used to reject this name before the bridge ran.
+        The dev server already resolved it via ``resolve_route``; this
+        locks that behaviour to the same model the Mojo handler now asks
+        ``resolve_provider_module`` about.
+        """
+        import json
+
+        from opengateway.config import get_settings
+        from tests.test_mojo_bridge import _register_fake_provider
+
+        monkeypatch.setenv(
+            "ROUTES_JSON",
+            json.dumps([{"model": "local-writer", "primary": "opengateway.providers.fake"}]),
+        )
+        get_settings.cache_clear()
+        _register_fake_provider(["routed"])
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "local-writer", "messages": [{"role": "user", "content": "hi"}]},
+            headers=ROOT,
+        )
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "routed"
+        assert response.json()["model"] == "local-writer"
+
+
 class TestProviderConfigFromSettings:
     def test_api_key_read_from_env_file_not_os_environ(self, tmp_path):
         """Regression test for #46: a ``.env`` file alone must configure

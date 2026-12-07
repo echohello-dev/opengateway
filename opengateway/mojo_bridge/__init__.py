@@ -17,6 +17,9 @@ Public surface (called from Mojo via ``Python.import_module``):
   ``handle_chat``.
 - ``health_check()``: static dict for the ``/health`` route.
 - ``authenticate_authorization(authorization)``: root-key validation.
+- ``resolve_provider_module(model)``: ``ROUTES_JSON`` then prefix table.
+  Empty string means the model is unknown. The Mojo handler calls this
+  before auth so a routed model that matches no legacy prefix is served.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from typing import Any
 
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
+from opengateway.mojo_bridge.routing import resolve_provider_module
 from opengateway.mojo_bridge.stream import start_streaming_chat
 
 __all__ = [
@@ -33,6 +37,7 @@ __all__ = [
     "handle_chat_stream",
     "health_check",
     "authenticate_authorization",
+    "resolve_provider_module",
     "AuthResult",
 ]
 

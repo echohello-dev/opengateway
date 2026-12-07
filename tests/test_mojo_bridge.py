@@ -17,6 +17,7 @@ from opengateway.mojo_bridge import (
     handle_chat,
     handle_chat_stream,
     health_check,
+    resolve_provider_module,
 )
 from opengateway.mojo_bridge.auth import _hash_key
 
@@ -538,6 +539,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         "handle_chat_stream",
         "health_check",
         "authenticate_authorization",
+        "resolve_provider_module",
         "AuthResult",
     }
     for name in expected:
@@ -562,6 +564,95 @@ def test_routing_rules_match_mojo_router(model: str, expected_module: str) -> No
     """The Python bridge must agree with opengateway/mojo/router.mojo."""
     actual = _route_model(model)
     assert actual == expected_module, f"model {model!r} should route to {expected_module}"
+
+
+def test_resolve_provider_module_prefers_routes_json_over_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ROUTES_JSON model with no legacy prefix must resolve, and an
+    unknown name must stay empty so Mojo can still return 400 before auth.
+    """
+    import json
+
+    monkeypatch.setenv(
+        "ROUTES_JSON",
+        json.dumps(
+            [
+                {"model": "local-writer", "primary": "openai"},
+                {"model": "gpt-4o", "primary": "anthropic"},
+            ]
+        ),
+    )
+    from opengateway.config import get_settings
+
+    get_settings.cache_clear()
+
+    assert resolve_provider_module("local-writer") == "opengateway.providers.openai"
+    assert resolve_provider_module("gpt-4o") == "opengateway.providers.anthropic"
+    assert resolve_provider_module("gpt-4o-mini") == "opengateway.providers.openai"
+    assert resolve_provider_module("totally-unknown-model") == ""
+    assert resolve_provider_module("") == ""
+
+
+def test_handle_chat_serves_routed_model_without_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The call Mojo makes after resolve_provider_module: pass the module
+    the bridge just resolved, including for a non-prefix model name.
+    """
+    import json
+
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv(
+        "ROUTES_JSON",
+        json.dumps([{"model": "local-writer", "primary": "opengateway.providers.fake"}]),
+    )
+    from opengateway.config import get_settings
+
+    get_settings.cache_clear()
+    _register_fake_provider(["routed"])
+
+    module = resolve_provider_module("local-writer")
+    envelope = handle_chat(
+        body={"model": "local-writer", "messages": [{"role": "user", "content": "hi"}]},
+        authorization="Bearer sk-root-good",
+        provider_module=module,
+    )
+    assert envelope["status"] == 200
+    body = json.loads(envelope["body"])
+    assert body["choices"][0]["message"]["content"] == "routed"
+    assert body["model"] == "local-writer"
+
+
+def test_handle_chat_stream_serves_routed_model_without_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv(
+        "ROUTES_JSON",
+        json.dumps([{"model": "local-writer", "primary": "opengateway.providers.fake"}]),
+    )
+    from opengateway.config import get_settings
+
+    get_settings.cache_clear()
+    _register_fake_provider(["routed"])
+
+    module = resolve_provider_module("local-writer")
+    envelope = handle_chat_stream(
+        body={
+            "model": "local-writer",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        },
+        authorization="Bearer sk-root-good",
+        provider_module=module,
+    )
+    assert envelope["status"] == 200
+    frames = _drain_stream(envelope["handle"])
+    assert frames[-1] == "data: [DONE]\n\n"
+    first = json.loads(frames[0].removeprefix("data: ").strip())
+    assert first["choices"][0]["delta"]["content"] == "routed"
+    assert first["model"] == "local-writer"
 
 
 def _route_model(model: str) -> str:
