@@ -227,6 +227,13 @@ def _provider_call_kwargs(provider_module: str, body: dict[str, Any]) -> tuple[s
     return api_key or "", resolve_provider_base_url(provider_module)
 
 
+async def _close_provider(provider: Any) -> None:
+    """Close ``provider`` when it defines an async ``close`` hook."""
+    close = getattr(provider, "close", None)
+    if close is not None:
+        await close()
+
+
 async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIEnvelope:
     """Run a single non-streaming provider call, mapping transient
     failures to ``_RetryableError`` so ``chat_with_fallback`` can pick them
@@ -259,7 +266,7 @@ async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIE
             ) from exc
         raise
     finally:
-        await provider.close()
+        await _close_provider(provider)
 
     return _to_openai_response(response)
 
@@ -341,17 +348,18 @@ async def chat_stream_with_fallback(
     primary = _instantiate_provider(primary_module, body)
     primary_failed: BaseException | None = None
     primary_started = False
+    primary_iter: AsyncGenerator[str, None] | None = None
     try:
         request = _to_chat_request(body, stream=True)
-        iterator = primary.chat_stream(request)
-        first = await _anext_or_none(iterator)
+        primary_iter = primary.chat_stream(request)
+        first = await _anext_or_none(primary_iter)
         if first is None:
             return
         primary_started = True
         yield first
         if cancel.is_set():
             return
-        async for chunk in iterator:
+        async for chunk in primary_iter:
             if cancel.is_set():
                 return
             yield chunk
@@ -366,7 +374,9 @@ async def chat_stream_with_fallback(
             exc_info=exc,
         )
     finally:
-        await primary.close()
+        if primary_iter is not None:
+            await primary_iter.aclose()
+        await _close_provider(primary)
 
     # ── Fallback attempt ───────────────────────────────────────────────
     if fallback_module is None or fallback_module == primary_module or primary_failed is None:
@@ -378,24 +388,31 @@ async def chat_stream_with_fallback(
         "retried streaming on fallback",
         extra={"primary": primary_module, "fallback": fallback_module},
     )
-    fallback = _instantiate_provider(fallback_module, body)
+    try:
+        fallback = _instantiate_provider(fallback_module, body)
+    except Exception as exc:
+        raise StreamFallbackError(exc, on_fallback=True) from primary_failed
+
+    fallback_iter: AsyncGenerator[str, None] | None = None
     try:
         request = _to_chat_request(body, stream=True)
-        iterator = fallback.chat_stream(request)
-        first = await _anext_or_none(iterator)
+        fallback_iter = fallback.chat_stream(request)
+        first = await _anext_or_none(fallback_iter)
         if first is None:
             return
         yield first
         if cancel.is_set():
             return
-        async for chunk in iterator:
+        async for chunk in fallback_iter:
             if cancel.is_set():
                 return
             yield chunk
     except Exception as exc:
         raise StreamFallbackError(exc, on_fallback=True) from primary_failed
     finally:
-        await fallback.close()
+        if fallback_iter is not None:
+            await fallback_iter.aclose()
+        await _close_provider(fallback)
 
 
 def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:

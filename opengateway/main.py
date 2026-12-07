@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import structlog
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
-from opengateway.providers.base import ChatRequest
+from opengateway.mojo_bridge.routing import (
+    StreamFallbackError,
+    _anext_or_none,
+    chat_stream_with_fallback,
+    chat_with_fallback,
+)
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
+
+logger = structlog.get_logger()
 
 
 class ChatCompletionRequest(BaseModel):
@@ -72,53 +81,86 @@ async def chat_completions(
         raise HTTPException(status_code=429, detail="Budget exceeded")
 
     try:
-        provider = router.select_provider(body.model)
+        modules = router.resolve_modules(body.model)
     except ProviderNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if provider is None:
+    if modules is None:
         raise HTTPException(status_code=400, detail=f"Unknown model: {body.model}")
 
-    chat_req = ChatRequest(
-        model=body.model,
-        messages=body.messages,
-        temperature=body.temperature,
-        max_tokens=body.max_tokens,
-        top_p=body.top_p,
-        stream=body.stream,
-        extra=body.model_dump(
-            exclude={"model", "messages", "temperature", "max_tokens", "top_p", "stream"}
-        ),
-    )
+    primary_module, fallback_module = modules
+    request_body = body.model_dump()
 
     if body.stream:
+        cancel = threading.Event()
+        stream = chat_stream_with_fallback(
+            request_body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+            cancel=cancel,
+        )
+        try:
+            first_chunk = await _anext_or_none(stream)
+        except (StreamFallbackError, RuntimeError) as exc:
+            await stream.aclose()
+            logger.warning(
+                "upstream_stream_failed_before_first_frame",
+                model=body.model,
+                primary=primary_module,
+                fallback=fallback_module,
+                error=str(exc),
+            )
+            raise HTTPException(status_code=502, detail="Upstream provider error") from exc
 
         async def stream_generator() -> AsyncGenerator[str, None]:
-            async for chunk in provider.chat_stream(chat_req):
-                yield format_data_event(chunk)
+            try:
+                if first_chunk is not None:
+                    yield format_data_event(first_chunk)
+                    async for chunk in stream:
+                        yield format_data_event(chunk)
+            except StreamFallbackError as exc:
+                logger.warning(
+                    "upstream_stream_failed_mid_stream",
+                    model=body.model,
+                    primary=primary_module,
+                    fallback=fallback_module,
+                    on_fallback=exc.on_fallback,
+                    error=str(exc.original),
+                )
+            finally:
+                cancel.set()
+                await stream.aclose()
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(
             stream_generator(),
             media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    response = await provider.chat(chat_req)
-    return JSONResponse(
-        content={
-            "id": response.id,
-            "object": "chat.completion",
-            "created": 0,
-            "model": response.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": response.openai_message(),
-                    "finish_reason": response.finish_reason,
-                }
-            ],
-            "usage": response.usage,
-        }
-    )
+    try:
+        envelope, used_module = await chat_with_fallback(
+            request_body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+        )
+    except RuntimeError as exc:
+        logger.warning(
+            "upstream_chat_failed",
+            model=body.model,
+            primary=primary_module,
+            fallback=fallback_module,
+            error=str(exc),
+        )
+        raise HTTPException(status_code=502, detail="Upstream provider error") from exc
+
+    if used_module != primary_module:
+        logger.info(
+            "chat_served_by_fallback",
+            model=body.model,
+            primary=primary_module,
+            fallback=used_module,
+        )
+    return JSONResponse(content=envelope)
 
 
 def cli() -> None:
