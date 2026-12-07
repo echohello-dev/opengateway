@@ -132,8 +132,12 @@ To add a new provider (Anthropic, Bedrock, Mistral, etc.):
 
 1. Add the API key to `Settings` in `opengateway/config.py`.
 2. Implement `BaseProvider` in `opengateway/providers/<name>.py`.
-3. Add a routing rule in `opengateway/mojo/main.mojo`'s `_select_provider_module`
-   **and** in the Python mirror at the bottom of `tests/test_mojo_bridge.py`.
+3. Add a prefix to `_PREFIX_TO_MODULE` in `opengateway/mojo_bridge/routing.py`,
+   and the same prefix in `opengateway/mojo/test_router.mojo` and
+   `tests/test_mojo_bridge.py`'s `_route_model`. Per-model overrides belong
+   in `ROUTES_JSON`, not in that prefix table. The Mojo handler resolves
+   the module through `bridge.resolve_provider_module` so a routed model
+   with no legacy prefix is served on both servers.
 4. Add an entry to the README provider matrix.
 
 The Python bridge dynamically imports the provider module by string

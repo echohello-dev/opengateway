@@ -65,6 +65,20 @@ _PREFIX_TO_MODULE = {
 }
 
 
+def resolve_provider_module(model: str) -> str:
+    """Return the provider module for ``model``, or ``""`` when nothing matches.
+
+    ``ROUTES_JSON`` wins over the legacy prefix table. The Mojo handler
+    calls this before authentication so a model that exists only in the
+    routing table is not rejected as unknown, and an unmatched name still
+    fails with ``400 unknown model`` before any provider call.
+    """
+    if not isinstance(model, str) or not model:
+        return ""
+    _rule, module = resolve_route(model)
+    return module
+
+
 def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | None, str]:
     """Return the ``RouteRule`` for ``model`` (or ``None``) and the
     provider module name to use.

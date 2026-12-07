@@ -111,19 +111,6 @@ def _string_to_bytes(s: String) raises -> List[UInt8]:
     return out^
 
 
-# ── Provider routing (mirror of opengateway.mojo.router) ──────────────────
-
-
-def _select_provider_module(model: String) -> String:
-    if model.startswith("gpt-") or model.startswith("openai/"):
-        return "opengateway.providers.openai"
-    if model.startswith("claude-") or model.startswith("anthropic/"):
-        return "opengateway.providers.anthropic"
-    if model.startswith("bedrock/") or model.startswith("amazon."):
-        return "opengateway.providers.bedrock"
-    return ""
-
-
 # ── Streaming chunk source ──────────────────────────────────────────────────
 
 
@@ -239,13 +226,16 @@ def chat_completions(req: Request) raises -> Response:
         )
 
     var model = String(py=payload["model"])
-    var provider_module = _select_provider_module(model)
+    var bridge = _import_bridge()
+    # Ask the bridge so ROUTES_JSON is applied before the prefix table.
+    # A routed model with no legacy prefix used to die here as
+    # "unknown model". An empty result is still rejected before auth,
+    # matching the missing-field checks above.
+    var provider_module = String(py=bridge.resolve_provider_module(model))
     if provider_module == "":
         return _json_error(
             400, "invalid_request_error", "unknown model: " + model
         )
-
-    var bridge = _import_bridge()
 
     if _wants_stream(payload):
         var stream_env = bridge.handle_chat_stream(
