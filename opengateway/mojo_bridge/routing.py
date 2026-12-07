@@ -9,10 +9,10 @@ between the streaming and non-streaming paths:
 2. ``estimate_request_cost_usd``: best-effort upper bound on what this
    request will cost upstream. Drives the per-key ``max_cost_usd`` cap.
 3. ``chat_with_fallback``: try the primary provider, and on a retryable
-   failure (5xx / 429 / connection error) try a configured fallback
-   provider exactly once. Streaming variant falls back only before the
-   first frame is queued (mid-stream fallback would violate the SSE
-   client contract).
+   failure (5xx / 429 / connection or timeout error) try a configured
+   fallback provider exactly once. Streaming variant falls back only
+   before the first frame is queued (mid-stream fallback would violate
+   the SSE client contract).
 """
 
 from __future__ import annotations
@@ -178,8 +178,15 @@ def is_retryable_error(exc: BaseException) -> bool:
 
     Covers the canonical transient set: 5xx upstream, 429 too-many-
     requests, and transport-level connection / timeout errors. 4xx
-    other than 429 (auth, validation, schema) are *not* retryable —
-    the request is broken, not the provider.
+    other than 429 (auth, validation, schema) are *not* retryable.
+    The request is broken, not the provider.
+
+    httpx 0.28 ``ConnectTimeout`` subclasses ``TimeoutException`` only,
+    not ``ConnectError``. ``ReadError`` and ``WriteError`` subclass
+    ``NetworkError``, not ``ConnectError``. Listing the bases (plus
+    those two network errors) matches the documented connection /
+    timeout contract. ``CloseError`` stays out: it can fire while
+    releasing a connection after the response was already received.
     """
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
@@ -188,9 +195,9 @@ def is_retryable_error(exc: BaseException) -> bool:
         exc,
         (
             httpx.ConnectError,
-            httpx.ReadTimeout,
-            httpx.WriteTimeout,
-            httpx.PoolTimeout,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.TimeoutException,
             httpx.RemoteProtocolError,
             ConnectionError,
         ),
