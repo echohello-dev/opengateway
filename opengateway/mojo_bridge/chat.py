@@ -186,7 +186,7 @@ def _to_openai_response(response: Any) -> dict[str, Any]:
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": response.content},
+                "message": response.openai_message(),
                 "finish_reason": response.finish_reason,
             }
         ],
