@@ -62,6 +62,10 @@ estimate = prompt_chars / 4 × input_price + max_tokens × output_price
 
 When `budget_used + estimate > max_cost_usd`, the request is rejected with `429 rate_limit_error` before any upstream call. Over-estimation is the right bias for a cap. The cap is independent from the token-denominated `max_budget` field (ADR-003 §166), so set both, set either, or set neither. The FastAPI dev server uses the same per-request estimate as the Mojo bridge and returns 429 before it resolves a provider, including when `stream` is true.
 
+## Token spend recording
+
+After a successful chat completion, both servers add `usage.total_tokens` to that virtual key's `budget_used`. A stream counts the latest usage object in the forwarded chunks. The bridge asks the upstream for one by setting `stream_options.include_usage`. Nothing is recorded when that object is missing, the total is zero, the caller is the root key, or the client disconnects before the stream finishes. A failure to write the total is logged and does not change the HTTP response. The FastAPI dev server calls the same helper as the Mojo bridge, including when `stream` is true.
+
 ## Per-key request rate
 
 `rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 and the message includes `rate limit`. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
