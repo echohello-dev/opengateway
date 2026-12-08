@@ -85,6 +85,16 @@ $ curl -s -X POST http://localhost:8080/v1/chat/completions \
 
 No API key? Run the bundled mock upstream and exercise the full path offline ([docs/configuration.md](docs/configuration.md)).
 
+### Workspace preview
+
+From the repository root, serve the workspace with Python.
+
+```bash
+python3 -m http.server 4173 --bind 127.0.0.1 --directory workspace
+```
+
+Open [the workspace preview](http://127.0.0.1:4173). The six navigation destinations and request traces use local sample data. The preview runs independently of the gateway and requires no API keys or JavaScript build step.
+
 ---
 
 ## Drop-in Replacement
