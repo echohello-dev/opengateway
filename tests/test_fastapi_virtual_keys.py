@@ -385,3 +385,126 @@ def test_root_key_has_no_dollar_cap(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert response.status_code == 503
     assert "no API key configured" in response.json()["detail"]
+
+
+class _FakeLimiter:
+    def __init__(self, allow: bool) -> None:
+        self._allow = allow
+        self.calls: list[tuple[str, int]] = []
+
+    def allow(self, key_id: str, rpm_limit: int) -> bool:
+        self.calls.append((key_id, rpm_limit))
+        return self._allow
+
+
+def _install_limiter(monkeypatch: pytest.MonkeyPatch, *, allow: bool) -> _FakeLimiter:
+    limiter = _FakeLimiter(allow)
+    monkeypatch.setattr("opengateway.mojo_bridge.ratelimit.get_limiter", lambda: limiter)
+    return limiter
+
+
+def test_fastapi_rpm_limit_rejects_before_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A denied RPM check is 429 and the provider is not called."""
+    _use_root(monkeypatch)
+    _set_priced_local(monkeypatch)
+    calls = _install_counting_provider()
+    limiter = _install_limiter(monkeypatch, allow=False)
+    store = _FakeStore({_hash_key(TENANT_KEY): _record(models=None, rpm_limit=2)})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+
+    response = _post(BODY, TENANT)
+
+    assert response.status_code == 429
+    detail = response.json()["detail"]
+    assert "rate limit exceeded" in detail
+    assert "2 rpm" in detail
+    assert limiter.calls == [("vk_test", 2)]
+    assert calls == {"chat": 0, "chat_stream": 0}
+
+
+def test_fastapi_stream_rpm_limit_rejects_before_sse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """stream: true still returns JSON 429, not an event stream."""
+    _use_root(monkeypatch)
+    _set_priced_local(monkeypatch)
+    calls = _install_counting_provider()
+    limiter = _install_limiter(monkeypatch, allow=False)
+    store = _FakeStore({_hash_key(TENANT_KEY): _record(models=None, rpm_limit=2)})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+
+    response = _post({**BODY, "stream": True}, TENANT)
+
+    assert response.status_code == 429
+    assert "rate limit exceeded" in response.json()["detail"]
+    assert "text/event-stream" not in response.headers.get("content-type", "")
+    assert limiter.calls == [("vk_test", 2)]
+    assert calls == {"chat": 0, "chat_stream": 0}
+
+
+def test_fastapi_rpm_limit_not_consulted_without_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No rpm_limit means the limiter is not asked, and the request proceeds."""
+    _use_root(monkeypatch)
+    _set_priced_local(monkeypatch)
+    calls = _install_counting_provider()
+    limiter = _install_limiter(monkeypatch, allow=False)
+    store = _FakeStore({_hash_key(TENANT_KEY): _record(models=None, rpm_limit=None)})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+
+    response = _post(BODY, TENANT)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "ok"
+    assert limiter.calls == []
+    assert calls["chat"] == 1
+
+
+def test_fastapi_rpm_limit_allows_request_under_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_root(monkeypatch)
+    _set_priced_local(monkeypatch)
+    calls = _install_counting_provider()
+    limiter = _install_limiter(monkeypatch, allow=True)
+    store = _FakeStore({_hash_key(TENANT_KEY): _record(models=None, rpm_limit=60)})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+
+    response = _post(BODY, TENANT)
+
+    assert response.status_code == 200
+    assert limiter.calls == [("vk_test", 60)]
+    assert calls["chat"] == 1
+
+
+def test_fastapi_rpm_limit_beats_missing_provider_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A limited key is 429 rather than 503 when the upstream key is unset."""
+    _use_root(monkeypatch)
+    limiter = _install_limiter(monkeypatch, allow=False)
+    store = _FakeStore({_hash_key(TENANT_KEY): _record(models=None, rpm_limit=2)})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+
+    response = _post(
+        {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        TENANT,
+    )
+
+    assert response.status_code == 429
+    assert "rate limit exceeded" in response.json()["detail"]
+    assert limiter.calls == [("vk_test", 2)]
+
+
+def test_root_key_skips_rpm_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The root key has no rpm_limit, so a denying limiter is not consulted."""
+    _use_root(monkeypatch)
+    limiter = _install_limiter(monkeypatch, allow=False)
+
+    response = _post(
+        {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        ROOT,
+    )
+
+    assert response.status_code == 503
+    assert "no API key configured" in response.json()["detail"]
+    assert limiter.calls == []

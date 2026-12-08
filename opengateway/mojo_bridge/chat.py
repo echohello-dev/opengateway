@@ -53,7 +53,7 @@ def chat_completion(
     _enforce_model_access(auth, body["model"])
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
-    _enforce_rate_limit(auth)
+    _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
     fallback_module = (
         _module_name_for(route.fallback) if route is not None and route.fallback else None
@@ -138,21 +138,26 @@ def _enforce_cost_cap(max_cost_usd: float | None, route: Any, body: dict[str, An
         )
 
 
-def _enforce_rate_limit(auth: AuthResult) -> None:
+def _enforce_rate_limit(key_id: str, rpm_limit: int | None) -> None:
     """Per-key RPM check against the distributed limiter.
 
     No-op when the key has no ``rpm_limit`` or no limiter is
     configured. Fails open on Redis errors (see ratelimit.py).
+
+    The raised message contains ``rate limit`` so the bridge's
+    exception mapper routes it to HTTP 429 / ``rate_limit_error``.
+    FastAPI calls the same helper, after the cost cap and before
+    provider resolution, so both servers share the check.
     """
-    if auth.rpm_limit is None:
+    if rpm_limit is None:
         return
     from opengateway.mojo_bridge.ratelimit import get_limiter
 
     limiter = get_limiter()
     if limiter is None:
         return
-    if not limiter.allow(auth.key_id, auth.rpm_limit):
-        raise PermissionError(f"rate limit exceeded: {auth.rpm_limit} rpm")
+    if not limiter.allow(key_id, rpm_limit):
+        raise PermissionError(f"rate limit exceeded: {rpm_limit} rpm")
 
 
 def _to_chat_request(body: dict[str, Any], *, stream: bool = False) -> ChatRequest:
