@@ -40,13 +40,16 @@ class VirtualKey:
 
 
 class AuthService:
-    """Handles virtual key authentication with Redis caching."""
+    """Authenticate requests against the root key or the shared virtual key store.
+
+    Lookup matches the Mojo bridge: hash the bearer token, accept the
+    configured root key, otherwise ``VirtualKeyStore.lookup``. Repeat
+    lookups are deduped by the bridge's in-process cache.
+    """
 
     def __init__(self, root_key: str, redis_client: redis.Redis | None = None) -> None:
         self.root_key = root_key
-        self.root_key_hash = self._hash_key(root_key)
         self._redis = redis_client
-        self._local_cache: dict[str, VirtualKey] = {}
 
     @staticmethod
     def _hash_key(key: str) -> str:
@@ -60,15 +63,23 @@ class AuthService:
         return None
 
     async def authenticate(self, request: Request) -> VirtualKey:
-        """Authenticate a request and return the virtual key details."""
+        """Authenticate a request and return the virtual key details.
+
+        The root key is compared locally. Every other bearer token is
+        resolved by the bridge, which hashes it and consults the shared
+        virtual key store, so the dev server accepts the same keys as
+        the Mojo server.
+        """
+        from opengateway.mojo_bridge.auth import authenticate_authorization
+
         token = self._extract_bearer(request)
         if not token:
             raise HTTPException(status_code=401, detail="Missing authorization header")
 
         key_hash = self._hash_key(token)
-
-        # Check root key first
-        if key_hash == self.root_key_hash:
+        # Root key stays a local compare so the key this service was
+        # constructed with is the one FastAPI accepts, with no store I/O.
+        if key_hash == self._hash_key(self.root_key):
             return VirtualKey(
                 key_hash=key_hash,
                 key_id="root",
@@ -84,15 +95,23 @@ class AuthService:
                 metadata={},
             )
 
-        # Check local cache
-        if key_hash in self._local_cache:
-            vk = self._local_cache[key_hash]
-            if not vk.is_within_budget():
-                raise HTTPException(status_code=429, detail="Budget exceeded")
-            return vk
+        try:
+            result = authenticate_authorization(request.headers.get("authorization"))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail="Invalid virtual key") from exc
 
-        # In a real implementation, this would query PostgreSQL and cache in Redis.
-        # For the minimal version, we use an in-memory fallback.
-        # TODO: implement DB lookup with Redis caching
-
-        raise HTTPException(status_code=401, detail="Invalid virtual key")
+        models = list(result.models) if result.models is not None else None
+        return VirtualKey(
+            key_hash=key_hash,
+            key_id=result.key_id,
+            team_id=None,
+            org_id=None,
+            name=result.name,
+            is_admin=result.is_admin,
+            models=models,
+            max_budget=result.max_budget,
+            budget_used=result.budget_used,
+            tpm_limit=result.tpm_limit,
+            rpm_limit=result.rpm_limit,
+            metadata={},
+        )
