@@ -11,11 +11,13 @@ from pydantic import BaseModel, ConfigDict
 
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
+from opengateway.mojo_bridge.chat import _enforce_cost_cap
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     _anext_or_none,
     chat_stream_with_fallback,
     chat_with_fallback,
+    resolve_route,
 )
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
@@ -79,6 +81,14 @@ async def chat_completions(
 
     if not virtual_key.is_within_budget():
         raise HTTPException(status_code=429, detail="Budget exceeded")
+
+    # Same estimate as the Mojo bridge, and before provider resolution,
+    # so a capped key is 429 rather than 503 when the upstream key is unset.
+    route, _resolved_module = resolve_route(body.model)
+    try:
+        _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
+    except PermissionError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     try:
         modules = router.resolve_modules(body.model)

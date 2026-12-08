@@ -52,7 +52,7 @@ def chat_completion(
     route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_model_access(auth, body["model"])
     _enforce_budget(auth)
-    _enforce_cost_cap(auth, route, body)
+    _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth)
 
     fallback_module = (
@@ -117,24 +117,24 @@ def _enforce_budget(auth: AuthResult) -> None:
         raise PermissionError("budget exceeded")
 
 
-def _enforce_cost_cap(auth: AuthResult, route: Any, body: dict[str, Any]) -> None:
+def _enforce_cost_cap(max_cost_usd: float | None, route: Any, body: dict[str, Any]) -> None:
     """Per-key dollar cost cap (issue #4).
 
     Skipped when no route is configured (legacy prefix-based routing
     has no pricing data) or when the key has no cap. Over-estimation
-    is the right bias here — better to reject than to overspend.
+    is the right bias here: better to reject than to overspend.
 
     The raised message contains the word ``budget`` so the bridge's
     exception mapper routes it to HTTP 429 / ``rate_limit_error``,
-    matching the token-budget rejection shape.
+    matching the token-budget rejection shape. FastAPI calls the same
+    helper so both servers share the estimate and the message.
     """
-    if auth.max_cost_usd is None or route is None:
+    if max_cost_usd is None or route is None:
         return
     estimated = estimate_request_cost_usd(route, body)
-    if estimated > auth.max_cost_usd:
+    if estimated > max_cost_usd:
         raise PermissionError(
-            f"cost budget exceeded: estimated ${estimated:.4f} > "
-            f"max_cost_usd ${auth.max_cost_usd:.4f}"
+            f"cost budget exceeded: estimated ${estimated:.4f} > max_cost_usd ${max_cost_usd:.4f}"
         )
 
 
