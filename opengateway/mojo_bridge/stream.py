@@ -219,7 +219,7 @@ def start_streaming_chat(
     route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
-    _enforce_rate_limit(auth)
+    _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
     # Pre-flight the primary provider's API key. Without this, the
     # pump thread would fail after we've already returned
