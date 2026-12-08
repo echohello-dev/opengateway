@@ -49,13 +49,14 @@ class _FakeStore:
     def __init__(self, records: dict[str, Any]) -> None:
         self._records = records
         self.calls = 0
+        self.recorded: list[tuple[str, int]] = []
 
     def lookup(self, key_hash: str) -> Any:
         self.calls += 1
         return self._records.get(key_hash)
 
     def record_usage(self, key_id: str, total_tokens: int) -> None:
-        return None
+        self.recorded.append((key_id, total_tokens))
 
 
 def _record(**overrides: Any) -> Any:
@@ -508,3 +509,206 @@ def test_root_key_skips_rpm_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert response.status_code == 503
     assert "no API key configured" in response.json()["detail"]
     assert limiter.calls == []
+
+
+# ── Spend recording (issue #71) ──────────────────────────────────────────────
+
+
+_USAGE_12 = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+
+
+def _route_fake_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_root(monkeypatch)
+    monkeypatch.setenv(
+        "ROUTES_JSON",
+        json.dumps([{"model": "local-writer", "primary": "opengateway.providers.fake"}]),
+    )
+    get_settings.cache_clear()
+
+
+def _store_for(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> _FakeStore:
+    store = _FakeStore({_hash_key(TENANT_KEY): _record(models=None, rpm_limit=None, **overrides)})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+    return store
+
+
+def test_fastapi_records_usage_for_virtual_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake_local(monkeypatch)
+    store = _store_for(monkeypatch)
+    _register_fake_provider(["ok"], usage=_USAGE_12)
+
+    response = _post(BODY, TENANT)
+
+    assert response.status_code == 200
+    assert store.recorded == [("vk_test", 12)]
+
+
+def test_fastapi_does_not_record_for_root_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake_local(monkeypatch)
+    store = _FakeStore({})
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+    _register_fake_provider(["ok"], usage=_USAGE_12)
+
+    response = _post(BODY, ROOT)
+
+    assert response.status_code == 200
+    assert store.recorded == []
+
+
+def test_fastapi_does_not_record_when_budget_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
+    _route_fake_local(monkeypatch)
+    store = _store_for(monkeypatch, max_budget=100.0, budget_used=100.0)
+
+    response = _post(BODY, TENANT)
+
+    assert response.status_code == 429
+    assert store.recorded == []
+
+
+def test_fastapi_stream_records_usage_from_usage_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake_local(monkeypatch)
+    store = _store_for(monkeypatch)
+    _register_fake_provider(
+        ["Hello"], usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    )
+
+    response = _post({**BODY, "stream": True}, TENANT)
+
+    assert response.status_code == 200
+    assert response.text.endswith("data: [DONE]\n\n")
+    assert store.recorded == [("vk_test", 7)]
+
+
+def test_fastapi_stream_without_usage_chunk_records_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake_local(monkeypatch)
+    store = _store_for(monkeypatch)
+    _register_fake_provider(["Hello"], usage=None)
+
+    response = _post({**BODY, "stream": True}, TENANT)
+
+    assert response.status_code == 200
+    assert "data: [DONE]" in response.text
+    assert store.recorded == []
+
+
+def test_fastapi_stream_records_usage_seen_before_mid_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    import httpx
+
+    from opengateway.providers.base import BaseProvider
+
+    _route_fake_local(monkeypatch)
+    store = _store_for(monkeypatch)
+
+    class FakeProvider(BaseProvider):
+        async def chat_stream(self, request: Any) -> Any:
+            yield json.dumps(
+                {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": None}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 4},
+                }
+            )
+            raise httpx.ReadTimeout("stopped")
+
+        async def close(self) -> None:
+            return None
+
+    module = types.ModuleType("opengateway.providers.fake")
+    module.FakeProvider = FakeProvider  # type: ignore[attr-defined]
+    sys.modules["opengateway.providers.fake"] = module
+
+    response = _post({**BODY, "stream": True}, TENANT)
+
+    assert response.status_code == 200
+    assert response.text.endswith("data: [DONE]\n\n")
+    assert store.recorded == [("vk_test", 4)]
+
+
+def test_fastapi_stream_failure_before_first_frame_records_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    import httpx
+
+    from opengateway.providers.base import BaseProvider
+
+    _route_fake_local(monkeypatch)
+    store = _store_for(monkeypatch)
+
+    class FakeProvider(BaseProvider):
+        async def chat_stream(self, request: Any) -> Any:
+            raise httpx.ReadTimeout("down")
+            yield ""  # pragma: no cover
+
+        async def close(self) -> None:
+            return None
+
+    module = types.ModuleType("opengateway.providers.fake")
+    module.FakeProvider = FakeProvider  # type: ignore[attr-defined]
+    sys.modules["opengateway.providers.fake"] = module
+
+    response = _post({**BODY, "stream": True}, TENANT)
+
+    assert response.status_code == 502
+    assert store.recorded == []
+
+
+async def test_fastapi_stream_client_disconnect_does_not_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the relay before it finishes must not bill the key."""
+    import threading
+
+    from opengateway.main import _relay_chat_stream
+
+    recorded: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        "opengateway.main.record_usage_for",
+        lambda key_id, total: recorded.append((key_id, total)),
+    )
+
+    async def upstream() -> Any:
+        yield json.dumps(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": None}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9},
+            }
+        )
+        await asyncio.Event().wait()
+
+    stream = upstream()
+    first = await stream.__anext__()
+    relay = _relay_chat_stream(
+        stream,
+        first,
+        key_id="vk_test",
+        cancel=threading.Event(),
+        on_mid_stream_error=lambda exc: None,
+    )
+    frame = await relay.__anext__()
+    assert frame.startswith("data:")
+    await relay.aclose()
+
+    assert recorded == []
