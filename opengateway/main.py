@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
 from opengateway.mojo_bridge.chat import _enforce_cost_cap, _enforce_rate_limit
+from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     _anext_or_none,
@@ -19,6 +21,7 @@ from opengateway.mojo_bridge.routing import (
     chat_with_fallback,
     resolve_route,
 )
+from opengateway.mojo_bridge.stream import _extract_total_tokens
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
 
@@ -53,6 +56,53 @@ async def get_virtual_key(
     auth: AuthService = Depends(get_auth_service),
 ) -> VirtualKey:
     return await auth.authenticate(request)
+
+
+async def iterate_completion_stream(
+    stream: AsyncGenerator[str, None],
+    first_chunk: str | None,
+    cancel: threading.Event,
+    *,
+    key_id: str,
+    model: str,
+    primary_module: str,
+    fallback_module: str | None,
+) -> AsyncGenerator[str, None]:
+    """Yield SSE frames and record ``usage.total_tokens`` when the stream ends.
+
+    A client disconnect (``GeneratorExit`` or ``CancelledError``) skips
+    recording, matching the Mojo pump. A mid-stream provider error still
+    ends with ``[DONE]`` and records whatever usage was already seen.
+    """
+    total_tokens = 0
+    disconnected = False
+    try:
+        if first_chunk is not None:
+            total_tokens = _extract_total_tokens(first_chunk) or total_tokens
+            yield format_data_event(first_chunk)
+            async for chunk in stream:
+                total_tokens = _extract_total_tokens(chunk) or total_tokens
+                yield format_data_event(chunk)
+    except StreamFallbackError as exc:
+        logger.warning(
+            "upstream_stream_failed_mid_stream",
+            model=model,
+            primary=primary_module,
+            fallback=fallback_module,
+            on_fallback=exc.on_fallback,
+            error=str(exc.original),
+        )
+    except (GeneratorExit, asyncio.CancelledError):
+        disconnected = True
+        raise
+    finally:
+        cancel.set()
+        try:
+            await stream.aclose()
+        finally:
+            if not disconnected:
+                record_usage_for(key_id, total_tokens)
+    yield "data: [DONE]\n\n"
 
 
 # --- App ---
@@ -123,28 +173,16 @@ async def chat_completions(
             )
             raise HTTPException(status_code=502, detail="Upstream provider error") from exc
 
-        async def stream_generator() -> AsyncGenerator[str, None]:
-            try:
-                if first_chunk is not None:
-                    yield format_data_event(first_chunk)
-                    async for chunk in stream:
-                        yield format_data_event(chunk)
-            except StreamFallbackError as exc:
-                logger.warning(
-                    "upstream_stream_failed_mid_stream",
-                    model=body.model,
-                    primary=primary_module,
-                    fallback=fallback_module,
-                    on_fallback=exc.on_fallback,
-                    error=str(exc.original),
-                )
-            finally:
-                cancel.set()
-                await stream.aclose()
-            yield "data: [DONE]\n\n"
-
         return StreamingResponse(
-            stream_generator(),
+            iterate_completion_stream(
+                stream,
+                first_chunk,
+                cancel,
+                key_id=virtual_key.key_id,
+                model=body.model,
+                primary_module=primary_module,
+                fallback_module=fallback_module,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -172,6 +210,8 @@ async def chat_completions(
             primary=primary_module,
             fallback=used_module,
         )
+    usage = envelope.get("usage") or {}
+    record_usage_for(virtual_key.key_id, int(usage.get("total_tokens", 0)))
     return JSONResponse(content=envelope)
 
 
