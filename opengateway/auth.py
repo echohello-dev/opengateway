@@ -24,6 +24,7 @@ class VirtualKey:
     models: list[str] | None
     max_budget: float | None
     budget_used: float
+    max_cost_usd: float | None
     tpm_limit: int | None
     rpm_limit: int | None
     metadata: dict[str, Any]
@@ -90,6 +91,7 @@ class AuthService:
                 models=None,
                 max_budget=None,
                 budget_used=0.0,
+                max_cost_usd=None,
                 tpm_limit=None,
                 rpm_limit=None,
                 metadata={},
@@ -111,6 +113,7 @@ class AuthService:
             models=models,
             max_budget=result.max_budget,
             budget_used=result.budget_used,
+            max_cost_usd=result.max_cost_usd,
             tpm_limit=result.tpm_limit,
             rpm_limit=result.rpm_limit,
             metadata={},
