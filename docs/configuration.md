@@ -70,7 +70,7 @@ ROUTES_JSON='[
 - Pricing fields are USD per 1k tokens. They drive the per-key `max_cost_usd` cap (below); if unset, the cap is not enforced.
 - `max_output_tokens`: ceiling used when the request omits `max_tokens`. Caps the worst-case completion cost.
 
-When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge before auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
+When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The Anthropic adapter posts that OpenAI-shaped body to `{base}/chat/completions`. `base` is `ANTHROPIC_BASE_URL` when set, otherwise `https://api.anthropic.com/v1`. It does not call the native Messages API. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge before auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
 
 ## Per-key USD cost cap
 
