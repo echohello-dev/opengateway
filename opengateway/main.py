@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
@@ -8,11 +9,16 @@ from typing import Any
 import structlog
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
-from opengateway.mojo_bridge.chat import _enforce_cost_cap, _enforce_rate_limit
+from opengateway.errors import error_envelope, error_type_for_status
+from opengateway.mojo_bridge.chat import (
+    _enforce_cost_cap,
+    _enforce_rate_limit,
+    _validate_request,
+)
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
@@ -112,6 +118,36 @@ app = FastAPI(
 )
 
 
+def _error_message(detail: object) -> str:
+    if isinstance(detail, str) and detail:
+        return detail
+    return "invalid request"
+
+
+@app.exception_handler(HTTPException)
+async def openai_error_envelope(_request: Request, exc: HTTPException) -> JSONResponse:
+    """Match the Mojo bridge: ``{"error": {"message", "type"}}``."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=error_envelope(error_type_for_status(exc.status_code), _error_message(exc.detail)),
+        headers=exc.headers,
+    )
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    """Read a JSON object. Auth has already run, matching the bridge order."""
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="missing or empty field: model")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="request body must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="request body must be a JSON object")
+    return payload
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -119,16 +155,28 @@ async def health() -> dict[str, str]:
 
 @app.post("/v1/chat/completions")
 async def chat_completions(
-    body: ChatCompletionRequest,
     request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
     router: Router = Depends(get_router),
 ) -> Response:
+    payload = await _read_json_object(request)
+    try:
+        _validate_request(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        body = ChatCompletionRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail="invalid request body") from exc
+
     if not virtual_key.has_model_access(body.model):
-        raise HTTPException(status_code=403, detail="Model not allowed for this key")
+        raise HTTPException(
+            status_code=403,
+            detail=f"model not allowed for this key: {body.model}",
+        )
 
     if not virtual_key.is_within_budget():
-        raise HTTPException(status_code=429, detail="Budget exceeded")
+        raise HTTPException(status_code=429, detail="budget exceeded")
 
     # Same estimate and per-key RPM check as the Mojo bridge, and before
     # provider resolution, so a capped or rate-limited key is 429 rather
@@ -169,7 +217,7 @@ async def chat_completions(
                 fallback=fallback_module,
                 error=str(exc),
             )
-            raise HTTPException(status_code=502, detail="Upstream provider error") from exc
+            raise HTTPException(status_code=502, detail="upstream provider error") from exc
 
         def _log_mid_stream(exc: StreamFallbackError) -> None:
             logger.warning(
@@ -207,7 +255,7 @@ async def chat_completions(
             fallback=fallback_module,
             error=str(exc),
         )
-        raise HTTPException(status_code=502, detail="Upstream provider error") from exc
+        raise HTTPException(status_code=502, detail="upstream provider error") from exc
 
     if used_module != primary_module:
         logger.info(

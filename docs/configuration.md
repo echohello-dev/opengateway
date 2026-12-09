@@ -21,6 +21,25 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
+## Error responses
+
+Both servers return a failed chat as one JSON object. The body is not a framework `detail` wrapper:
+
+```json
+{"error": {"message": "budget exceeded", "type": "rate_limit_error"}}
+```
+
+| Status | `type` | When |
+|---|---|---|
+| 400 | `invalid_request_error` | The body is not a JSON object, or `model` / `messages` is missing or empty. Also an unknown model. |
+| 401 | `authentication_error` | The bearer token is missing or invalid. Auth is checked before the body. |
+| 403 | `permission_error` | The model is outside the key's allow-list. |
+| 429 | `rate_limit_error` | Token budget, USD cost cap, or per-key RPM. |
+| 502 | `upstream_error` | The provider call failed. |
+| 503 | `configuration_error` | FastAPI only. The route matched, but that provider has no API key. |
+
+The Mojo bridge reports a missing provider key as 502 `upstream_error`, because the failure comes out of the provider call. The FastAPI dev server returns 503 `configuration_error` before that call, so an unset key stays distinct from an unknown model.
+
 ## Routing table (`ROUTES_JSON`)
 
 Pin a model to a primary provider with optional fallback, plus pricing for the cost cap:

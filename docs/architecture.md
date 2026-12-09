@@ -156,6 +156,14 @@ Keep the two handlers thin and delegate the actual logic to
 and the logic in one place (Python), avoiding drift between the
 two servers.
 
+Chat failures use one envelope on both servers:
+`{"error": {"message": "<text>", "type": "<kind>"}}`.
+The kinds and status codes are listed in
+[docs/configuration.md](configuration.md#error-responses).
+The FastAPI dev server adds HTTP 503 `configuration_error` when a
+matched provider has no API key. The Mojo bridge surfaces that case
+as 502 `upstream_error` from the provider call.
+
 ## Deployment shapes
 
 | Shape | Command | Notes |

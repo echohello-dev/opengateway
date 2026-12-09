@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from opengateway.errors import error_envelope
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
 from opengateway.mojo_bridge.routing import resolve_provider_module
@@ -112,6 +113,4 @@ def _json_dumps(obj: Any) -> str:
 
 
 def _error_body(kind: str, message: str) -> str:
-    import json
-
-    return json.dumps({"error": {"message": message, "type": kind}})
+    return _json_dumps(error_envelope(kind, message))
