@@ -6,7 +6,7 @@
 
 OpenAI-compatible. Every feature free. MIT, forever.
 
-[Docs](docs/architecture.md) · [Quick Start](#quick-start) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
+[Docs](docs/architecture.md) · [Quick Start](#quick-start) · [Workspace Preview](#workspace-preview) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
 
 |         |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -85,15 +85,19 @@ $ curl -s -X POST http://localhost:8080/v1/chat/completions \
 
 No API key? Run the bundled mock upstream and exercise the full path offline ([docs/configuration.md](docs/configuration.md)).
 
-### Workspace preview
+## Workspace preview
 
-From the repository root, serve the workspace with Python.
+Explore gateway metrics, routing rules and provider health in a browser using bundled sample data.
+
+![OpenGateway workspace tour from Overview through Routing, Providers, API keys and Settings](docs/assets/workspace/navigation.gif)
+
+Run this command from the repository root with Python 3.
 
 ```bash
 python3 -m http.server 4173 --bind 127.0.0.1 --directory workspace
 ```
 
-Open [the workspace preview](http://127.0.0.1:4173). The six navigation destinations and request traces use local sample data. The preview runs independently of the gateway and requires no API keys or JavaScript build step.
+Open [the local workspace](http://127.0.0.1:4173/#overview). The preview runs without a gateway process, API key or JavaScript build step. [Explore the workspace and watch a request fall back between providers](workspace/README.md).
 
 ---
 
