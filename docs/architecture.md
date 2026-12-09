@@ -15,7 +15,7 @@ flowchart TD
     client["OpenAI-compatible client<br/>curl, openai-python, SDK, internal app"]
     client -->|"POST /v1/chat/completions<br/>Bearer sk-og-token"| fastapi["FastAPI app<br/>opengateway.main<br/>Python, uvicorn, asyncio"]
     client -->|"POST /v1/chat/completions<br/>Bearer sk-og-token"| flare["flare server<br/>opengateway.mojo.main<br/>Mojo, static binary or pixi run"]
-    fastapi --> providers["opengateway.providers.*<br/>Python adapters, async<br/>openai.py shipped<br/>anthropic.py, bedrock.py planned"]
+    fastapi --> providers["opengateway.providers.*<br/>Python adapters, async<br/>openai.py shipped<br/>anthropic.py OpenAI-compatible<br/>bedrock.py planned"]
     flare --> providers
     providers --> upstream["Upstream LLM API<br/>OpenAI / Anthropic / Bedrock"]
 ```
