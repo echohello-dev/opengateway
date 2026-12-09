@@ -41,7 +41,7 @@ export const requests = [
   ['03', '12:42:44', 'support', 'Gemini 2.0 Flash', 'Google', 200, 903, '$0.0015'],
   ['02', '12:41:39', 'chat', 'GPT-4o mini', 'OpenAI', 200, 285, '$0.0006']
 ].map(([suffix, time, routeId, model, provider, status, latency, cost]) => ({
-  id: 'req_7f3a' + suffix,
+  id: `req_7f3a${suffix}`,
   time,
   route: routes.find(route => route.id === routeId),
   model,

@@ -1,0 +1,13 @@
+{
+  "name": "opengateway-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "lint:workspace": "biome lint --error-on-warnings workspace/*.js workspace/*.css tests/workspace/*.mjs playwright.config.mjs",
+    "test:workspace": "playwright test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@playwright/test": "1.65.2"
+  }
+}

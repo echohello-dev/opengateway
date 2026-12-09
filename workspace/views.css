@@ -143,7 +143,7 @@ a.button-subtle:hover {
   gap: 8px;
 }
 
-.chart figcaption p {
+.chart :where(figcaption) p {
   margin-top: 4px;
 }
 
@@ -371,7 +371,7 @@ a.button-subtle:hover {
   font-size: 14px;
 }
 
-.provider-card .tile code {
+:where(.provider-card .tile) code {
   text-align: right;
 }
 
@@ -450,7 +450,7 @@ td code,
   background: var(--accent-soft);
 }
 
-.request-row.highlighted .trace-link,
+:where(.request-row.highlighted) .trace-link,
 .trace-link:hover {
   color: var(--accent-text);
 }
