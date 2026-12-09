@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
 from opengateway.errors import error_envelope, error_type_for_status
+from opengateway.metrics import HttpMetricsMiddleware, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
     _enforce_rate_limit,
@@ -116,6 +117,7 @@ app = FastAPI(
     version="0.1.0",
     description="Open-source AI gateway. All features free.",
 )
+app.add_middleware(HttpMetricsMiddleware)
 
 
 def _error_message(detail: object) -> str:
@@ -151,6 +153,18 @@ async def _read_json_object(request: Request) -> dict[str, Any]:
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/metrics")
+async def metrics() -> Response:
+    """Prometheus text scrape. Unauthenticated, matching the Mojo server.
+
+    ``ENABLE_METRICS=false`` returns 404 and the middleware records nothing.
+    """
+    if not get_settings().enable_metrics:
+        return Response(status_code=404)
+    payload, content_type = render_metrics()
+    return Response(content=payload, headers={"Content-Type": content_type})
 
 
 @app.post("/v1/chat/completions")
