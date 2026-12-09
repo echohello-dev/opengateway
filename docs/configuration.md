@@ -18,6 +18,7 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
+| `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
@@ -94,6 +95,23 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning and emit the canonical `[DONE]` terminator; the client sees a clean stream end, not a silent provider swap mid-flight.
+
+## Prometheus metrics (FastAPI)
+
+`GET /metrics` returns a Prometheus text exposition. The route is unauthenticated, matching the Mojo server. `ENABLE_METRICS=false` disables both the route (404) and recording.
+
+The scrape is process-local and uses a private registry, so it does not include the default process collector. `GET /metrics` is not counted. A path that matches no route is labelled `unmatched`. Latency buckets run from 5 milliseconds to 60 seconds.
+
+| Series | Type | Labels |
+|---|---|---|
+| `opengateway_http_requests_total` | counter | `method`, `path`, `status` |
+| `opengateway_http_request_duration_seconds` | histogram | `method`, `path` |
+| `opengateway_http_requests_in_flight` | gauge | |
+| `opengateway_http_errors_total` | counter | `method`, `path` |
+
+`opengateway_http_errors_total` counts responses whose status is 500 or higher, including a handler that raises before a response starts.
+
+The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_requests_total`, `flare_http_request_duration_seconds`, plus the in-flight gauge and error counter). Those names are not the same series. Token totals are not exported on either server.
 
 ## TLS termination (in-binary)
 

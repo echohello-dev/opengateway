@@ -70,6 +70,7 @@ rationale.
 opengateway/
 ├── opengateway/
 │   ├── main.py              # FastAPI server (opt-in dev path)
+│   ├── metrics.py           # FastAPI Prometheus scrape
 │   ├── auth.py              # Virtual key + root key auth
 │   ├── config.py            # Settings via pydantic-settings (RouteRule, ROUTES_JSON)
 │   ├── keys.py              # API key generator (sk-og-{token})
