@@ -75,7 +75,10 @@ class AuthService:
 
         token = self._extract_bearer(request)
         if not token:
-            raise HTTPException(status_code=401, detail="Missing authorization header")
+            raise HTTPException(
+                status_code=401,
+                detail="missing or malformed authorization header",
+            )
 
         key_hash = self._hash_key(token)
         # Root key stays a local compare so the key this service was
@@ -100,7 +103,7 @@ class AuthService:
         try:
             result = authenticate_authorization(request.headers.get("authorization"))
         except PermissionError as exc:
-            raise HTTPException(status_code=401, detail="Invalid virtual key") from exc
+            raise HTTPException(status_code=401, detail="invalid virtual key") from exc
 
         models = list(result.models) if result.models is not None else None
         return VirtualKey(

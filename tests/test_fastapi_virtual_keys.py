@@ -155,7 +155,7 @@ def test_stored_key_rejects_model_outside_allow_list(monkeypatch: pytest.MonkeyP
     response = _post(BODY, TENANT)
 
     assert response.status_code == 403
-    assert response.json()["detail"] == "Model not allowed for this key"
+    assert response.json()["error"]["message"] == "model not allowed for this key: local-writer"
     assert store.calls == 1
 
 
@@ -169,7 +169,7 @@ def test_stored_key_rejects_exhausted_token_budget(monkeypatch: pytest.MonkeyPat
     response = _post(BODY, TENANT)
 
     assert response.status_code == 429
-    assert response.json()["detail"] == "Budget exceeded"
+    assert response.json()["error"]["message"] == "budget exceeded"
     assert store.calls == 1
 
 
@@ -181,7 +181,7 @@ def test_unknown_virtual_key_stays_401(monkeypatch: pytest.MonkeyPatch) -> None:
     response = _post(BODY, TENANT)
 
     assert response.status_code == 401
-    assert response.json()["detail"] == "Invalid virtual key"
+    assert response.json()["error"]["message"] == "invalid virtual key"
     assert store.calls == 1
 
 
@@ -197,7 +197,7 @@ def test_missing_store_stays_root_key_only(monkeypatch: pytest.MonkeyPatch) -> N
         ROOT,
     )
     assert root.status_code == 503
-    assert "no API key configured" in root.json()["detail"]
+    assert "no API key configured" in root.json()["error"]["message"]
 
 
 def test_root_key_does_not_call_store(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -277,7 +277,7 @@ def test_fastapi_cost_cap_rejects_before_provider(monkeypatch: pytest.MonkeyPatc
     response = _post(_over_cap_body(), TENANT)
 
     assert response.status_code == 429
-    detail = response.json()["detail"]
+    detail = response.json()["error"]["message"]
     assert "cost budget exceeded" in detail
     assert "max_cost_usd" in detail
     assert calls == {"chat": 0, "chat_stream": 0}
@@ -337,7 +337,7 @@ def test_fastapi_cost_cap_skipped_without_a_priced_route(monkeypatch: pytest.Mon
     )
 
     assert response.status_code == 503
-    assert "no API key configured" in response.json()["detail"]
+    assert "no API key configured" in response.json()["error"]["message"]
 
 
 def test_fastapi_stream_cost_cap_rejects_before_sse(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -351,7 +351,7 @@ def test_fastapi_stream_cost_cap_rejects_before_sse(monkeypatch: pytest.MonkeyPa
     response = _post(_over_cap_body(stream=True), TENANT)
 
     assert response.status_code == 429
-    assert "cost budget exceeded" in response.json()["detail"]
+    assert "cost budget exceeded" in response.json()["error"]["message"]
     assert "text/event-stream" not in response.headers.get("content-type", "")
     assert calls == {"chat": 0, "chat_stream": 0}
 
@@ -385,7 +385,7 @@ def test_root_key_has_no_dollar_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     assert response.status_code == 503
-    assert "no API key configured" in response.json()["detail"]
+    assert "no API key configured" in response.json()["error"]["message"]
 
 
 class _FakeLimiter:
@@ -416,7 +416,7 @@ def test_fastapi_rpm_limit_rejects_before_provider(monkeypatch: pytest.MonkeyPat
     response = _post(BODY, TENANT)
 
     assert response.status_code == 429
-    detail = response.json()["detail"]
+    detail = response.json()["error"]["message"]
     assert "rate limit exceeded" in detail
     assert "2 rpm" in detail
     assert limiter.calls == [("vk_test", 2)]
@@ -435,7 +435,7 @@ def test_fastapi_stream_rpm_limit_rejects_before_sse(monkeypatch: pytest.MonkeyP
     response = _post({**BODY, "stream": True}, TENANT)
 
     assert response.status_code == 429
-    assert "rate limit exceeded" in response.json()["detail"]
+    assert "rate limit exceeded" in response.json()["error"]["message"]
     assert "text/event-stream" not in response.headers.get("content-type", "")
     assert limiter.calls == [("vk_test", 2)]
     assert calls == {"chat": 0, "chat_stream": 0}
@@ -489,7 +489,7 @@ def test_fastapi_rpm_limit_beats_missing_provider_key(monkeypatch: pytest.Monkey
     )
 
     assert response.status_code == 429
-    assert "rate limit exceeded" in response.json()["detail"]
+    assert "rate limit exceeded" in response.json()["error"]["message"]
     assert limiter.calls == [("vk_test", 2)]
 
 
@@ -507,7 +507,7 @@ def test_root_key_skips_rpm_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     assert response.status_code == 503
-    assert "no API key configured" in response.json()["detail"]
+    assert "no API key configured" in response.json()["error"]["message"]
     assert limiter.calls == []
 
 

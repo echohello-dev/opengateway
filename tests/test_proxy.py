@@ -56,7 +56,7 @@ class TestRoutingErrors:
             headers=ROOT,
         )
         assert response.status_code == 400
-        assert response.json()["detail"] == "Unknown model: totally-unknown-model"
+        assert response.json()["error"]["message"] == "Unknown model: totally-unknown-model"
 
     def test_missing_api_key_is_not_unknown_model(self, client):
         response = client.post(
@@ -65,7 +65,7 @@ class TestRoutingErrors:
             headers=ROOT,
         )
         assert response.status_code == 503
-        detail = response.json()["detail"]
+        detail = response.json()["error"]["message"]
         assert "no API key configured" in detail
         assert "opengateway.providers.openai" in detail
 
