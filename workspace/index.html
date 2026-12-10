@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Explore the OpenGateway workspace with sample gateway data.">
+  <title>OpenGateway workspace</title>
+  <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="views.css">
+  <script type="module" src="workspace.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#content">Skip to content</a>
+  <div class="workspace">
+    <header class="workspace-header">
+      <a class="workspace-brand" href="#overview" aria-label="EchoHello production overview">
+        <img class="brand-mark" src="assets/mark.svg" alt="" width="24" height="24">
+        <span>EchoHello</span>
+        <span class="muted" aria-hidden="true">/</span>
+        <span class="muted">Production</span>
+      </a>
+      <nav class="workspace-shortcuts" aria-label="Shortcuts">
+        <a href="#overview">Overview</a>
+        <a href="#routing">Routing</a>
+        <a href="#requests">Requests</a>
+      </nav>
+      <span class="workspace-status button button-outline">Sample data</span>
+    </header>
+    <div class="workspace-body">
+      <nav class="workspace-rail" aria-label="Workspace">
+        <a class="rail-link" href="#overview" aria-label="Overview" title="Overview">
+          <svg class="rail-icon" aria-hidden="true"><use href="assets/rail.svg#overview"></use></svg>
+        </a>
+        <a class="rail-link" href="#routing" aria-label="Routing" title="Routing">
+          <svg class="rail-icon" aria-hidden="true"><use href="assets/rail.svg#routing"></use></svg>
+        </a>
+        <a class="rail-link" href="#requests" aria-label="Request logs" title="Request logs">
+          <svg class="rail-icon" aria-hidden="true"><use href="assets/rail.svg#requests"></use></svg>
+        </a>
+        <a class="rail-link" href="#providers" aria-label="Providers" title="Providers">
+          <svg class="rail-icon" aria-hidden="true"><use href="assets/rail.svg#providers"></use></svg>
+        </a>
+        <a class="rail-link" href="#keys" aria-label="API keys" title="API keys">
+          <svg class="rail-icon" aria-hidden="true"><use href="assets/rail.svg#keys"></use></svg>
+        </a>
+        <a class="rail-link" href="#settings" aria-label="Settings" title="Settings">
+          <svg class="rail-icon" aria-hidden="true"><use href="assets/rail.svg#settings"></use></svg>
+        </a>
+        <a class="rail-workspace" href="#settings" aria-label="Workspace settings" title="Workspace settings">E</a>
+      </nav>
+      <main class="workspace-content" id="content" tabindex="-1">
+        <noscript>Enable JavaScript to explore the workspace.</noscript>
+      </main>
+      <aside class="workspace-inspector" id="inspector" aria-labelledby="inspector-title"></aside>
+    </div>
+  </div>
+</body>
+</html>

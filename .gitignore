@@ -175,4 +175,8 @@ dist-mojo/
 # Browser MCP screenshots/logs
 .playwright-mcp/
 
+# Workspace tooling
+/node_modules/
+/test-results/
+
 uv.lock
