@@ -29,3 +29,11 @@ class ProviderAdapterMissingError(Exception):
     def __init__(self, provider_module: str) -> None:
         self.provider_module = provider_module
         super().__init__(f"provider adapter not installed: {provider_module}")
+
+
+class ProviderNotConfiguredError(Exception):
+    """A route matched, but that provider has no API key configured."""
+
+    def __init__(self, provider_module: str) -> None:
+        self.provider_module = provider_module
+        super().__init__(f"no API key configured for provider {provider_module}")

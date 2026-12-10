@@ -160,11 +160,11 @@ Chat failures use one envelope on both servers:
 `{"error": {"message": "<text>", "type": "<kind>"}}`.
 The kinds and status codes are listed in
 [docs/configuration.md](configuration.md#error-responses).
-The FastAPI dev server adds HTTP 503 `configuration_error` when a
-matched provider has no API key. The Mojo bridge surfaces that case
-as 502 `upstream_error` from the provider call. A routed model whose
-primary adapter module is not installed is 503 `configuration_error`
-on both servers, including when `stream` is true.
+A matched provider with no API key is HTTP 503 `configuration_error`
+on both servers, including when `stream` is true. The message is
+`no API key configured for provider <module>`. A routed model whose
+primary adapter module is not installed is also 503
+`configuration_error` on both servers, including when `stream` is true.
 
 ## Deployment shapes
 

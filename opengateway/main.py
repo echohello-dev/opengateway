@@ -226,7 +226,7 @@ async def chat_completions(
         )
         try:
             first_chunk = await _anext_or_none(stream)
-        except ProviderAdapterMissingError as exc:
+        except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
             await stream.aclose()
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (StreamFallbackError, RuntimeError) as exc:
@@ -268,7 +268,7 @@ async def chat_completions(
             primary_module=primary_module,
             fallback_module=fallback_module,
         )
-    except ProviderAdapterMissingError as exc:
+    except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.warning(
