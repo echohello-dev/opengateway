@@ -29,6 +29,7 @@ from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
     _enforce_model_access,
     _enforce_rate_limit,
+    _load_provider_class,
     _validate_request,
 )
 from opengateway.mojo_bridge.db import record_usage_for
@@ -250,6 +251,11 @@ def start_streaming_chat(
         and not resolve_provider_api_key(fallback_module)
     ):
         raise RuntimeError(f"no API key configured for fallback provider {fallback_module}")
+
+    # Import the primary adapter before the pump starts. A missing module
+    # raises ProviderAdapterMissingError here, so handle_chat_stream can
+    # return 503 before the Mojo handler commits to an SSE response.
+    _load_provider_class(resolved_primary)
 
     handle = StreamHandle(
         body,

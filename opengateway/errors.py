@@ -21,3 +21,11 @@ def error_envelope(kind: str, message: str) -> dict[str, dict[str, str]]:
 def error_type_for_status(status: int) -> str:
     """Map an HTTP status to the envelope ``type`` field."""
     return ERROR_TYPE_FOR_STATUS.get(status, "internal_error")
+
+
+class ProviderAdapterMissingError(Exception):
+    """A route matched, but that provider's adapter module is not installed."""
+
+    def __init__(self, provider_module: str) -> None:
+        self.provider_module = provider_module
+        super().__init__(f"provider adapter not installed: {provider_module}")

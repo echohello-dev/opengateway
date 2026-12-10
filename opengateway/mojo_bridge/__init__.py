@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from opengateway.errors import error_envelope
+from opengateway.errors import ProviderAdapterMissingError, error_envelope
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
 from opengateway.mojo_bridge.routing import resolve_provider_module
@@ -59,6 +59,7 @@ def handle_chat(
     - ``PermissionError`` (missing/invalid auth, model not allowed, budget):
       401 / 403 / 429.
     - ``ValueError`` (missing fields, unknown model): 400.
+    - ``ProviderAdapterMissingError`` (routed module is not installed): 503.
     - ``RuntimeError`` (upstream failure): 502.
     - Any other exception: 500.
     """
@@ -99,6 +100,12 @@ def _map_exception(exc: Exception) -> dict[str, Any]:
         return {"status": 401, "body": _error_body("authentication_error", msg)}
     if isinstance(exc, ValueError):
         return {"status": 400, "body": _error_body("invalid_request_error", str(exc))}
+    if isinstance(exc, ProviderAdapterMissingError):
+        logger.warning(
+            "provider adapter not installed",
+            extra={"provider": exc.provider_module},
+        )
+        return {"status": 503, "body": _error_body("configuration_error", str(exc))}
     if isinstance(exc, RuntimeError):
         logger.exception("upstream provider failure")
         return {"status": 502, "body": _error_body("upstream_error", "upstream provider error")}

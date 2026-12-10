@@ -13,7 +13,11 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
-from opengateway.errors import error_envelope, error_type_for_status
+from opengateway.errors import (
+    ProviderAdapterMissingError,
+    error_envelope,
+    error_type_for_status,
+)
 from opengateway.metrics import HttpMetricsMiddleware, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
@@ -222,6 +226,9 @@ async def chat_completions(
         )
         try:
             first_chunk = await _anext_or_none(stream)
+        except ProviderAdapterMissingError as exc:
+            await stream.aclose()
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (StreamFallbackError, RuntimeError) as exc:
             await stream.aclose()
             logger.warning(
@@ -261,6 +268,8 @@ async def chat_completions(
             primary_module=primary_module,
             fallback_module=fallback_module,
         )
+    except ProviderAdapterMissingError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.warning(
             "upstream_chat_failed",
