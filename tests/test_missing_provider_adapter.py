@@ -2,7 +2,7 @@
 
 Both servers return 503 ``configuration_error`` before any upstream
 call, including when ``stream`` is true. A missing API key on a shipped
-adapter stays on its existing status.
+adapter is 503 ``configuration_error`` with its own message.
 """
 
 from __future__ import annotations

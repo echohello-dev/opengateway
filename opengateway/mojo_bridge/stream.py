@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any
 
+from opengateway.errors import ProviderNotConfiguredError
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -226,11 +227,11 @@ def start_streaming_chat(
     # pump thread would fail after we've already returned
     # ``{"status": 200, "handle": ...}``, leaving the Mojo layer
     # committed to a 200 stream with no way to surface the missing-
-    # key error. The bridge maps ``RuntimeError`` to 502.
+    # key error. The bridge maps ``ProviderNotConfiguredError`` to 503.
     #
     # Only enforced for modules with a registered API key field
     # (``openai``, ``anthropic``); custom adapters and test stubs are
-    # allowed to operate without one — their own ``chat_stream``
+    # allowed to operate without one. Their own ``chat_stream``
     # implementations can decide how to handle a missing key.
     from opengateway.mojo_bridge.routing import (
         _PROVIDER_MODULE_TO_SETTINGS_API_KEY,
@@ -240,7 +241,7 @@ def start_streaming_chat(
     if resolved_primary in _PROVIDER_MODULE_TO_SETTINGS_API_KEY and not resolve_provider_api_key(
         resolved_primary
     ):
-        raise RuntimeError(f"no API key configured for provider {resolved_primary}")
+        raise ProviderNotConfiguredError(resolved_primary)
 
     fallback_module = (
         _routing_module_name(route.fallback) if route is not None and route.fallback else None

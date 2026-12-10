@@ -178,8 +178,26 @@ def test_fastapi_missing_api_key_is_configuration_error(client: TestClient) -> N
     assert response.status_code == 503
     error = _error(response)
     assert error["type"] == "configuration_error"
-    assert "no API key configured" in error["message"]
-    assert "opengateway.providers.openai" in error["message"]
+    assert error["message"] == ("no API key configured for provider opengateway.providers.openai")
+
+
+def test_fastapi_stream_missing_api_key_is_configuration_error(client: TestClient) -> None:
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        },
+        headers=ROOT_KEY_HEADER,
+    )
+
+    assert response.status_code == 503
+    assert "text/event-stream" not in response.headers.get("content-type", "")
+    assert _error(response) == {
+        "message": "no API key configured for provider opengateway.providers.openai",
+        "type": "configuration_error",
+    }
 
 
 def test_fastapi_upstream_failure_is_upstream_error(

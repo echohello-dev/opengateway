@@ -37,9 +37,9 @@ Both servers return a failed chat as one JSON object. The body is not a framewor
 | 403 | `permission_error` | The model is outside the key's allow-list. |
 | 429 | `rate_limit_error` | Token budget, USD cost cap, or per-key RPM. |
 | 502 | `upstream_error` | The provider call failed. |
-| 503 | `configuration_error` | The route matched, but the provider cannot be called. FastAPI: that provider has no API key. Both servers: the primary provider adapter module is not installed. |
+| 503 | `configuration_error` | The route matched, but the provider cannot be called. Both servers: that provider has no API key, or the primary adapter module is not installed. |
 
-The Mojo bridge reports a missing provider key as 502 `upstream_error`, because the failure comes out of the provider call. The FastAPI dev server returns 503 `configuration_error` before that call, so an unset key stays distinct from an unknown model.
+A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
 
 A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `configuration_error` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response. This is separate from a missing API key on a shipped adapter.
 

@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from opengateway.config import RouteRule, get_settings
+from opengateway.errors import ProviderNotConfiguredError
 from opengateway.providers.base import BaseProvider
 
 logger = logging.getLogger("opengateway.mojo_bridge.routing")
@@ -230,7 +231,7 @@ def _provider_call_kwargs(provider_module: str, body: dict[str, Any]) -> tuple[s
     """
     api_key = resolve_provider_api_key(provider_module)
     if not api_key and provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
-        raise RuntimeError(f"no API key configured for provider {provider_module}")
+        raise ProviderNotConfiguredError(provider_module)
     return api_key or "", resolve_provider_base_url(provider_module)
 
 
@@ -305,9 +306,14 @@ async def chat_with_fallback(
         try:
             result = await _provider_chat(fallback_module, body)
             return result, fallback_module
+        except ProviderNotConfiguredError as missing_key:
+            # The primary already failed. A fallback with no key is still
+            # an upstream failure, not a missing-key configuration error.
+            failure = _provider_failure(fallback_module, missing_key)
+            raise failure from primary_exc.original
         except _RetryableError as fallback_exc:
-            exc = _provider_failure(fallback_module, fallback_exc.original)
-            raise exc from primary_exc.original
+            failure = _provider_failure(fallback_module, fallback_exc.original)
+            raise failure from primary_exc.original
 
 
 def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
