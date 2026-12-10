@@ -39,6 +39,7 @@ from opengateway.mojo_bridge.routing import (
     chat_stream_with_fallback,
     resolve_route,
 )
+from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.sse import format_data_event
 
 logger = logging.getLogger("opengateway.mojo_bridge.stream")
@@ -183,6 +184,9 @@ class StreamHandle:
         finally:
             if not self._cancel.is_set():
                 record_usage_for(self._key_id, total_tokens)
+                model = self._body.get("model")
+                if isinstance(model, str):
+                    observe_bridge_tokens(model, total_tokens)
 
     def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
         """Put ``item`` on the queue with backpressure, respecting cancel.

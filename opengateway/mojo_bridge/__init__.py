@@ -20,6 +20,9 @@ Public surface (called from Mojo via ``Python.import_module``):
 - ``resolve_provider_module(model)``: ``ROUTES_JSON`` then prefix table.
   Empty string means the model is unknown. The Mojo handler calls this
   before auth so a routed model that matches no legacy prefix is served.
+- ``render_token_metrics()``: Prometheus text for
+  ``opengateway_tokens_total``. The Mojo ``GET /metrics`` handler
+  appends it to flare's exposition.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
 from opengateway.mojo_bridge.routing import resolve_provider_module
 from opengateway.mojo_bridge.stream import start_streaming_chat
+from opengateway.mojo_bridge.token_metrics import render_token_metrics
 
 __all__ = [
     "handle_chat",
@@ -43,6 +47,7 @@ __all__ = [
     "health_check",
     "authenticate_authorization",
     "resolve_provider_module",
+    "render_token_metrics",
     "AuthResult",
 ]
 
