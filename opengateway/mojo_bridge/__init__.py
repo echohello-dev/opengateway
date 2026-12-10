@@ -20,6 +20,9 @@ Public surface (called from Mojo via ``Python.import_module``):
 - ``resolve_provider_module(model)``: ``ROUTES_JSON`` then prefix table.
   Empty string means the model is unknown. The Mojo handler calls this
   before auth so a routed model that matches no legacy prefix is served.
+- ``render_token_metrics()``: Prometheus text for
+  ``opengateway_tokens_total``. The Mojo ``GET /metrics`` handler
+  appends it to flare's exposition.
 """
 
 from __future__ import annotations
@@ -27,10 +30,16 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from opengateway.errors import (
+    ProviderAdapterMissingError,
+    ProviderNotConfiguredError,
+    error_envelope,
+)
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
 from opengateway.mojo_bridge.routing import resolve_provider_module
 from opengateway.mojo_bridge.stream import start_streaming_chat
+from opengateway.mojo_bridge.token_metrics import render_token_metrics
 
 __all__ = [
     "handle_chat",
@@ -38,6 +47,7 @@ __all__ = [
     "health_check",
     "authenticate_authorization",
     "resolve_provider_module",
+    "render_token_metrics",
     "AuthResult",
 ]
 
@@ -58,6 +68,8 @@ def handle_chat(
     - ``PermissionError`` (missing/invalid auth, model not allowed, budget):
       401 / 403 / 429.
     - ``ValueError`` (missing fields, unknown model): 400.
+    - ``ProviderAdapterMissingError`` (routed module is not installed): 503.
+    - ``ProviderNotConfiguredError`` (routed provider has no API key): 503.
     - ``RuntimeError`` (upstream failure): 502.
     - Any other exception: 500.
     """
@@ -98,6 +110,14 @@ def _map_exception(exc: Exception) -> dict[str, Any]:
         return {"status": 401, "body": _error_body("authentication_error", msg)}
     if isinstance(exc, ValueError):
         return {"status": 400, "body": _error_body("invalid_request_error", str(exc))}
+    if isinstance(exc, ProviderAdapterMissingError):
+        logger.warning(
+            "provider adapter not installed",
+            extra={"provider": exc.provider_module},
+        )
+        return {"status": 503, "body": _error_body("configuration_error", str(exc))}
+    if isinstance(exc, ProviderNotConfiguredError):
+        return {"status": 503, "body": _error_body("configuration_error", str(exc))}
     if isinstance(exc, RuntimeError):
         logger.exception("upstream provider failure")
         return {"status": 502, "body": _error_body("upstream_error", "upstream provider error")}
@@ -112,6 +132,4 @@ def _json_dumps(obj: Any) -> str:
 
 
 def _error_body(kind: str, message: str) -> str:
-    import json
-
-    return json.dumps({"error": {"message": message, "type": kind}})
+    return _json_dumps(error_envelope(kind, message))

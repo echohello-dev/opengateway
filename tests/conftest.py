@@ -29,6 +29,7 @@ _GATEWAY_ENV_VARS = (
     "ROUTES_JSON",
     "DATABASE_URL",
     "REDIS_URL",
+    "ENABLE_METRICS",
 )
 
 

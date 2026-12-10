@@ -23,12 +23,14 @@ import threading
 import time
 from typing import Any
 
+from opengateway.errors import ProviderNotConfiguredError
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
     _enforce_cost_cap,
     _enforce_model_access,
     _enforce_rate_limit,
+    _load_provider_class,
     _validate_request,
 )
 from opengateway.mojo_bridge.db import record_usage_for
@@ -37,6 +39,7 @@ from opengateway.mojo_bridge.routing import (
     chat_stream_with_fallback,
     resolve_route,
 )
+from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.sse import format_data_event
 
 logger = logging.getLogger("opengateway.mojo_bridge.stream")
@@ -181,6 +184,9 @@ class StreamHandle:
         finally:
             if not self._cancel.is_set():
                 record_usage_for(self._key_id, total_tokens)
+                model = self._body.get("model")
+                if isinstance(model, str):
+                    observe_bridge_tokens(model, total_tokens)
 
     def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
         """Put ``item`` on the queue with backpressure, respecting cancel.
@@ -225,11 +231,11 @@ def start_streaming_chat(
     # pump thread would fail after we've already returned
     # ``{"status": 200, "handle": ...}``, leaving the Mojo layer
     # committed to a 200 stream with no way to surface the missing-
-    # key error. The bridge maps ``RuntimeError`` to 502.
+    # key error. The bridge maps ``ProviderNotConfiguredError`` to 503.
     #
     # Only enforced for modules with a registered API key field
     # (``openai``, ``anthropic``); custom adapters and test stubs are
-    # allowed to operate without one — their own ``chat_stream``
+    # allowed to operate without one. Their own ``chat_stream``
     # implementations can decide how to handle a missing key.
     from opengateway.mojo_bridge.routing import (
         _PROVIDER_MODULE_TO_SETTINGS_API_KEY,
@@ -239,7 +245,7 @@ def start_streaming_chat(
     if resolved_primary in _PROVIDER_MODULE_TO_SETTINGS_API_KEY and not resolve_provider_api_key(
         resolved_primary
     ):
-        raise RuntimeError(f"no API key configured for provider {resolved_primary}")
+        raise ProviderNotConfiguredError(resolved_primary)
 
     fallback_module = (
         _routing_module_name(route.fallback) if route is not None and route.fallback else None
@@ -250,6 +256,11 @@ def start_streaming_chat(
         and not resolve_provider_api_key(fallback_module)
     ):
         raise RuntimeError(f"no API key configured for fallback provider {fallback_module}")
+
+    # Import the primary adapter before the pump starts. A missing module
+    # raises ProviderAdapterMissingError here, so handle_chat_stream can
+    # return 503 before the Mojo handler commits to an SSE response.
+    _load_provider_class(resolved_primary)
 
     handle = StreamHandle(
         body,

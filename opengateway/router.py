@@ -1,14 +1,9 @@
 from __future__ import annotations
 
+from opengateway.errors import ProviderNotConfiguredError
 from opengateway.providers.base import BaseProvider
 
-
-class ProviderNotConfiguredError(Exception):
-    """A route matched the model, but the provider has no API key configured."""
-
-    def __init__(self, provider_module: str) -> None:
-        self.provider_module = provider_module
-        super().__init__(f"no API key configured for provider {provider_module}")
+__all__ = ["ProviderNotConfiguredError", "Router"]
 
 
 class Router:
@@ -43,10 +38,8 @@ class Router:
         if not primary_module:
             return None
 
-        try:
-            _provider_call_kwargs(primary_module, {})
-        except RuntimeError as exc:
-            raise ProviderNotConfiguredError(primary_module) from exc
+        # Raises ProviderNotConfiguredError when the primary has no API key.
+        _provider_call_kwargs(primary_module, {})
 
         fallback_module = (
             _module_name_for(rule.fallback) if rule is not None and rule.fallback else None
@@ -68,10 +61,7 @@ class Router:
             return None
 
         if provider_key not in self._providers:
-            try:
-                api_key, base_url = _provider_call_kwargs(provider_key, {})
-            except RuntimeError as exc:
-                raise ProviderNotConfiguredError(provider_key) from exc
+            api_key, base_url = _provider_call_kwargs(provider_key, {})
             provider_cls = _load_provider_class(provider_key)
             self._providers[provider_key] = provider_cls(api_key=api_key, base_url=base_url)
         return self._providers[provider_key]

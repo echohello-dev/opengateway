@@ -1,24 +1,25 @@
-"""Anthropic provider adapter (issue #4 stub).
+"""Anthropic provider adapter.
 
-The bridge resolves ``fallback: anthropic`` to this module. The
-OpenAI-compatible ``/v1/messages`` endpoint is the canonical target,
-so for v1 the adapter reuses the same httpx plumbing as
-:mod:`opengateway.providers.openai` with a different ``base_url``.
+The bridge resolves ``claude-*`` and ``anthropic/*`` to this module.
+Anthropic's OpenAI compatibility layer accepts the same chat
+completions body at ``{base_url}/chat/completions``, so this adapter
+subclasses :class:`opengateway.providers.openai.OpenAIProvider` and
+only changes the default base URL.
 
-Real Anthropic SDK integration (``anthropic-python``) is a follow-up;
-the OpenAI-compatible surface is sufficient for the fallback story
-and avoids adding a second SDK dependency to the bridge.
+The class is not imported under its own name here. ``_load_provider_class``
+returns the first ``BaseProvider`` subclass it finds in the module, and
+binding ``OpenAIProvider`` in this namespace would make that the match.
+
+The native Messages API (``/v1/messages``) is a follow-up. This surface
+does not add the ``anthropic-python`` SDK.
 """
 
 from __future__ import annotations
 
-from opengateway.providers.base import BaseProvider
+import opengateway.providers.openai as _openai
 
 
-class AnthropicProvider(BaseProvider):
-    """Anthropic adapter hitting the OpenAI-compatible ``/v1/messages`` endpoint."""
+class AnthropicProvider(_openai.OpenAIProvider):
+    """Anthropic adapter via the OpenAI-compatible chat completions endpoint."""
 
     DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
-
-    def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
-        super().__init__(api_key, base_url or self.DEFAULT_BASE_URL, timeout)
