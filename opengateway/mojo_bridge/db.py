@@ -200,10 +200,11 @@ def reset_store_cache() -> None:
 def record_usage_for(key_id: str, total_tokens: int) -> None:
     """Record token usage against a virtual key, best-effort.
 
-    Skips the root key (no row exists for it) and no-store
-    deployments. Never raises — accounting must not fail requests.
+    Skips the root key and the anonymous caller used when
+    ``REQUIRE_AUTH`` is false (neither has a row) and no-store
+    deployments. Never raises. Accounting must not fail requests.
     """
-    if key_id == "root" or total_tokens <= 0:
+    if key_id in {"root", "anonymous"} or total_tokens <= 0:
         return
     store = get_store()
     if store is None:

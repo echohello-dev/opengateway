@@ -6,11 +6,14 @@ stack.
 
 Lookup order:
 
-1. Root key match (constant-time-ish hash compare) — always available,
-   no I/O.
-2. Virtual key store (Postgres, when ``database_url`` is configured) —
-   looked up by key hash, cached in-process for ``_CACHE_TTL_S``.
-3. Anything else raises ``PermissionError``.
+1. Missing or non-bearer header. When ``REQUIRE_AUTH`` is false, return
+   an anonymous caller. Otherwise raise ``PermissionError``.
+2. Root key match (constant-time-ish hash compare). Always available,
+   no I/O. A presented bearer token is checked even when
+   ``REQUIRE_AUTH`` is false.
+3. Virtual key store (Postgres, when ``database_url`` is configured),
+   looked up by key hash and cached in-process for ``_CACHE_TTL_S``.
+4. Anything else raises ``PermissionError``.
 """
 
 from __future__ import annotations
@@ -48,17 +51,41 @@ class AuthResult:
 _cache: dict[str, tuple[AuthResult, float]] = {}
 
 
+def _anonymous_result() -> AuthResult:
+    """Caller accepted because ``REQUIRE_AUTH`` is false.
+
+    No allow-list, budget, cost cap, or rate limit. ``key_id`` is
+    ``anonymous`` so usage recording skips it, the same as the root key.
+    """
+    return AuthResult(
+        key_id="anonymous",
+        name="anonymous",
+        is_admin=False,
+        models=None,
+        max_budget=None,
+        budget_used=0.0,
+        tpm_limit=None,
+        rpm_limit=None,
+    )
+
+
 def authenticate_authorization(authorization: str | None) -> AuthResult:
     """Validate the Authorization header.
 
     Returns the root AuthResult when the bearer matches the configured
     root key; otherwise consults the virtual key store (when
     configured). Raises PermissionError for any failure.
+
+    When ``REQUIRE_AUTH`` is false, a missing or non-bearer header
+    returns an anonymous caller instead of raising. A bearer token that
+    is present is still checked.
     """
     settings = get_settings()
 
     token = _extract_bearer(authorization)
     if token is None:
+        if not settings.require_auth:
+            return _anonymous_result()
         raise PermissionError("missing or malformed authorization header")
 
     key_hash = _hash_key(token)
