@@ -17,7 +17,7 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `WORKERS` | `1` | uvicorn workers (Python only). |
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
-| `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
+| `REQUIRE_AUTH` | `true` | When `true`, a chat request with no bearer token is 401. When `false`, that request is an anonymous caller. A presented token is still checked. See [Optional authentication](#optional-authentication). |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
@@ -42,6 +42,14 @@ Both servers return a failed chat as one JSON object. The body is not a framewor
 A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
 
 A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `configuration_error` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response. This is separate from a missing API key on a shipped adapter.
+
+## Optional authentication
+
+`REQUIRE_AUTH` defaults to `true` on both servers. A chat request whose `Authorization` header is missing or is not a bearer token is HTTP 401 `authentication_error` with the message `missing or malformed authorization header`. On FastAPI that check runs before the body is read. On Mojo the handler still rejects an empty body or a missing `model` or `messages` field first, then the bridge applies the same auth check.
+
+Set `REQUIRE_AUTH=false` to accept a missing or malformed header as an anonymous caller. The caller has no model allow-list, no token budget, no USD cost cap, and no RPM limit. Token usage is not written to a virtual key. `opengateway_tokens_total` still counts a successful completion.
+
+A bearer token that is present is checked either way. The root key and a stored virtual key keep their limits. An unknown key stays 401 `authentication_error`. Unary and streaming chat use this check. `GET /health` and `GET /metrics` do not require a key.
 
 ## Routing table (`ROUTES_JSON`)
 

@@ -8,6 +8,8 @@ import redis.asyncio as redis
 import structlog
 from fastapi import HTTPException, Request
 
+from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
+
 logger = structlog.get_logger()
 
 
@@ -38,6 +40,26 @@ class VirtualKey:
         if self.max_budget is None:
             return True
         return self.budget_used < self.max_budget
+
+
+def _virtual_key_from_result(result: AuthResult, *, key_hash: str) -> VirtualKey:
+    """Copy a bridge auth result onto the FastAPI virtual key."""
+    models = list(result.models) if result.models is not None else None
+    return VirtualKey(
+        key_hash=key_hash,
+        key_id=result.key_id,
+        team_id=None,
+        org_id=None,
+        name=result.name,
+        is_admin=result.is_admin,
+        models=models,
+        max_budget=result.max_budget,
+        budget_used=result.budget_used,
+        max_cost_usd=result.max_cost_usd,
+        tpm_limit=result.tpm_limit,
+        rpm_limit=result.rpm_limit,
+        metadata={},
+    )
 
 
 class AuthService:
@@ -71,14 +93,14 @@ class AuthService:
         virtual key store, so the dev server accepts the same keys as
         the Mojo server.
         """
-        from opengateway.mojo_bridge.auth import authenticate_authorization
-
         token = self._extract_bearer(request)
         if not token:
-            raise HTTPException(
-                status_code=401,
-                detail="missing or malformed authorization header",
-            )
+            # Shared with the Mojo bridge, including REQUIRE_AUTH=false.
+            try:
+                result = authenticate_authorization(request.headers.get("authorization"))
+            except PermissionError as exc:
+                raise HTTPException(status_code=401, detail=str(exc)) from exc
+            return _virtual_key_from_result(result, key_hash="anonymous")
 
         key_hash = self._hash_key(token)
         # Root key stays a local compare so the key this service was
@@ -105,19 +127,4 @@ class AuthService:
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail="invalid virtual key") from exc
 
-        models = list(result.models) if result.models is not None else None
-        return VirtualKey(
-            key_hash=key_hash,
-            key_id=result.key_id,
-            team_id=None,
-            org_id=None,
-            name=result.name,
-            is_admin=result.is_admin,
-            models=models,
-            max_budget=result.max_budget,
-            budget_used=result.budget_used,
-            max_cost_usd=result.max_cost_usd,
-            tpm_limit=result.tpm_limit,
-            rpm_limit=result.rpm_limit,
-            metadata={},
-        )
+        return _virtual_key_from_result(result, key_hash=key_hash)
