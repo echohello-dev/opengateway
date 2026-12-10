@@ -18,8 +18,30 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
+| `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
+
+## Error responses
+
+Both servers return a failed chat as one JSON object. The body is not a framework `detail` wrapper:
+
+```json
+{"error": {"message": "budget exceeded", "type": "rate_limit_error"}}
+```
+
+| Status | `type` | When |
+|---|---|---|
+| 400 | `invalid_request_error` | The body is not a JSON object, or `model` / `messages` is missing or empty. Also an unknown model. |
+| 401 | `authentication_error` | The bearer token is missing or invalid. Auth is checked before the body. |
+| 403 | `permission_error` | The model is outside the key's allow-list. |
+| 429 | `rate_limit_error` | Token budget, USD cost cap, or per-key RPM. |
+| 502 | `upstream_error` | The provider call failed. |
+| 503 | `configuration_error` | The route matched, but the provider cannot be called. Both servers: that provider has no API key, or the primary adapter module is not installed. |
+
+A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
+
+A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `configuration_error` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response. This is separate from a missing API key on a shipped adapter.
 
 ## Routing table (`ROUTES_JSON`)
 
@@ -50,7 +72,7 @@ ROUTES_JSON='[
 - Pricing fields are USD per 1k tokens. They drive the per-key `max_cost_usd` cap (below); if unset, the cap is not enforced.
 - `max_output_tokens`: ceiling used when the request omits `max_tokens`. Caps the worst-case completion cost.
 
-When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge before auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
+When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The Anthropic adapter posts that OpenAI-shaped body to `{base}/chat/completions`. `base` is `ANTHROPIC_BASE_URL` when set, otherwise `https://api.anthropic.com/v1`. It does not call the native Messages API. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge before auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
 
 ## Per-key USD cost cap
 
@@ -75,6 +97,30 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning and emit the canonical `[DONE]` terminator; the client sees a clean stream end, not a silent provider swap mid-flight.
+
+## Request id
+
+Both servers set `X-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. An inbound `X-Request-Id` is echoed unchanged. When the header is missing or empty, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a response header only. It is not added to the error envelope.
+
+## Prometheus metrics (FastAPI)
+
+`GET /metrics` returns a Prometheus text exposition. The route is unauthenticated, matching the Mojo server. `ENABLE_METRICS=false` disables both the route (404) and recording.
+
+The scrape is process-local and uses a private registry, so it does not include the default process collector. `GET /metrics` is not counted. A path that matches no route is labelled `unmatched`. Latency buckets run from 5 milliseconds to 60 seconds.
+
+| Series | Type | Labels |
+|---|---|---|
+| `opengateway_http_requests_total` | counter | `method`, `path`, `status` |
+| `opengateway_http_request_duration_seconds` | histogram | `method`, `path` |
+| `opengateway_http_requests_in_flight` | gauge | |
+| `opengateway_http_errors_total` | counter | `method`, `path` |
+| `opengateway_tokens_total` | counter | `model` |
+
+`opengateway_http_errors_total` counts responses whose status is 500 or higher, including a handler that raises before a response starts.
+
+`opengateway_tokens_total` counts `usage.total_tokens` from a successful FastAPI chat completion, labelled by the request `model`. A missing or zero total adds nothing. A stream the client closes before it finishes adds nothing. Failed requests add nothing. `ENABLE_METRICS=false` leaves the counter at zero.
+
+The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_requests_total`, `flare_http_request_duration_seconds`, plus the in-flight gauge and error counter). Those HTTP names are not the same series. The scrape appends `opengateway_tokens_total`, the same series name as FastAPI, counted by the Mojo bridge from `usage.total_tokens` on a successful chat completion and labelled by the request `model`. A missing or zero total adds nothing. A stream the client cancels before it finishes adds nothing. A request that fails before a completion is returned adds nothing. A stream that already carried a usage object and then fails mid-flight still counts that total, matching the FastAPI server. `ENABLE_METRICS` does not apply here: the route stays on and the counter keeps recording. Worker threads share one process-wide counter.
 
 ## TLS termination (in-binary)
 

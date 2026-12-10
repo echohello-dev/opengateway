@@ -7,6 +7,7 @@ auth, request validation, envelope wrapping, and provider dispatch.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -139,8 +140,10 @@ def test_handle_chat_empty_messages_returns_400(monkeypatch: pytest.MonkeyPatch)
     assert envelope["status"] == 400
 
 
-def test_handle_chat_no_api_key_returns_502_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without OPENAI_API_KEY the bridge returns a sanitised 502, not a crash."""
+def test_handle_chat_no_api_key_returns_configuration_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without OPENAI_API_KEY the bridge returns 503, not a sanitised 502."""
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     envelope = handle_chat(
@@ -148,8 +151,30 @@ def test_handle_chat_no_api_key_returns_502_envelope(monkeypatch: pytest.MonkeyP
         authorization="Bearer sk-root-good",
         provider_module="opengateway.providers.openai",
     )
-    assert envelope["status"] == 502
-    assert "upstream_error" in envelope["body"]
+    assert envelope["status"] == 503
+    error = json.loads(envelope["body"])["error"]
+    assert error["type"] == "configuration_error"
+    assert error["message"] == ("no API key configured for provider opengateway.providers.openai")
+
+
+def test_handle_chat_anthropic_no_api_key_returns_configuration_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    envelope = handle_chat(
+        body={
+            "model": "claude-3-5-haiku-latest",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        authorization="Bearer sk-root-good",
+        provider_module="opengateway.providers.anthropic",
+    )
+    assert envelope["status"] == 503
+    assert json.loads(envelope["body"])["error"] == {
+        "type": "configuration_error",
+        "message": ("no API key configured for provider opengateway.providers.anthropic"),
+    }
 
 
 # ── Streaming (handle_chat_stream) ──────────────────────────────────────────
@@ -255,7 +280,9 @@ def test_handle_chat_stream_missing_model_returns_400(monkeypatch: pytest.Monkey
     assert "invalid_request_error" in envelope["body"]
 
 
-def test_handle_chat_stream_no_api_key_returns_502(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_handle_chat_stream_no_api_key_returns_configuration_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     envelope = handle_chat_stream(
@@ -263,8 +290,11 @@ def test_handle_chat_stream_no_api_key_returns_502(monkeypatch: pytest.MonkeyPat
         authorization="Bearer sk-root-good",
         provider_module="opengateway.providers.openai",
     )
-    assert envelope["status"] == 502
-    assert "upstream_error" in envelope["body"]
+    assert envelope["status"] == 503
+    assert "handle" not in envelope
+    error = json.loads(envelope["body"])["error"]
+    assert error["type"] == "configuration_error"
+    assert error["message"] == ("no API key configured for provider opengateway.providers.openai")
 
 
 def test_handle_chat_stream_happy_path_frames(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,15 +455,16 @@ def test_handle_chat_rate_limiter_not_consulted_without_rpm_limit(
     limiter = _FakeLimiter(allow=False)
     monkeypatch.setattr("opengateway.mojo_bridge.ratelimit.get_limiter", lambda: limiter)
 
-    # No OPENAI_API_KEY → 502 from the provider path, proving the
-    # limiter never ran (a limiter denial would 429 first).
+    # No OPENAI_API_KEY → 503 configuration_error from the provider
+    # path, proving the limiter never ran (a limiter denial is 429).
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     envelope = handle_chat(
         body={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
         authorization="Bearer sk-og-tenant",
         provider_module="opengateway.providers.openai",
     )
-    assert envelope["status"] == 502
+    assert envelope["status"] == 503
+    assert "configuration_error" in envelope["body"]
     assert limiter.calls == []
 
 
@@ -540,6 +571,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         "health_check",
         "authenticate_authorization",
         "resolve_provider_module",
+        "render_token_metrics",
         "AuthResult",
     }
     for name in expected:

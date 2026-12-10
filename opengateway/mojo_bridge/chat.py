@@ -10,6 +10,7 @@ import importlib
 import logging
 from typing import Any
 
+from opengateway.errors import ProviderAdapterMissingError
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
@@ -17,6 +18,7 @@ from opengateway.mojo_bridge.routing import (
     estimate_request_cost_usd,
     resolve_route,
 )
+from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.providers.base import ChatRequest
 
 logger = logging.getLogger("opengateway.mojo_bridge.chat")
@@ -69,7 +71,9 @@ def chat_completion(
             extra={"model": body["model"], "fallback": used_module},
         )
     usage = result.get("usage") or {}
-    record_usage_for(auth.key_id, int(usage.get("total_tokens", 0)))
+    total_tokens = int(usage.get("total_tokens", 0) or 0)
+    record_usage_for(auth.key_id, total_tokens)
+    observe_bridge_tokens(str(body["model"]), total_tokens)
     return result
 
 
@@ -223,10 +227,20 @@ def _load_provider_class(provider_module: str) -> Any:
     rather than deriving a class name from the module name, so provider
     modules are free to name their class ``OpenAIProvider`` (not
     ``OpenaiProvider``) or anything else.
+
+    A missing module raises :class:`ProviderAdapterMissingError` so both
+    servers can return 503 before any upstream call. A missing import
+    inside an installed adapter still propagates.
     """
     from opengateway.providers.base import BaseProvider
 
-    module = importlib.import_module(provider_module)
+    try:
+        module = importlib.import_module(provider_module)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or ""
+        if missing == provider_module or provider_module.startswith(f"{missing}."):
+            raise ProviderAdapterMissingError(provider_module) from exc
+        raise
     for attr in vars(module).values():
         if isinstance(attr, type) and issubclass(attr, BaseProvider) and attr is not BaseProvider:
             return attr

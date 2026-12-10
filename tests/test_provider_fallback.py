@@ -513,6 +513,41 @@ def test_handle_chat_returns_502_when_both_providers_fail(
     assert "upstream_error" in envelope["body"]
 
 
+def test_handle_chat_fallback_without_key_stays_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing fallback key after the primary fails stays 502, not 503."""
+    _set_routes(monkeypatch)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    import opengateway.providers.openai as openai_mod
+    from opengateway.providers.base import BaseProvider, ChatResponse
+
+    class _Boom(BaseProvider):
+        async def chat(self, request: Any) -> ChatResponse:
+            raise httpx.ConnectError("primary down")
+
+        async def chat_stream(self, request: Any):
+            if False:
+                yield ""
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(openai_mod, "OpenAIProvider", _Boom)
+
+    envelope = handle_chat(
+        body={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        authorization="Bearer sk-root-good",
+        provider_module="opengateway.providers.openai",
+    )
+    assert envelope["status"] == 502
+    assert "upstream_error" in envelope["body"]
+    assert "configuration_error" not in envelope["body"]
+
+
 # ── Streaming fallback ─────────────────────────────────────────────────────
 
 

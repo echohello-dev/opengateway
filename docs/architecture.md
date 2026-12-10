@@ -15,13 +15,17 @@ flowchart TD
     client["OpenAI-compatible client<br/>curl, openai-python, SDK, internal app"]
     client -->|"POST /v1/chat/completions<br/>Bearer sk-og-token"| fastapi["FastAPI app<br/>opengateway.main<br/>Python, uvicorn, asyncio"]
     client -->|"POST /v1/chat/completions<br/>Bearer sk-og-token"| flare["flare server<br/>opengateway.mojo.main<br/>Mojo, static binary or pixi run"]
-    fastapi --> providers["opengateway.providers.*<br/>Python adapters, async<br/>openai.py shipped<br/>anthropic.py, bedrock.py planned"]
+    fastapi --> providers["opengateway.providers.*<br/>Python adapters, async<br/>openai.py shipped<br/>anthropic.py OpenAI-compatible<br/>bedrock.py planned"]
     flare --> providers
     providers --> upstream["Upstream LLM API<br/>OpenAI / Anthropic / Bedrock"]
 ```
 
 Both servers implement the same endpoint contract, share the same
-provider adapters, and share the same auth and config layers. A
+provider adapters, and share the same auth and config layers. Both
+set `X-Request-Id` on every HTTP response: the Mojo server through
+flare's `RequestId` middleware, and the FastAPI server by echoing an
+inbound id or generating `req-` plus a monotonic counter. See
+[docs/configuration.md](configuration.md#request-id). A
 deployment chooses one or the other at startup: production ships the
 Mojo static binary as the image entrypoint (`Dockerfile`), while
 `uv run opengateway` brings up the FastAPI dev server for working on the
@@ -155,6 +159,16 @@ Keep the two handlers thin and delegate the actual logic to
 `opengateway.mojo_bridge`. That keeps the route definitions short
 and the logic in one place (Python), avoiding drift between the
 two servers.
+
+Chat failures use one envelope on both servers:
+`{"error": {"message": "<text>", "type": "<kind>"}}`.
+The kinds and status codes are listed in
+[docs/configuration.md](configuration.md#error-responses).
+A matched provider with no API key is HTTP 503 `configuration_error`
+on both servers, including when `stream` is true. The message is
+`no API key configured for provider <module>`. A routed model whose
+primary adapter module is not installed is also 503
+`configuration_error` on both servers, including when `stream` is true.
 
 ## Deployment shapes
 
