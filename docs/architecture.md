@@ -21,7 +21,11 @@ flowchart TD
 ```
 
 Both servers implement the same endpoint contract, share the same
-provider adapters, and share the same auth and config layers. A
+provider adapters, and share the same auth and config layers. Both
+set `X-Request-Id` on every HTTP response: the Mojo server through
+flare's `RequestId` middleware, and the FastAPI server by echoing an
+inbound id or generating `req-` plus a monotonic counter. See
+[docs/configuration.md](configuration.md#request-id). A
 deployment chooses one or the other at startup: production ships the
 Mojo static binary as the image entrypoint (`Dockerfile`), while
 `uv run opengateway` brings up the FastAPI dev server for working on the
