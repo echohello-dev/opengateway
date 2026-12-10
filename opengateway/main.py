@@ -33,6 +33,7 @@ from opengateway.mojo_bridge.routing import (
     resolve_route,
 )
 from opengateway.mojo_bridge.stream import _extract_total_tokens
+from opengateway.request_id import RequestIdMiddleware
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
 
@@ -122,6 +123,8 @@ app = FastAPI(
     description="Open-source AI gateway. All features free.",
 )
 app.add_middleware(HttpMetricsMiddleware)
+# Outermost, so health, metrics, errors, and streams all carry the id.
+app.add_middleware(RequestIdMiddleware)
 
 
 def _error_message(detail: object) -> str:

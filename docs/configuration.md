@@ -98,6 +98,10 @@ When the primary provider returns a retryable failure (`5xx`, `429`, connection 
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning and emit the canonical `[DONE]` terminator; the client sees a clean stream end, not a silent provider swap mid-flight.
 
+## Request id
+
+Both servers set `X-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. An inbound `X-Request-Id` is echoed unchanged. When the header is missing or empty, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a response header only. It is not added to the error envelope.
+
 ## Prometheus metrics (FastAPI)
 
 `GET /metrics` returns a Prometheus text exposition. The route is unauthenticated, matching the Mojo server. `ENABLE_METRICS=false` disables both the route (404) and recording.
