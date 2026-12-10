@@ -571,6 +571,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         "health_check",
         "authenticate_authorization",
         "resolve_provider_module",
+        "render_token_metrics",
         "AuthResult",
     }
     for name in expected:

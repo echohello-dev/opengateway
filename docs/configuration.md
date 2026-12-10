@@ -120,7 +120,7 @@ The scrape is process-local and uses a private registry, so it does not include 
 
 `opengateway_tokens_total` counts `usage.total_tokens` from a successful FastAPI chat completion, labelled by the request `model`. A missing or zero total adds nothing. A stream the client closes before it finishes adds nothing. Failed requests add nothing. `ENABLE_METRICS=false` leaves the counter at zero.
 
-The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_requests_total`, `flare_http_request_duration_seconds`, plus the in-flight gauge and error counter). Those names are not the same series. The Mojo scrape still does not export token totals.
+The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_requests_total`, `flare_http_request_duration_seconds`, plus the in-flight gauge and error counter). Those HTTP names are not the same series. The scrape appends `opengateway_tokens_total`, the same series name as FastAPI, counted by the Mojo bridge from `usage.total_tokens` on a successful chat completion and labelled by the request `model`. A missing or zero total adds nothing. A stream the client cancels before it finishes adds nothing. A request that fails before a completion is returned adds nothing. A stream that already carried a usage object and then fails mid-flight still counts that total, matching the FastAPI server. `ENABLE_METRICS` does not apply here: the route stays on and the counter keeps recording. Worker threads share one process-wide counter.
 
 ## TLS termination (in-binary)
 

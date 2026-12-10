@@ -18,6 +18,7 @@ from opengateway.mojo_bridge.routing import (
     estimate_request_cost_usd,
     resolve_route,
 )
+from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.providers.base import ChatRequest
 
 logger = logging.getLogger("opengateway.mojo_bridge.chat")
@@ -70,7 +71,9 @@ def chat_completion(
             extra={"model": body["model"], "fallback": used_module},
         )
     usage = result.get("usage") or {}
-    record_usage_for(auth.key_id, int(usage.get("total_tokens", 0)))
+    total_tokens = int(usage.get("total_tokens", 0) or 0)
+    record_usage_for(auth.key_id, total_tokens)
+    observe_bridge_tokens(str(body["model"]), total_tokens)
     return result
 
 

@@ -162,7 +162,8 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
     """Outermost application handler.
 
     Intercepts ``GET /metrics`` before the middleware stack and renders
-    the ``Metrics`` registry as Prometheus text exposition. Everything
+    the ``Metrics`` registry as Prometheus text exposition, then appends
+    ``opengateway_tokens_total`` from the Python bridge. Everything
     else delegates to the wrapped stack.
 
     The registry is shared across worker copies (the middleware holds
@@ -181,7 +182,16 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
 
     def serve(self, req: Request) raises -> Response:
         if req.url == "/metrics":
-            var resp = ok(self.inner.render())
+            var body = self.inner.render()
+            # Token totals are recorded in the bridge so the unary and
+            # streaming paths share one counter. A bridge failure must
+            # not hide flare's HTTP series.
+            try:
+                var extra = String(py=_import_bridge().render_token_metrics())
+                body += extra
+            except:
+                pass
+            var resp = ok(body)
             resp.headers.set(
                 "Content-Type", "text/plain; version=0.0.4; charset=utf-8"
             )
