@@ -10,6 +10,7 @@ import importlib
 import logging
 from typing import Any
 
+from opengateway.errors import ProviderAdapterMissingError
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
@@ -223,10 +224,20 @@ def _load_provider_class(provider_module: str) -> Any:
     rather than deriving a class name from the module name, so provider
     modules are free to name their class ``OpenAIProvider`` (not
     ``OpenaiProvider``) or anything else.
+
+    A missing module raises :class:`ProviderAdapterMissingError` so both
+    servers can return 503 before any upstream call. A missing import
+    inside an installed adapter still propagates.
     """
     from opengateway.providers.base import BaseProvider
 
-    module = importlib.import_module(provider_module)
+    try:
+        module = importlib.import_module(provider_module)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or ""
+        if missing == provider_module or provider_module.startswith(f"{missing}."):
+            raise ProviderAdapterMissingError(provider_module) from exc
+        raise
     for attr in vars(module).values():
         if isinstance(attr, type) and issubclass(attr, BaseProvider) and attr is not BaseProvider:
             return attr

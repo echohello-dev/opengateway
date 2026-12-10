@@ -162,7 +162,9 @@ The kinds and status codes are listed in
 [docs/configuration.md](configuration.md#error-responses).
 The FastAPI dev server adds HTTP 503 `configuration_error` when a
 matched provider has no API key. The Mojo bridge surfaces that case
-as 502 `upstream_error` from the provider call.
+as 502 `upstream_error` from the provider call. A routed model whose
+primary adapter module is not installed is 503 `configuration_error`
+on both servers, including when `stream` is true.
 
 ## Deployment shapes
 
