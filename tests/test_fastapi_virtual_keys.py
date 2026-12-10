@@ -704,6 +704,7 @@ async def test_fastapi_stream_client_disconnect_does_not_record(
         stream,
         first,
         key_id="vk_test",
+        model="local-writer",
         cancel=threading.Event(),
         on_mid_stream_error=lambda exc: None,
     )

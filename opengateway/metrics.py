@@ -54,6 +54,12 @@ ERRORS = Counter(
     ("method", "path"),
     registry=REGISTRY,
 )
+TOKENS = Counter(
+    "opengateway_tokens",
+    "Tokens reported by successful FastAPI chat completions.",
+    ("model",),
+    registry=REGISTRY,
+)
 
 
 def reset_metrics() -> None:
@@ -61,6 +67,7 @@ def reset_metrics() -> None:
     REQUESTS.clear()
     DURATION.clear()
     ERRORS.clear()
+    TOKENS.clear()
     IN_FLIGHT.set(0)
 
 
@@ -78,6 +85,17 @@ def observe_http_request(method: str, path: str, status: int, duration_seconds: 
     DURATION.labels(method, path).observe(duration_seconds)
     if status >= 500:
         ERRORS.labels(method, path).inc()
+
+
+def observe_tokens(model: str, total_tokens: int) -> None:
+    """Count ``usage.total_tokens`` from a finished chat completion.
+
+    A missing or zero total adds nothing. When metrics are disabled the
+    counter stays at zero, matching the HTTP middleware.
+    """
+    if total_tokens <= 0 or not get_settings().enable_metrics:
+        return
+    TOKENS.labels(model).inc(total_tokens)
 
 
 def render_metrics() -> tuple[bytes, str]:

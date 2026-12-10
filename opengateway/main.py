@@ -18,7 +18,7 @@ from opengateway.errors import (
     error_envelope,
     error_type_for_status,
 )
-from opengateway.metrics import HttpMetricsMiddleware, render_metrics
+from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
     _enforce_rate_limit,
@@ -75,6 +75,7 @@ async def _relay_chat_stream(
     first_chunk: str | None,
     *,
     key_id: str,
+    model: str,
     cancel: threading.Event,
     on_mid_stream_error: Callable[[StreamFallbackError], None],
 ) -> AsyncGenerator[str, None]:
@@ -111,6 +112,7 @@ async def _relay_chat_stream(
     finally:
         if not client_gone:
             record_usage_for(key_id, total_tokens)
+            observe_tokens(model, total_tokens)
         cancel.set()
         await stream.aclose()
 
@@ -258,6 +260,7 @@ async def chat_completions(
                 stream,
                 first_chunk,
                 key_id=virtual_key.key_id,
+                model=body.model,
                 cancel=cancel,
                 on_mid_stream_error=_log_mid_stream,
             ),
@@ -291,7 +294,9 @@ async def chat_completions(
             fallback=used_module,
         )
     usage = envelope.get("usage") or {}
-    record_usage_for(virtual_key.key_id, int(usage.get("total_tokens", 0)))
+    total_tokens = int(usage.get("total_tokens") or 0)
+    record_usage_for(virtual_key.key_id, total_tokens)
+    observe_tokens(body.model, total_tokens)
     return JSONResponse(content=envelope)
 
 
