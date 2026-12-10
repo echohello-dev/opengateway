@@ -1,7 +1,8 @@
-"""FastAPI Prometheus scrape (issue #79)."""
+"""FastAPI Prometheus scrape (issue #79) and token totals (issue #89)."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 
 import pytest
@@ -187,3 +188,140 @@ def test_in_flight_and_server_error() -> None:
         == 1.0
     )
     assert in_flight() == 0.0
+
+
+_ROOT_KEY = "sk-root-change-me"
+_ROOT = {"Authorization": f"Bearer {_ROOT_KEY}"}
+_CHAT = {"model": "local-writer", "messages": [{"role": "user", "content": "hi"}]}
+_USAGE_12 = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+
+
+def _route_fake(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROOT_KEY", _ROOT_KEY)
+    monkeypatch.setenv(
+        "ROUTES_JSON",
+        json.dumps([{"model": "local-writer", "primary": "opengateway.providers.fake"}]),
+    )
+    get_settings.cache_clear()
+
+
+def _token_total(client: TestClient, model: str = "local-writer") -> float:
+    samples = _samples(client.get("/metrics").text)
+    return _value(samples, "opengateway_tokens_total", model=model)
+
+
+def test_successful_chat_counts_tokens_by_model(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake(monkeypatch)
+    _register_fake_provider(["ok"], usage=_USAGE_12)
+
+    response = client.post("/v1/chat/completions", json=_CHAT, headers=_ROOT)
+
+    assert response.status_code == 200
+    assert _token_total(client) == 12.0
+
+
+def test_stream_counts_tokens_from_the_usage_chunk(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake(monkeypatch)
+    _register_fake_provider(
+        ["Hello"], usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    )
+
+    response = client.post("/v1/chat/completions", json={**_CHAT, "stream": True}, headers=_ROOT)
+
+    assert response.status_code == 200
+    assert response.text.endswith("data: [DONE]\n\n")
+    assert _token_total(client) == 7.0
+
+
+def test_zero_usage_and_rejected_chat_add_no_tokens(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake(monkeypatch)
+    _register_fake_provider(
+        ["ok"], usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    )
+
+    counted = client.post("/v1/chat/completions", json=_CHAT, headers=_ROOT)
+    rejected = client.post("/v1/chat/completions", json=_CHAT)
+
+    assert counted.status_code == 200
+    assert rejected.status_code == 401
+    assert _token_total(client) == 0.0
+
+
+def test_stream_without_usage_adds_no_tokens(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake(monkeypatch)
+    _register_fake_provider(["Hello"], usage=None)
+
+    response = client.post("/v1/chat/completions", json={**_CHAT, "stream": True}, headers=_ROOT)
+
+    assert response.status_code == 200
+    assert _token_total(client) == 0.0
+
+
+def test_disabled_metrics_do_not_count_tokens(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_mojo_bridge import _register_fake_provider
+
+    _route_fake(monkeypatch)
+    monkeypatch.setenv("ENABLE_METRICS", "false")
+    get_settings.cache_clear()
+    _register_fake_provider(["ok"], usage=_USAGE_12)
+
+    response = client.post("/v1/chat/completions", json=_CHAT, headers=_ROOT)
+
+    assert response.status_code == 200
+    text, _content_type = render_metrics()
+    samples = _samples(text.decode())
+    assert _value(samples, "opengateway_tokens_total", model="local-writer") == 0.0
+
+
+async def test_stream_disconnect_does_not_count_tokens() -> None:
+    import asyncio
+    import threading
+
+    from opengateway.main import _relay_chat_stream
+
+    async def upstream():
+        yield json.dumps(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": None}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9},
+            }
+        )
+        await asyncio.Event().wait()
+
+    stream = upstream()
+    first = await stream.__anext__()
+    relay = _relay_chat_stream(
+        stream,
+        first,
+        key_id="vk_test",
+        model="local-writer",
+        cancel=threading.Event(),
+        on_mid_stream_error=lambda exc: None,
+    )
+    frame = await relay.__anext__()
+    assert frame.startswith("data:")
+    await relay.aclose()
+
+    text, _content_type = render_metrics()
+    samples = _samples(text.decode())
+    assert _value(samples, "opengateway_tokens_total", model="local-writer") == 0.0
