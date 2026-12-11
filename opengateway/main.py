@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import structlog
@@ -18,6 +19,7 @@ from opengateway.errors import (
     error_envelope,
     error_type_for_status,
 )
+from opengateway.log_setup import configure_logging, uvicorn_log_level
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
@@ -119,10 +121,19 @@ async def _relay_chat_stream(
 
 # --- App ---
 
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Apply ``LOG_LEVEL`` before the first request, including under uvicorn."""
+    configure_logging()
+    yield
+
+
 app = FastAPI(
     title="OpenGateway",
     version="0.1.0",
     description="Open-source AI gateway. All features free.",
+    lifespan=_lifespan,
 )
 app.add_middleware(HttpMetricsMiddleware)
 # Outermost, so health, metrics, errors, and streams all carry the id.
@@ -305,10 +316,12 @@ def cli() -> None:
     import uvicorn
 
     settings = get_settings()
+    configure_logging(settings.log_level)
     uvicorn.run(
         "opengateway.main:app",
         host=settings.host,
         port=settings.port,
         workers=settings.workers,
         reload=settings.debug,
+        log_level=uvicorn_log_level(settings.log_level),
     )
