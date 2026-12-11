@@ -64,7 +64,7 @@ Both servers return a failed chat as one JSON object. The body is not a framewor
 | 400 | `invalid_request_error` | The body is not a JSON object, or `model` / `messages` is missing or empty. Also an unknown model. |
 | 401 | `authentication_error` | The bearer token is missing or invalid. Auth is checked before the body. |
 | 403 | `permission_error` | The model is outside the key's allow-list. |
-| 429 | `rate_limit_error` | Token budget, USD cost cap, or per-key RPM. |
+| 429 | `rate_limit_error` | Token budget, USD cost cap, per-key RPM, or per-key TPM. |
 | 502 | `upstream_error` | The provider call failed. |
 | 503 | `configuration_error` | The route matched, but the provider cannot be called. Both servers: that provider has no API key, or the primary adapter module is not installed. |
 
@@ -128,6 +128,12 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 ## Per-key request rate
 
 `rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 and the message includes `rate limit`. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
+
+## Per-key token rate
+
+`tpm_limit` on a virtual key is a tokens-per-minute cap. The bridge checks it after the per-key RPM limit and before any provider call. A denial is HTTP 429 and the message includes `rate limit` and `tpm`. The check is a no-op when the key has no `tpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request.
+
+The reservation is an upper bound, the same bias as the cost cap. Prompt tokens are the JSON length of `messages` divided by 4, and at least 1. Completion tokens are the request `max_tokens`, otherwise the route's `max_output_tokens`, otherwise 4096. An admission adds that estimate to a weighted sliding window. A denial adds nothing. Actual `usage` is not added on top, so the window can sit above the real spend. The buckets are separate from the RPM buckets. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `tpm_limit`.
 
 ## Provider fallback
 

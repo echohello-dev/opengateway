@@ -31,6 +31,7 @@ from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
     _enforce_model_access,
     _enforce_rate_limit,
+    _enforce_tpm,
     _load_provider_class,
     _validate_request,
 )
@@ -278,6 +279,7 @@ def start_streaming_chat(
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+    _enforce_tpm(auth.key_id, auth.tpm_limit, route, body)
 
     # Pre-flight the primary provider's API key. Without this, the
     # pump thread would fail after we've already returned

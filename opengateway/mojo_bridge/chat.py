@@ -16,6 +16,7 @@ from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     chat_with_fallback,
     estimate_request_cost_usd,
+    estimate_request_tokens,
     resolve_route,
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
@@ -56,6 +57,7 @@ def chat_completion(
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+    _enforce_tpm(auth.key_id, auth.tpm_limit, route, body)
 
     fallback_module = (
         _module_name_for(route.fallback) if route is not None and route.fallback else None
@@ -162,6 +164,34 @@ def _enforce_rate_limit(key_id: str, rpm_limit: int | None) -> None:
         return
     if not limiter.allow(key_id, rpm_limit):
         raise PermissionError(f"rate limit exceeded: {rpm_limit} rpm")
+
+
+def _enforce_tpm(
+    key_id: str,
+    tpm_limit: int | None,
+    route: Any,
+    body: dict[str, Any],
+) -> None:
+    """Per-key TPM check against the distributed limiter.
+
+    No-op when the key has no ``tpm_limit`` or no limiter is
+    configured. Fails open on Redis errors (see ratelimit.py).
+
+    The raised message contains ``rate limit`` so the bridge's
+    exception mapper routes it to HTTP 429 / ``rate_limit_error``.
+    FastAPI calls the same helper, after RPM and before provider
+    resolution. A denial does not reserve tokens.
+    """
+    if tpm_limit is None:
+        return
+    from opengateway.mojo_bridge.ratelimit import get_limiter
+
+    limiter = get_limiter()
+    if limiter is None:
+        return
+    tokens = estimate_request_tokens(route, body)
+    if not limiter.allow_tokens(key_id, tpm_limit, tokens):
+        raise PermissionError(f"rate limit exceeded: {tpm_limit} tpm")
 
 
 def _to_chat_request(body: dict[str, Any], *, stream: bool = False) -> ChatRequest:
