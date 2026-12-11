@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any
 
+from opengateway.config import RouteRule
 from opengateway.errors import ProviderNotConfiguredError
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
@@ -40,6 +41,7 @@ from opengateway.mojo_bridge.routing import (
     resolve_route,
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
+from opengateway.request_log import log_chat_outcome
 from opengateway.sse import format_data_event
 
 logger = logging.getLogger("opengateway.mojo_bridge.stream")
@@ -54,25 +56,44 @@ _QUEUE_MAXSIZE = 64
 _DONE_FRAME = "data: [DONE]\n\n"
 
 
-def _extract_total_tokens(chunk: str) -> int:
-    """Pull ``usage.total_tokens`` out of a raw SSE chunk payload.
+def _extract_usage(chunk: str) -> dict[str, int] | None:
+    """Pull token counts out of a raw SSE chunk payload.
 
-    Returns 0 when the chunk carries no usage object (every chunk
+    Returns None when the chunk carries no usage object (every chunk
     except the final one, when ``stream_options.include_usage`` is
-    set). Parse failures are treated as no-usage — the frame must
+    set). Parse failures are treated as no-usage. The frame must
     flow to the client regardless.
     """
     if '"usage"' not in chunk:
-        return 0
+        return None
     import json
 
     try:
-        usage = json.loads(chunk).get("usage")
+        raw = json.loads(chunk).get("usage")
     except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        return None
+    prompt = _usage_count(raw.get("prompt_tokens"))
+    completion = _usage_count(raw.get("completion_tokens"))
+    total = _usage_count(raw.get("total_tokens"))
+    if total == 0:
+        total = prompt + completion
+    if total == 0:
+        return None
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+
+
+def _usage_count(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
-    if not usage:
+    if value < 0:
         return 0
-    return int(usage.get("total_tokens", 0))
+    return int(value)
 
 
 class StreamHandle:
@@ -92,11 +113,20 @@ class StreamHandle:
         primary_module: str,
         fallback_module: str | None,
         key_id: str = "",
+        *,
+        started: float | None = None,
+        route: RouteRule | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
         self._fallback_module = fallback_module
         self._key_id = key_id
+        model = body.get("model")
+        self._model = model if isinstance(model, str) else ""
+        self._started = time.perf_counter() if started is None else started
+        self._route = route
+        self._usage: dict[str, int] | None = None
+        self._logged = False
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
 
@@ -146,11 +176,26 @@ class StreamHandle:
             asyncio.run(self._run())
         except Exception:
             logger.exception("streaming pump crashed before event loop start")
+            self._emit_log()
         finally:
             self._offer(None)
 
+    def _emit_log(self) -> None:
+        """One JSON line for this stream. Safe to call twice."""
+        if self._logged:
+            return
+        self._logged = True
+        log_chat_outcome(
+            key_id=self._key_id,
+            model=self._model,
+            status=200,
+            started=self._started,
+            stream=True,
+            usage=self._usage,
+            route=self._route,
+        )
+
     async def _run(self) -> None:
-        total_tokens = 0
         try:
             async for chunk in chat_stream_with_fallback(
                 self._body,
@@ -158,7 +203,9 @@ class StreamHandle:
                 fallback_module=self._fallback_module,
                 cancel=self._cancel,
             ):
-                total_tokens = _extract_total_tokens(chunk) or total_tokens
+                found = _extract_usage(chunk)
+                if found is not None:
+                    self._usage = found
                 self._offer(format_data_event(chunk))
             self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
@@ -182,11 +229,12 @@ class StreamHandle:
             if not self._cancel.is_set():
                 self._offer(_DONE_FRAME)
         finally:
+            total_tokens = self._usage["total_tokens"] if self._usage else 0
             if not self._cancel.is_set():
                 record_usage_for(self._key_id, total_tokens)
-                model = self._body.get("model")
-                if isinstance(model, str):
-                    observe_bridge_tokens(model, total_tokens)
+                if self._model:
+                    observe_bridge_tokens(self._model, total_tokens)
+            self._emit_log()
 
     def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
         """Put ``item`` on the queue with backpressure, respecting cancel.
@@ -211,6 +259,8 @@ def start_streaming_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    *,
+    started: float | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the pump thread.
 
@@ -219,6 +269,8 @@ def start_streaming_chat(
     ``__init__``), so the Mojo handler can return a non-SSE error
     response before any streaming headers are emitted.
     """
+    if started is None:
+        started = time.perf_counter()
     auth = authenticate_authorization(authorization)
     _validate_request(body)
     _enforce_model_access(auth, body["model"])
@@ -267,6 +319,8 @@ def start_streaming_chat(
         primary_module=resolved_primary,
         fallback_module=fallback_module,
         key_id=auth.key_id,
+        started=started,
+        route=route,
     )
     handle.start()
     return {"status": 200, "handle": handle}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +10,7 @@ import structlog
 from fastapi import HTTPException, Request
 
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
+from opengateway.request_log import log_chat_outcome
 
 logger = structlog.get_logger()
 
@@ -40,6 +42,17 @@ class VirtualKey:
         if self.max_budget is None:
             return True
         return self.budget_used < self.max_budget
+
+
+def _log_auth_failure(started: float) -> None:
+    """Log a FastAPI 401. The body has not been read, so the model is unknown."""
+    log_chat_outcome(
+        key_id="",
+        model="",
+        status=401,
+        started=started,
+        stream=False,
+    )
 
 
 def _virtual_key_from_result(result: AuthResult, *, key_hash: str) -> VirtualKey:
@@ -93,12 +106,14 @@ class AuthService:
         virtual key store, so the dev server accepts the same keys as
         the Mojo server.
         """
+        started = time.perf_counter()
         token = self._extract_bearer(request)
         if not token:
             # Shared with the Mojo bridge, including REQUIRE_AUTH=false.
             try:
                 result = authenticate_authorization(request.headers.get("authorization"))
             except PermissionError as exc:
+                _log_auth_failure(started)
                 raise HTTPException(status_code=401, detail=str(exc)) from exc
             return _virtual_key_from_result(result, key_hash="anonymous")
 
@@ -125,6 +140,7 @@ class AuthService:
         try:
             result = authenticate_authorization(request.headers.get("authorization"))
         except PermissionError as exc:
+            _log_auth_failure(started)
             raise HTTPException(status_code=401, detail="invalid virtual key") from exc
 
         return _virtual_key_from_result(result, key_hash=key_hash)
