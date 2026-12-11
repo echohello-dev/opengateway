@@ -30,6 +30,27 @@ Accepted values are `DEBUG`, `INFO`, `WARNING`, and `ERROR`, compared case-insen
 
 The Mojo server's flare `StructuredLogger` line, one JSON object per HTTP response, is not filtered. It is an access log, not a leveled application log.
 
+## Chat completion log
+
+Each `POST /v1/chat/completions` writes one JSON object on the `opengateway.request` logger at INFO. `LOG_LEVEL` filters it on both servers. The line is separate from the Mojo flare access log.
+
+| Field | Meaning |
+|---|---|
+| `event` | Always `chat_completion`. |
+| `key_id` | `root`, `anonymous`, or the virtual key id. Empty when auth failed. |
+| `model` | The request `model`. Empty when that field is missing, or when FastAPI rejects a missing token before reading the body. |
+| `status` | HTTP status for this attempt. |
+| `latency_ms` | Milliseconds from the start of the attempt. |
+| `prompt_tokens`, `completion_tokens`, `total_tokens` | From `usage`. Zeros when there is no usage object. |
+| `cost_usd` | USD from the matched `ROUTES_JSON` prices and the actual token counts. Null when the rule has no prices, or when there is no usage object. |
+| `stream` | True for the streaming path. |
+
+The bearer token and the message body are not logged. A stream logs when the pump finishes, including when the client disconnects. Tokens are whatever usage object the stream had already carried. Spend recording is unchanged: a disconnect before the stream finishes still writes nothing to the virtual key. A failure before SSE headers logs at that moment, with zero tokens.
+
+FastAPI checks auth before reading the body, so a missing token logs an empty `model` and `stream` false. The Mojo stream handler already knows the request is a stream, so the same rejection logs `stream` true when the body said so.
+
+`GET /health` and `GET /metrics` do not write this line.
+
 ## Error responses
 
 Both servers return a failed chat as one JSON object. The body is not a framework `detail` wrapper:

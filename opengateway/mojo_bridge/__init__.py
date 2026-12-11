@@ -28,6 +28,7 @@ Public surface (called from Mojo via ``Python.import_module``):
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from opengateway.errors import (
@@ -38,9 +39,10 @@ from opengateway.errors import (
 from opengateway.log_setup import configure_logging
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
-from opengateway.mojo_bridge.routing import resolve_provider_module
+from opengateway.mojo_bridge.routing import resolve_provider_module, resolve_route
 from opengateway.mojo_bridge.stream import start_streaming_chat
 from opengateway.mojo_bridge.token_metrics import render_token_metrics
+from opengateway.request_log import log_chat_outcome
 
 __all__ = [
     "handle_chat",
@@ -75,11 +77,29 @@ def handle_chat(
     - Any other exception: 500.
     """
     configure_logging()
+    started = time.perf_counter()
     try:
         result = chat_completion(body, authorization, provider_module)
+        _log_bridge_attempt(
+            body,
+            authorization,
+            200,
+            started,
+            stream=False,
+            usage=_usage_mapping(result),
+        )
         return {"status": 200, "body": _json_dumps(result)}
     except Exception as exc:
-        return _map_exception(exc)
+        envelope = _map_exception(exc)
+        _log_bridge_attempt(
+            body,
+            authorization,
+            int(envelope["status"]),
+            started,
+            stream=False,
+            usage=None,
+        )
+        return envelope
 
 
 def handle_chat_stream(
@@ -96,10 +116,60 @@ def handle_chat_stream(
     handler can respond with a plain (non-SSE) error.
     """
     configure_logging()
+    started = time.perf_counter()
     try:
-        return start_streaming_chat(body, authorization, provider_module)
+        return start_streaming_chat(body, authorization, provider_module, started=started)
     except Exception as exc:
-        return _map_exception(exc)
+        envelope = _map_exception(exc)
+        _log_bridge_attempt(
+            body,
+            authorization,
+            int(envelope["status"]),
+            started,
+            stream=True,
+            usage=None,
+        )
+        return envelope
+
+
+def _log_bridge_attempt(
+    body: dict[str, Any],
+    authorization: str | None,
+    status: int,
+    started: float,
+    *,
+    stream: bool,
+    usage: dict[str, Any] | None,
+) -> None:
+    """Log one Mojo-bridge attempt. Auth is best-effort and never raises."""
+    model = body.get("model")
+    model_name = model if isinstance(model, str) else ""
+    route = None
+    if model_name and usage is not None:
+        route, _module = resolve_route(model_name)
+    log_chat_outcome(
+        key_id=_key_id_for_log(authorization),
+        model=model_name,
+        status=status,
+        started=started,
+        stream=stream,
+        usage=usage,
+        route=route,
+    )
+
+
+def _key_id_for_log(authorization: str | None) -> str:
+    try:
+        return authenticate_authorization(authorization).key_id
+    except Exception:
+        return ""
+
+
+def _usage_mapping(result: dict[str, Any]) -> dict[str, Any] | None:
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        return usage
+    return None
 
 
 def _map_exception(exc: Exception) -> dict[str, Any]:

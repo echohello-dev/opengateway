@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from opengateway.auth import AuthService, VirtualKey
-from opengateway.config import get_settings
+from opengateway.config import RouteRule, get_settings
 from opengateway.errors import (
     ProviderAdapterMissingError,
     error_envelope,
@@ -34,8 +35,9 @@ from opengateway.mojo_bridge.routing import (
     chat_with_fallback,
     resolve_route,
 )
-from opengateway.mojo_bridge.stream import _extract_total_tokens
+from opengateway.mojo_bridge.stream import _extract_usage
 from opengateway.request_id import RequestIdMiddleware
+from opengateway.request_log import log_chat_outcome
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
 
@@ -80,22 +82,25 @@ async def _relay_chat_stream(
     model: str,
     cancel: threading.Event,
     on_mid_stream_error: Callable[[StreamFallbackError], None],
+    started: float,
+    route: RouteRule | None,
 ) -> AsyncGenerator[str, None]:
     """Forward upstream chunks as SSE and record usage when the stream finishes.
 
     A client disconnect (``GeneratorExit`` or task cancellation) skips
-    the usage write, matching the Mojo bridge pump.
+    the usage write, matching the Mojo bridge pump. The JSON chat log
+    still records whatever usage the stream had already carried.
     """
-    total_tokens = 0
+    usage: dict[str, int] | None = None
     client_gone = False
 
     def note(chunk: str | None) -> None:
-        nonlocal total_tokens
+        nonlocal usage
         if not chunk:
             return
-        found = _extract_total_tokens(chunk)
-        if found:
-            total_tokens = found
+        found = _extract_usage(chunk)
+        if found is not None:
+            usage = found
 
     try:
         try:
@@ -112,9 +117,19 @@ async def _relay_chat_stream(
             raise
         yield "data: [DONE]\n\n"
     finally:
+        total_tokens = usage["total_tokens"] if usage else 0
         if not client_gone:
             record_usage_for(key_id, total_tokens)
             observe_tokens(model, total_tokens)
+        log_chat_outcome(
+            key_id=key_id,
+            model=model,
+            status=200,
+            started=started,
+            stream=True,
+            usage=usage,
+            route=route,
+        )
         cancel.set()
         await stream.aclose()
 
@@ -193,7 +208,53 @@ async def chat_completions(
     virtual_key: VirtualKey = Depends(get_virtual_key),
     router: Router = Depends(get_router),
 ) -> Response:
+    started = time.perf_counter()
+    route_box = _RouteBox()
+    try:
+        return await _complete_chat(
+            request,
+            virtual_key,
+            router,
+            started=started,
+            route_box=route_box,
+        )
+    except HTTPException as exc:
+        # Auth failures never reach here: the dependency logs those
+        # before the body is read. ``route_box`` holds whatever this
+        # attempt resolved before the rejection.
+        log_chat_outcome(
+            key_id=virtual_key.key_id,
+            model=route_box.model,
+            status=exc.status_code,
+            started=started,
+            stream=bool(getattr(request.state, "chat_stream", False)),
+            usage=None,
+            route=route_box.route,
+        )
+        raise
+
+
+class _RouteBox:
+    """Mutable slot so a raised ``HTTPException`` can still name the model."""
+
+    def __init__(self) -> None:
+        self.model = ""
+        self.route: RouteRule | None = None
+
+
+async def _complete_chat(
+    request: Request,
+    virtual_key: VirtualKey,
+    router: Router,
+    *,
+    started: float,
+    route_box: _RouteBox,
+) -> Response:
     payload = await _read_json_object(request)
+    raw_model = payload.get("model")
+    if isinstance(raw_model, str):
+        route_box.model = raw_model
+    request.state.chat_stream = payload.get("stream") is True
     try:
         _validate_request(payload)
     except ValueError as exc:
@@ -202,6 +263,9 @@ async def chat_completions(
         body = ChatCompletionRequest.model_validate(payload)
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail="invalid request body") from exc
+
+    route_box.model = body.model
+    request.state.chat_stream = body.stream
 
     if not virtual_key.has_model_access(body.model):
         raise HTTPException(
@@ -216,6 +280,7 @@ async def chat_completions(
     # provider resolution, so a capped or rate-limited key is 429 rather
     # than 503 when the upstream key is unset.
     route, _resolved_module = resolve_route(body.model)
+    route_box.route = route
     try:
         _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
         _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
@@ -274,6 +339,8 @@ async def chat_completions(
                 model=body.model,
                 cancel=cancel,
                 on_mid_stream_error=_log_mid_stream,
+                started=started,
+                route=route,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -304,10 +371,20 @@ async def chat_completions(
             primary=primary_module,
             fallback=used_module,
         )
-    usage = envelope.get("usage") or {}
-    total_tokens = int(usage.get("total_tokens") or 0)
+    raw_usage = envelope.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else None
+    total_tokens = int((usage or {}).get("total_tokens") or 0)
     record_usage_for(virtual_key.key_id, total_tokens)
     observe_tokens(body.model, total_tokens)
+    log_chat_outcome(
+        key_id=virtual_key.key_id,
+        model=body.model,
+        status=200,
+        started=started,
+        stream=False,
+        usage=usage,
+        route=route,
+    )
     return JSONResponse(content=envelope)
 
 

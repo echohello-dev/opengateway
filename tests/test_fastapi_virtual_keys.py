@@ -707,6 +707,8 @@ async def test_fastapi_stream_client_disconnect_does_not_record(
         model="local-writer",
         cancel=threading.Event(),
         on_mid_stream_error=lambda exc: None,
+        started=0.0,
+        route=None,
     )
     frame = await relay.__anext__()
     assert frame.startswith("data:")
