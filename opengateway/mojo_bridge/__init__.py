@@ -35,6 +35,7 @@ from opengateway.errors import (
     ProviderNotConfiguredError,
     error_envelope,
 )
+from opengateway.log_setup import configure_logging
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import chat_completion, health_check
 from opengateway.mojo_bridge.routing import resolve_provider_module
@@ -73,6 +74,7 @@ def handle_chat(
     - ``RuntimeError`` (upstream failure): 502.
     - Any other exception: 500.
     """
+    configure_logging()
     try:
         result = chat_completion(body, authorization, provider_module)
         return {"status": 200, "body": _json_dumps(result)}
@@ -93,6 +95,7 @@ def handle_chat_stream(
     ``{"status", "body"}`` envelope shape as :func:`handle_chat` so the
     handler can respond with a plain (non-SSE) error.
     """
+    configure_logging()
     try:
         return start_streaming_chat(body, authorization, provider_module)
     except Exception as exc:

@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from opengateway.config import get_settings
+from opengateway.log_setup import configure_logging
 
 _GATEWAY_ENV_VARS = (
     "ROOT_KEY",
@@ -30,6 +31,7 @@ _GATEWAY_ENV_VARS = (
     "DATABASE_URL",
     "REDIS_URL",
     "ENABLE_METRICS",
+    "LOG_LEVEL",
 )
 
 
@@ -39,5 +41,8 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     for var in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()
+    # Pass the level in. Calling configure_logging() with no argument
+    # would cache Settings before the test sets env vars.
+    configure_logging("INFO")
     yield
     get_settings.cache_clear()

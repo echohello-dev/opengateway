@@ -16,11 +16,19 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `PORT` | `8080` | Bind port. |
 | `WORKERS` | `1` | uvicorn workers (Python only). |
 | `DEBUG` | `false` | Reload on file changes. |
-| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
+| `LOG_LEVEL` | `INFO` | Python log level for both servers. See [Log level](#log-level). |
 | `REQUIRE_AUTH` | `true` | When `true`, a chat request with no bearer token is 401. When `false`, that request is an anonymous caller. A presented token is still checked. See [Optional authentication](#optional-authentication). |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
+
+## Log level
+
+`LOG_LEVEL` filters Python logs on both servers. structlog (the FastAPI app and the provider adapters) and the `opengateway` stdlib logger (the Mojo bridge) drop records below the level. The default is `INFO`.
+
+Accepted values are `DEBUG`, `INFO`, `WARNING`, and `ERROR`, compared case-insensitively. Any other value is treated as `INFO`, and a warning is logged once. `uv run opengateway` passes the same level to uvicorn.
+
+The Mojo server's flare `StructuredLogger` line, one JSON object per HTTP response, is not filtered. It is an access log, not a leveled application log.
 
 ## Error responses
 
