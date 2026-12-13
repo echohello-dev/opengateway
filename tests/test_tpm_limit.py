@@ -180,6 +180,29 @@ def _redis_limiter(
     return RedisRateLimiter("redis://localhost/0"), memory
 
 
+def test_redis_rpm_window_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    limiter, memory = _redis_limiter(monkeypatch, now=150.0)
+    memory.data["opengateway:ratelimit:vk:1"] = 8
+
+    # Halfway through the minute, four previous requests still count.
+    assert limiter.allow("vk", 5) is True
+    assert memory.expires["opengateway:ratelimit:vk:2"] == 120
+    assert limiter.allow("vk", 5) is False
+
+
+def test_redis_rpm_error_fails_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    limiter, memory = _redis_limiter(monkeypatch)
+
+    async def unavailable(key: str) -> int:
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(memory, "incr", unavailable)
+    assert limiter.allow("vk", 1) is True
+    assert "redis rate-limit check failed; admitting request" in capsys.readouterr().err
+
+
 def test_token_admission_reserves_and_denial_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
     limiter, memory = _redis_limiter(monkeypatch)
     memory.data["opengateway:ratelimit:tpm:vk:1"] = 80
