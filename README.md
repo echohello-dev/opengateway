@@ -103,7 +103,7 @@ Open [the local workspace](http://127.0.0.1:4173/#overview). The preview runs wi
 
 ## Drop-in Replacement
 
-Point any OpenAI-compatible client at OpenGateway with one line. Same API, same SDK, no code changes.
+For Chat Completions, set your OpenAI client's base URL to the gateway's `/v1` endpoint and use a gateway key.
 
 ```diff
 # Python (openai SDK)
@@ -119,7 +119,7 @@ Point any OpenAI-compatible client at OpenGateway with one line. Same API, same 
 + curl http://localhost:8080/v1/chat/completions ...
 ```
 
-Every OpenAI SDK works without modification. Anthropic, Google GenAI, LiteLLM, and LangChain SDKs work the same way through the provider router.
+Use `POST /v1/chat/completions` for both OpenAI and Anthropic. By default, a `gpt-*` model selects OpenAI and a `claude-*` model selects Anthropic. The gateway does not expose the native Anthropic Messages or Google GenAI APIs.
 
 ---
 
@@ -128,8 +128,8 @@ Every OpenAI SDK works without modification. Anthropic, Google GenAI, LiteLLM, a
 ### Core Infrastructure
 
 - **OpenAI-compatible endpoint.** Same request shape, same response shape, same error format.
-- **Multi-provider support.** OpenAI, Anthropic, AWS Bedrock, Google Vertex, Azure, and more, behind a single API.
-- **Automatic fallbacks.** Seamless failover between providers and models with zero downtime.
+- **Multi-provider support.** OpenAI and Anthropic share one Chat Completions endpoint. See [Providers](#providers) for adapter status.
+- **Automatic fallbacks.** Configure [fallback routes](docs/configuration.md#provider-fallback) to try the fallback provider once on retryable errors.
 - **Streaming (SSE).** Server-sent events out of the box, same wire format as OpenAI.
 
 ### Governance and Security
@@ -171,8 +171,8 @@ flowchart TD
     client["OpenAI-compatible client"] --> api["HTTP API surface<br/>flare on Mojo, default<br/>or FastAPI, Python, opt-in"]
     api --> bridge["PythonObject bridge<br/>only in the Mojo path"]
     bridge -->|"single sync function call<br/>returns envelope dict"| logic["Python business logic<br/>auth, validation, provider dispatch"]
-    logic --> adapters["Provider adapters<br/>opengateway/providers/{openai,anthropic,bedrock,...}.py"]
-    adapters --> upstream["Upstream LLM API<br/>OpenAI / Anthropic / Bedrock / ..."]
+    logic --> adapters["Provider adapters<br/>opengateway/providers/{openai,anthropic}.py"]
+    adapters --> upstream["Upstream LLM API<br/>OpenAI / Anthropic"]
 ```
 
 **Mojo on flare** is the default. Single static binary, sub-50 ms cold start, ~30 MB image, no `pip install` in your container. It hosts the entire HTTP surface natively: routing, middleware, SSE, request-id propagation, structured logging, panic safety, graceful drain. **FastAPI** stays in-tree as the Python-only dev path for local iteration on the bridge or when you need a debugger attached to the Python stack.
