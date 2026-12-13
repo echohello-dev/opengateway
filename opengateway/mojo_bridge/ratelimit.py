@@ -1,9 +1,10 @@
 """Distributed rate limiting for the Mojo bridge.
 
-Per-virtual-key fixed-window RPM enforcement backed by Redis. The
+Per-virtual-key RPM and TPM enforcement backed by Redis. The
 Mojo-side ``RateLimit`` middleware (ADR-003 follow-up 3) is a coarse
-process-level admission gate; this limiter is the per-key counterpart:
-it enforces the ``rpm_limit`` on each virtual key's ``AuthResult``.
+process-level admission gate; this limiter is the per-key counterpart.
+It enforces ``rpm_limit`` and ``tpm_limit`` on each virtual key's
+``AuthResult``. The two caps use separate Redis buckets.
 
 Design notes:
 
@@ -16,7 +17,9 @@ Design notes:
 - Fail-open: if Redis is unreachable the request is admitted and a
   warning is logged. A rate limiter that takes the gateway down with
   it is worse than none.
-- Disabled when ``redis_url`` is unset or the key has no ``rpm_limit``.
+- Disabled when ``redis_url`` is unset, or the key has no ``rpm_limit``
+  (requests) or ``tpm_limit`` (tokens). A TPM admission reserves the
+  pre-call estimate. A denial does not.
 
 Testability seam: ``get_limiter`` is the single construction point;
 tests monkeypatch it with an in-memory fake.
@@ -35,6 +38,16 @@ _limiter: RateLimiter | None = None
 _limiter_initialised = False
 
 
+def projected_sliding_window(
+    prev_count: int,
+    curr_count: int,
+    elapsed_fraction: float,
+    incoming: int = 0,
+) -> float:
+    """Weighted window: the previous minute decays as the current one elapses."""
+    return prev_count * (1.0 - elapsed_fraction) + curr_count + incoming
+
+
 class RateLimiter(Protocol):
     """Per-key admission check seam."""
 
@@ -42,9 +55,13 @@ class RateLimiter(Protocol):
         """Return True if the request may proceed under ``rpm_limit``."""
         ...
 
+    def allow_tokens(self, key_id: str, tpm_limit: int, tokens: int) -> bool:
+        """Return True if ``tokens`` may be reserved under ``tpm_limit``."""
+        ...
+
 
 class RedisRateLimiter:
-    """Weighted sliding-window per-key RPM via Redis."""
+    """Weighted sliding-window per-key RPM and TPM via Redis."""
 
     def __init__(self, redis_url: str) -> None:
         self._redis_url = redis_url
@@ -74,8 +91,44 @@ class RedisRateLimiter:
             if curr_count == 1:
                 await client.expire(curr_bucket, 120)
 
-            estimated = prev_count * (1.0 - elapsed_fraction) + curr_count
+            estimated = projected_sliding_window(prev_count, curr_count, elapsed_fraction)
             return bool(estimated <= rpm_limit)
+        finally:
+            await client.aclose()
+
+    def allow_tokens(self, key_id: str, tpm_limit: int, tokens: int) -> bool:
+        try:
+            return asyncio.run(self._allow_tokens(key_id, tpm_limit, tokens))
+        except Exception:
+            logger.warning("redis token-rate check failed; admitting request", exc_info=True)
+            return True
+
+    async def _allow_tokens(self, key_id: str, tpm_limit: int, tokens: int) -> bool:
+        import redis.asyncio as redis
+
+        client = redis.from_url(self._redis_url)
+        try:
+            now = time.time()
+            window = int(now // 60)
+            elapsed_fraction = (now % 60) / 60.0
+
+            curr_bucket = f"opengateway:ratelimit:tpm:{key_id}:{window}"
+            prev_bucket = f"opengateway:ratelimit:tpm:{key_id}:{window - 1}"
+
+            prev_raw = await client.get(prev_bucket)
+            prev_count = int(prev_raw) if prev_raw else 0
+            curr_raw = await client.get(curr_bucket)
+            curr_count = int(curr_raw) if curr_raw else 0
+            projected = projected_sliding_window(
+                prev_count, curr_count, elapsed_fraction, max(tokens, 0)
+            )
+            if projected > tpm_limit or tokens <= 0:
+                return bool(projected <= tpm_limit)
+
+            await client.incrby(curr_bucket, tokens)
+            if curr_raw is None:
+                await client.expire(curr_bucket, 120)
+            return True
         finally:
             await client.aclose()
 

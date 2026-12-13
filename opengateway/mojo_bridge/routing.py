@@ -6,8 +6,9 @@ between the streaming and non-streaming paths:
 1. ``resolve_route``: look up the ``RouteRule`` for a model. Returns
    ``None`` when the model has no explicit rule; the bridge then falls
    back to the legacy prefix-based provider selection.
-2. ``estimate_request_cost_usd``: best-effort upper bound on what this
-   request will cost upstream. Drives the per-key ``max_cost_usd`` cap.
+2. ``estimate_request_cost_usd`` and ``estimate_request_tokens``:
+   best-effort upper bounds on upstream cost and token use. They drive
+   the per-key ``max_cost_usd`` cap and ``tpm_limit``.
 3. ``chat_with_fallback``: try the primary provider, and on a retryable
    failure (5xx / 429 / connection or timeout error) try a configured
    fallback provider exactly once. Streaming variant falls back only
@@ -144,6 +145,41 @@ def resolve_provider_base_url(provider_module: str) -> str | None:
     return str(value) if value else None
 
 
+def _prompt_tokens(body: dict[str, Any]) -> int:
+    """Upper bound on prompt tokens from the JSON length of ``messages``."""
+    try:
+        prompt_chars = len(json.dumps(body.get("messages", []), default=str))
+    except (TypeError, ValueError):
+        prompt_chars = 0
+    return max(1, prompt_chars // _CHARS_PER_TOKEN)
+
+
+def _completion_ceiling(rule: RouteRule | None, body: dict[str, Any]) -> int:
+    """Worst-case completion tokens for a cap.
+
+    Prefer the request ``max_tokens``, then the route
+    ``max_output_tokens``. 4096 is the last resort so a missing ceiling
+    cannot make the estimate silently zero.
+    """
+    max_completion = body.get("max_tokens")
+    if max_completion is None and rule is not None:
+        max_completion = rule.max_output_tokens
+    if max_completion is None:
+        max_completion = 4096
+    return int(max_completion)
+
+
+def estimate_request_tokens(rule: RouteRule | None, body: dict[str, Any]) -> int:
+    """Upper-bound token reservation for a per-key TPM check.
+
+    Prompt tokens use the same characters-per-token estimate as the
+    cost cap. Completion tokens use :func:`_completion_ceiling`. The
+    reservation is spent when the request is admitted. Actual usage is
+    not added on top.
+    """
+    return _prompt_tokens(body) + _completion_ceiling(rule, body)
+
+
 def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
     """Upper-bound estimate of the upstream dollar cost for ``body``.
 
@@ -153,23 +189,10 @@ def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
     ``max_output_tokens`` (when set). Worst-case is the right bias for
     a cost cap.
     """
-    try:
-        prompt_chars = len(json.dumps(body.get("messages", []), default=str))
-    except (TypeError, ValueError):
-        prompt_chars = 0
-    prompt_tokens = max(1, prompt_chars // _CHARS_PER_TOKEN)
-
-    max_completion = body.get("max_tokens")
-    if max_completion is None:
-        max_completion = rule.max_output_tokens
-    if max_completion is None:
-        # Last-resort ceiling so a misconfigured rule can't make the
-        # estimate silently zero. 4k is a common default for cheap
-        # models and won't over-estimate by orders of magnitude.
-        max_completion = 4096
-
+    prompt_tokens = _prompt_tokens(body)
+    max_completion = _completion_ceiling(rule, body)
     prompt_cost = (prompt_tokens / 1000.0) * rule.input_price_per_1k
-    output_cost = (int(max_completion) / 1000.0) * rule.output_price_per_1k
+    output_cost = (max_completion / 1000.0) * rule.output_price_per_1k
     return prompt_cost + output_cost
 
 

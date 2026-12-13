@@ -25,6 +25,7 @@ from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_me
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
     _enforce_rate_limit,
+    _enforce_tpm,
     _validate_request,
 )
 from opengateway.mojo_bridge.db import record_usage_for
@@ -276,14 +277,16 @@ async def _complete_chat(
     if not virtual_key.is_within_budget():
         raise HTTPException(status_code=429, detail="budget exceeded")
 
-    # Same estimate and per-key RPM check as the Mojo bridge, and before
-    # provider resolution, so a capped or rate-limited key is 429 rather
-    # than 503 when the upstream key is unset.
+    # Same estimate and per-key RPM / TPM checks as the Mojo bridge, and
+    # before provider resolution, so a capped or rate-limited key is 429
+    # rather than 503 when the upstream key is unset.
     route, _resolved_module = resolve_route(body.model)
     route_box.route = route
+    request_body = body.model_dump()
     try:
-        _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
+        _enforce_cost_cap(virtual_key.max_cost_usd, route, request_body)
         _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
+        _enforce_tpm(virtual_key.key_id, virtual_key.tpm_limit, route, request_body)
     except PermissionError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -295,7 +298,6 @@ async def _complete_chat(
         raise HTTPException(status_code=400, detail=f"Unknown model: {body.model}")
 
     primary_module, fallback_module = modules
-    request_body = body.model_dump()
 
     if body.stream:
         cancel = threading.Event()
