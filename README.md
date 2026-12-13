@@ -49,7 +49,7 @@ $ pixi run -e mojo mojo run opengateway/mojo/main.mojo
 opengateway (mojo): listening on 0.0.0.0:8080 with 4 workers
 ```
 
-Or build a ~30 MB distroless container image:
+The [Dockerfile](Dockerfile) packages the Mojo binary with Python 3.12 and the dependencies the bridge needs at runtime.
 
 ```bash
 $ docker build -t opengateway:mojo .
@@ -175,7 +175,7 @@ flowchart TD
     adapters --> upstream["Upstream LLM API<br/>OpenAI / Anthropic"]
 ```
 
-**Mojo on flare** is the default. Single static binary, sub-50 ms cold start, ~30 MB image, no `pip install` in your container. It hosts the entire HTTP surface natively: routing, middleware, SSE, request-id propagation, structured logging, panic safety, graceful drain. **FastAPI** stays in-tree as the Python-only dev path for local iteration on the bridge or when you need a debugger attached to the Python stack.
+**Mojo on flare** is the default. The binary calls Python for authentication and provider requests. Mojo handles routing, middleware, SSE, request-id propagation, structured logging, panic safety, graceful drain. **FastAPI** stays in-tree as the Python-only dev path for local iteration on the bridge or when you need a debugger attached to the Python stack.
 
 Both servers share the same provider adapters, the same auth, the same config. The Mojo to PythonObject boundary is one synchronous function call (`bridge.handle_chat`) that returns an envelope dict so the Mojo handler never catches Python exceptions.
 
