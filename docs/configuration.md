@@ -10,8 +10,8 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
 | `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
-| `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
-| `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
+| `DATABASE_URL` | _(unset)_ | PostgreSQL connection URL for virtual key lookups and token usage recording. |
+| `REDIS_URL` | _(unset)_ | Redis connection URL for per-key request and token limits (RPM and TPM). |
 | `HOST` | `0.0.0.0` | Bind address. |
 | `PORT` | `8080` | Bind port. |
 | `WORKERS` | `1` | uvicorn workers (Python only). |
@@ -21,6 +21,14 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
+
+## Optional stores
+
+Both servers accept the root key without either store. Without `DATABASE_URL`, the gateway skips
+virtual key lookups. Without `REDIS_URL`, it skips per-key RPM and TPM checks.
+
+Copying [`.env.example`](../.env.example) sets both URLs to local services. If you only
+need the root key for local development, comment out both lines in your copy.
 
 ## Log level
 
