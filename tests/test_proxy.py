@@ -127,9 +127,12 @@ class TestProviderConfigFromSettings:
             from opengateway.providers.base import ChatRequest, ChatResponse
 
             class FakeProvider:
-                def __init__(self, api_key: str, base_url: str | None = None) -> None:
+                def __init__(
+                    self, api_key: str, base_url: str | None = None, timeout: int = 60
+                ) -> None:
                     self.api_key = api_key
                     self.base_url = base_url
+                    self.timeout = timeout
 
                 async def chat(self, request: ChatRequest) -> ChatResponse:
                     return ChatResponse(

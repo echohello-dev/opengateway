@@ -280,7 +280,11 @@ async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIE
 
     api_key, base_url = _provider_call_kwargs(provider_module, body)
     provider_cls = _load_provider_class(provider_module)
-    provider = provider_cls(api_key=api_key, base_url=base_url)
+    provider = provider_cls(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=get_settings().default_timeout,
+    )
     try:
         request = _to_chat_request(body)
         response = await provider.chat(request)
@@ -456,7 +460,11 @@ def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BasePro
 
     api_key, base_url = _provider_call_kwargs(provider_module, body)
     provider_cls = _load_provider_class(provider_module)
-    instance: BaseProvider = provider_cls(api_key=api_key, base_url=base_url)
+    instance: BaseProvider = provider_cls(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=get_settings().default_timeout,
+    )
     return instance
 
 

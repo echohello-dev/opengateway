@@ -194,8 +194,8 @@ def _register_fake_provider(
     from opengateway.providers.base import BaseProvider, ChatResponse
 
     class FakeProvider(BaseProvider):
-        def __init__(self, api_key: str, base_url: str | None = None) -> None:
-            super().__init__(api_key, base_url)
+        def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
+            super().__init__(api_key, base_url, timeout)
 
         async def chat(self, request: Any) -> ChatResponse:
             return ChatResponse(
