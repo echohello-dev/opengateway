@@ -12,6 +12,7 @@ Configure the gateway with environment variables or a `.env` file. The default M
 | `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection URL for virtual key lookups and token usage recording. |
 | `REDIS_URL` | _(unset)_ | Redis connection URL for per-key request and token limits (RPM and TPM). |
+| `DEFAULT_TIMEOUT` | `60` | Upstream request timeout in seconds for every provider adapter, on both servers. |
 | `HOST` | `0.0.0.0` | FastAPI only. Bind address. |
 | `PORT` | `8080` | FastAPI only. Bind port. |
 | `WORKERS` | `1` | FastAPI only. Number of uvicorn workers. |
