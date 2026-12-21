@@ -59,7 +59,6 @@ class Settings(BaseSettings):
 
     # Database (unset = root-key-only auth, no persistence)
     database_url: str | None = Field(default=None)
-    database_pool_size: int = Field(default=10)
 
     # Redis (unset = no distributed rate limiting)
     redis_url: str | None = Field(default=None)
