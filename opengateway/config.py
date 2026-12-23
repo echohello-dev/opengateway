@@ -69,8 +69,6 @@ class Settings(BaseSettings):
     openai_base_url: str | None = Field(default=None)
     anthropic_base_url: str | None = Field(default=None)
     default_timeout: int = Field(default=60)
-    max_retries: int = Field(default=2)
-    retry_backoff: float = Field(default=1.0)
 
     # Routes (empty list = prefix-based fallback; see RouteRule docstring).
     # Aliases ``ROUTES_JSON`` for the env var name, falls back to the

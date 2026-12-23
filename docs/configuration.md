@@ -148,6 +148,8 @@ The reservation is an upper bound, the same bias as the cost cap. Prompt tokens 
 
 When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
+That single fallback attempt is the only retry. The primary provider is not retried or backed off, and a route without a `fallback` returns the failure straight away.
+
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning and emit the canonical `[DONE]` terminator; the client sees a clean stream end, not a silent provider swap mid-flight.
 
 ## Request id
