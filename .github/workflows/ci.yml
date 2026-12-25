@@ -136,8 +136,7 @@ jobs:
         working-directory: opengateway/mojo
         run: pixi run -e mojo mojo run test_router.mojo 2>&1 | tail -30 || true
 
-      # Runs the binary the Build step produced. No provider is called:
-      # every request here is rejected before dispatch.
+      # Runs the binary the Build step produced against the mock upstream.
       - name: Smoke test (running binary)
         run: |
           libpython=$(ls "$PWD"/.pixi/envs/mojo/lib/libpython3.*.so | head -1)
