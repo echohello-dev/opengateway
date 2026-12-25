@@ -49,7 +49,13 @@ from flare.http import (
 from flare.net import SocketAddr
 
 from std.python import Python, PythonObject
-from std.python._cpython import GILReleased
+from std.python._cpython import GILAcquired, GILReleased
+
+
+# ── GIL ─────────────────────────────────────────────────────────────────────
+#
+# ``serve`` releases the GIL, so every handler path that touches Python has to
+# take it with ``GILAcquired``. Calling CPython without it segfaults.
 
 
 # ── Bridge (lazily imported Python module) ──────────────────────────────────
@@ -133,6 +139,12 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
         self.handle = handle^
 
     def next(mut self, cancel: Cancel) raises -> Optional[List[UInt8]]:
+        with GILAcquired(Python()):
+            return self._next_locked(cancel)
+
+    def _next_locked(
+        mut self, cancel: Cancel
+    ) raises -> Optional[List[UInt8]]:
         while True:
             if cancel.cancelled():
                 try:
@@ -187,8 +199,11 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
             # streaming paths share one counter. A bridge failure must
             # not hide flare's HTTP series.
             try:
-                var extra = String(py=_import_bridge().render_token_metrics())
-                body += extra
+                with GILAcquired(Python()):
+                    var extra = String(
+                        py=_import_bridge().render_token_metrics()
+                    )
+                    body += extra
             except:
                 pass
             var resp = ok(body)
@@ -209,6 +224,16 @@ def health(req: Request) raises -> Response:
 
 
 def chat_completions(req: Request) raises -> Response:
+    """Hold the GIL while the handler runs.
+
+    The work is in a separate function so that its Python objects are all
+    dropped before the GIL is released.
+    """
+    with GILAcquired(Python()):
+        return _chat_completions_locked(req)
+
+
+def _chat_completions_locked(req: Request) raises -> Response:
     """OpenAI-compatible chat completions — dispatch + SSE.
 
     Both variants share the same auth / validation path. Non-streaming
@@ -227,7 +252,16 @@ def chat_completions(req: Request) raises -> Response:
 
     var auth_header = req.headers.get("authorization")
 
-    var payload = _json_loads(body_text)
+    # An exception left to escape here takes the whole process down.
+    var payload: PythonObject
+    try:
+        # Decode strictly: ``req.text()`` lets invalid UTF-8 through, which
+        # FastAPI rejects.
+        payload = _json_loads(String(from_utf8=Span(req.body)))
+    except:
+        return _json_error(
+            400, "invalid_request_error", "request body must be a JSON object"
+        )
     if not _has_key(payload, "model"):
         return _json_error(400, "invalid_request_error", "missing field: model")
     if not _has_key(payload, "messages"):
@@ -381,7 +415,9 @@ def serve(
             String(num_workers),
             "workers",
         )
-        server.serve_tls(stack^)
+        var tls_py = Python()
+        with GILReleased(tls_py):
+            server.serve_tls(stack^)
         return
 
     server = HttpServer.bind(addr)
@@ -395,8 +431,8 @@ def serve(
     # Release the GIL for the reactor's lifetime. The Mojo runtime
     # initialises CPython with the calling thread holding the GIL; if
     # main never releases, the Python-side daemon threads spawned by
-    # the bridge (streaming pump) cannot schedule. Worker threads
-    # re-acquire the GIL per bridge call via the interop layer.
+    # the bridge (streaming pump) cannot schedule. Handlers take it
+    # back with ``GILAcquired``.
     var py = Python()
     with GILReleased(py):
         server.serve(stack^, num_workers=num_workers)

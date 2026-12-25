@@ -136,6 +136,13 @@ jobs:
         working-directory: opengateway/mojo
         run: pixi run -e mojo mojo run test_router.mojo 2>&1 | tail -30 || true
 
+      # Runs the binary the Build step produced against the mock upstream.
+      - name: Smoke test (running binary)
+        run: |
+          libpython=$(ls "$PWD"/.pixi/envs/mojo/lib/libpython3.*.so | head -1)
+          MOJO_PYTHON_LIBRARY="$libpython" PYTHONPATH="$PWD" \
+            pixi run -e mojo bash tests/mojo_smoke.sh opengateway/mojo/main
+
   # Convergence job — the single required status check on the main
   # branch. Requires the Python matrix and workspace checks to pass.
   # Mojo remains informational because it uses the nightly toolchain.
