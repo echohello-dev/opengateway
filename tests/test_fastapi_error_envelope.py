@@ -122,6 +122,25 @@ def test_fastapi_non_object_body_is_invalid_request_error(client: TestClient) ->
     assert error["message"] == "request body must be a JSON object"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"model":', id="truncated"),
+        pytest.param(b"\xff\xfe{", id="not-utf8"),
+        pytest.param(b'{"model":"\xff"}', id="not-utf8-value"),
+        pytest.param(b"[" * 200_000, id="too-deep"),
+    ],
+)
+def test_fastapi_malformed_body_is_invalid_request_error(client: TestClient, raw: bytes) -> None:
+    response = client.post("/v1/chat/completions", content=raw, headers=ROOT_KEY_HEADER)
+
+    assert response.status_code == 400
+    assert _error(response) == {
+        "message": "request body must be a JSON object",
+        "type": "invalid_request_error",
+    }
+
+
 def test_fastapi_unknown_model_is_invalid_request_error(client: TestClient) -> None:
     response = client.post(
         "/v1/chat/completions",
