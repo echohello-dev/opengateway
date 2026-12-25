@@ -16,19 +16,22 @@ for _ in $(seq 1 60); do
     curl -sf "$url/health" >/dev/null && break
     sleep 0.5
 done
+echo "health -> $(curl -s "$url/health")"
 
 failed=0
 check() {
-    local name=$1 status
+    local name=$1 want=${2:-request body must be a JSON object} status
     status=$(curl -s -o "$out" -w '%{http_code}' -X POST "$url/v1/chat/completions" \
         -H "Authorization: Bearer $ROOT_KEY" -H 'Content-Type: application/json' \
         --data-binary @-)
     echo "$name -> $status $(cat "$out")"
-    if [[ $status != 400 ]] || ! grep -q 'request body must be a JSON object' "$out"; then
+    if [[ $status != 400 ]] || ! grep -q "$want" "$out"; then
         failed=1
     fi
 }
 
+# Control: well-formed JSON, so a failure below is down to the malformed body.
+printf '{"messages":[]}' | check control 'missing field: model'
 printf '{"model":' | check truncated
 printf '\377\376{' | check not-utf8
 printf '{"model":"\377"}' | check not-utf8-value

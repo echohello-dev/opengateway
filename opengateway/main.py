@@ -179,7 +179,8 @@ async def _read_json_object(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="missing or empty field: model")
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers bad JSON and bad UTF-8. Deep nesting raises RecursionError.
         raise HTTPException(status_code=400, detail="request body must be a JSON object") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="request body must be a JSON object")

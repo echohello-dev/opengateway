@@ -227,7 +227,14 @@ def chat_completions(req: Request) raises -> Response:
 
     var auth_header = req.headers.get("authorization")
 
-    var payload = _json_loads(body_text)
+    # An exception left to escape here takes the whole process down.
+    var payload: PythonObject
+    try:
+        payload = _json_loads(body_text)
+    except:
+        return _json_error(
+            400, "invalid_request_error", "request body must be a JSON object"
+        )
     if not _has_key(payload, "model"):
         return _json_error(400, "invalid_request_error", "missing field: model")
     if not _has_key(payload, "messages"):
