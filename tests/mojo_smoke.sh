@@ -38,7 +38,8 @@ check() {
 printf '{"messages":[]}' | check control 400 'missing field: model' || failed=1
 printf '{"model":' | check truncated 400 "$bad" || failed=1
 printf '\377\376{' | check not-utf8 400 "$bad" || failed=1
-printf '{"model":"\377"}' | check not-utf8-value 400 "$bad" || failed=1
+printf '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"\377"}]}' |
+    check not-utf8-value 400 "$bad" || failed=1
 head -c 200000 /dev/zero | tr '\0' '[' | check too-deep 400 "$bad" || failed=1
 
 # Through the bridge to the mock upstream, unary and streaming.

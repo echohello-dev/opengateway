@@ -127,7 +127,10 @@ def test_fastapi_non_object_body_is_invalid_request_error(client: TestClient) ->
     [
         pytest.param(b'{"model":', id="truncated"),
         pytest.param(b"\xff\xfe{", id="not-utf8"),
-        pytest.param(b'{"model":"\xff"}', id="not-utf8-value"),
+        pytest.param(
+            b'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"\xff"}]}',
+            id="not-utf8-value",
+        ),
         pytest.param(b"[" * 200_000, id="too-deep"),
     ],
 )

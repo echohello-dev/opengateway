@@ -255,7 +255,9 @@ def _chat_completions_locked(req: Request) raises -> Response:
     # An exception left to escape here takes the whole process down.
     var payload: PythonObject
     try:
-        payload = _json_loads(body_text)
+        # Decode strictly: ``req.text()`` lets invalid UTF-8 through, which
+        # FastAPI rejects.
+        payload = _json_loads(String(from_utf8=Span(req.body)))
     except:
         return _json_error(
             400, "invalid_request_error", "request body must be a JSON object"
