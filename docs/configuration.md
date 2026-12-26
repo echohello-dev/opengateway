@@ -47,7 +47,7 @@ Each `POST /v1/chat/completions` writes one JSON object on the `opengateway.requ
 |---|---|
 | `event` | Always `chat_completion`. |
 | `key_id` | `root`, `anonymous`, or the virtual key id. Empty when auth failed. |
-| `model` | The request `model`. Empty when that field is missing, or when FastAPI rejects a missing token before reading the body. |
+| `model` | The request `model`. Empty when that field is missing, or when auth fails before the body is read. |
 | `status` | HTTP status for this attempt. |
 | `latency_ms` | Milliseconds from the start of the attempt. |
 | `prompt_tokens`, `completion_tokens`, `total_tokens` | From `usage`. Zeros when there is no usage object. |
@@ -56,7 +56,7 @@ Each `POST /v1/chat/completions` writes one JSON object on the `opengateway.requ
 
 The bearer token and the message body are not logged. A stream logs when the pump finishes, including when the client disconnects. Tokens are whatever usage object the stream had already carried. Spend recording is unchanged: a disconnect before the stream finishes still writes nothing to the virtual key. A failure before SSE headers logs at that moment, with zero tokens.
 
-FastAPI checks auth before reading the body, so a missing token logs an empty `model` and `stream` false. The Mojo stream handler already knows the request is a stream, so the same rejection logs `stream` true when the body said so.
+Both servers check auth before reading the body, so a rejected token logs an empty `model` and `stream` false.
 
 `GET /health` and `GET /metrics` do not write this line.
 
@@ -83,7 +83,7 @@ A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`
 
 ## Optional authentication
 
-`REQUIRE_AUTH` defaults to `true` on both servers. A chat request whose `Authorization` header is missing or is not a bearer token is HTTP 401 `authentication_error` with the message `missing or malformed authorization header`. On FastAPI that check runs before the body is read. On Mojo the handler still rejects an empty body or a missing `model` or `messages` field first, then the bridge applies the same auth check.
+`REQUIRE_AUTH` defaults to `true` on both servers. A chat request whose `Authorization` header is missing or is not a bearer token is HTTP 401 `authentication_error` with the message `missing or malformed authorization header`. Both servers run that check before reading the body, so a rejected caller gets 401 whatever it sent and cannot tell which models are routed.
 
 Set `REQUIRE_AUTH=false` to accept a missing or malformed header as an anonymous caller. The caller has no model allow-list, no token budget, no USD cost cap, and no RPM limit. Token usage is not written to a virtual key. `opengateway_tokens_total` still counts a successful completion.
 
@@ -118,7 +118,7 @@ ROUTES_JSON='[
 - Pricing fields are USD per 1k tokens. They drive the per-key `max_cost_usd` cap (below); if unset, the cap is not enforced.
 - `max_output_tokens`: ceiling used when the request omits `max_tokens`. Caps the worst-case completion cost.
 
-When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The Anthropic adapter posts that OpenAI-shaped body to `{base}/chat/completions`. `base` is `ANTHROPIC_BASE_URL` when set, otherwise `https://api.anthropic.com/v1`. It does not call the native Messages API. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge before auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
+When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The Anthropic adapter posts that OpenAI-shaped body to `{base}/chat/completions`. `base` is `ANTHROPIC_BASE_URL` when set, otherwise `https://api.anthropic.com/v1`. It does not call the native Messages API. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge after auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
 
 ## Per-key USD cost cap
 

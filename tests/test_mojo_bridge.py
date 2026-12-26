@@ -15,6 +15,7 @@ import pytest
 from opengateway.mojo_bridge import (
     AuthResult,
     authenticate_authorization,
+    check_authorization,
     handle_chat,
     handle_chat_stream,
     health_check,
@@ -558,6 +559,72 @@ def test_budget_enforcement_uses_recorded_spend(monkeypatch: pytest.MonkeyPatch)
     assert "budget" in envelope["body"]
 
 
+# ── Auth gate before the body is read ────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "authorization,message",
+    [
+        (None, "missing or malformed authorization header"),
+        ("Basic abc", "missing or malformed authorization header"),
+        ("Bearer sk-nope", "invalid virtual key"),
+    ],
+)
+def test_check_authorization_rejects_without_a_body(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    authorization: str | None,
+    message: str,
+) -> None:
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    envelope = check_authorization(authorization)
+
+    assert envelope["status"] == 401
+    assert json.loads(envelope["body"]) == {
+        "error": {"message": message, "type": "authentication_error"}
+    }
+    captured = capsys.readouterr()
+    line = next(
+        line for line in (captured.out + captured.err).splitlines() if "chat_completion" in line
+    )
+    logged = json.loads(line[line.index('{"event"') :])
+    assert (logged["status"], logged["key_id"], logged["model"], logged["stream"]) == (
+        401,
+        "",
+        "",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    "require_auth,authorization",
+    [("true", "Bearer sk-root-good"), ("false", None)],
+)
+def test_check_authorization_admits_without_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    require_auth: str,
+    authorization: str | None,
+) -> None:
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("REQUIRE_AUTH", require_auth)
+    assert check_authorization(authorization)["status"] == 200
+    captured = capsys.readouterr()
+    assert "chat_completion" not in captured.out + captured.err
+
+
+def test_check_authorization_maps_a_store_failure_to_an_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exception escaping into the Mojo handler takes the process down."""
+
+    def boom(_authorization: str | None) -> AuthResult:
+        raise OSError("store unreachable")
+
+    monkeypatch.setattr("opengateway.mojo_bridge.authenticate_authorization", boom)
+    assert check_authorization("Bearer sk-any")["status"] == 500
+
+
 # ── Mojo import surface ──────────────────────────────────────────────────────
 
 
@@ -570,6 +637,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         "handle_chat_stream",
         "health_check",
         "authenticate_authorization",
+        "check_authorization",
         "resolve_provider_module",
         "render_token_metrics",
         "AuthResult",
