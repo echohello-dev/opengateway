@@ -24,15 +24,21 @@ echo "health -> $(curl -s "$url/health")"
 
 failed=0
 bad='request body must be a JSON object'
-# check <name> <status> <pattern>, with the request body on stdin.
+# check <name> <status> <pattern> [token], with the request body on stdin.
 check() {
     local status
     status=$(curl -s -m 20 -o "$out" -w '%{http_code}' -X POST "$url/v1/chat/completions" \
-        -H "Authorization: Bearer $ROOT_KEY" -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer ${4-$ROOT_KEY}" -H 'Content-Type: application/json' \
         --data-binary @-)
     echo "$1 -> $status $(tr '\n' ' ' <"$out")"
     [[ $status == "$2" ]] && grep -q "$3" "$out"
 }
+
+# A bad token is 401 before the body is looked at.
+bad_key='invalid virtual key'
+printf '' | check auth-empty 401 "$bad_key" sk-nope || failed=1
+printf '{"model":' | check auth-truncated 401 "$bad_key" sk-nope || failed=1
+printf '{"model":"nope","messages":[]}' | check auth-unknown-model 401 "$bad_key" sk-nope || failed=1
 
 # A well-formed request rejected inside the handler.
 printf '{"messages":[]}' | check control 400 'missing field: model' || failed=1

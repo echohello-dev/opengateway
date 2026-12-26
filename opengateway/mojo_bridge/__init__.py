@@ -17,6 +17,8 @@ Public surface (called from Mojo via ``Python.import_module``):
   ``handle_chat``.
 - ``health_check()``: static dict for the ``/health`` route.
 - ``authenticate_authorization(authorization)``: root-key validation.
+- ``check_authorization(authorization)``: the same check as an envelope.
+  The Mojo chat handler calls it before reading the body.
 - ``resolve_provider_module(model)``: ``ROUTES_JSON`` then prefix table.
   Empty string means the model is unknown. The Mojo handler calls this
   before auth so a routed model that matches no legacy prefix is served.
@@ -49,12 +51,37 @@ __all__ = [
     "handle_chat_stream",
     "health_check",
     "authenticate_authorization",
+    "check_authorization",
     "resolve_provider_module",
     "render_token_metrics",
     "AuthResult",
 ]
 
 logger = logging.getLogger("opengateway.mojo_bridge")
+
+
+def check_authorization(authorization: str | None) -> dict[str, Any]:
+    """Authenticate a chat request before its body is read.
+
+    Returns ``{"status": 200, "body": ""}`` when the caller is admitted,
+    otherwise the error envelope. A rejection writes the chat log line
+    with no model and ``stream`` false, matching the FastAPI server.
+    """
+    configure_logging()
+    started = time.perf_counter()
+    try:
+        authenticate_authorization(authorization)
+    except Exception as exc:
+        envelope = _map_exception(exc)
+        log_chat_outcome(
+            key_id="",
+            model="",
+            status=int(envelope["status"]),
+            started=started,
+            stream=False,
+        )
+        return envelope
+    return {"status": 200, "body": ""}
 
 
 def handle_chat(

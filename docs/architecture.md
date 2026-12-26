@@ -89,7 +89,10 @@ so the Mojo handler never has to catch Python exceptions itself.
 sequenceDiagram
     participant M as Mojo handler
     participant P as Python bridge
-    M->>M: req.text() and headers.get("authorization")
+    M->>P: check_authorization(headers.get("authorization"))
+    Note over P: authenticate_authorization()
+    P-->>M: envelope dict, 401 stops here
+    M->>M: req.text()
     M->>P: handle_chat(payload, auth_header, provider_module)
     Note over P: authenticate_authorization()
     Note over P: _validate_request(body)

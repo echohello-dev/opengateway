@@ -236,6 +236,9 @@ def chat_completions(req: Request) raises -> Response:
 def _chat_completions_locked(req: Request) raises -> Response:
     """OpenAI-compatible chat completions — dispatch + SSE.
 
+    Auth runs before the body is read, so an unauthenticated caller gets
+    401 whatever it sent and cannot probe which models are routed.
+
     Both variants share the same auth / validation path. Non-streaming
     returns the bridge envelope mapped onto an HTTP response; streaming
     (``stream: true``) starts the bridge pump thread and serves the
@@ -246,11 +249,16 @@ def _chat_completions_locked(req: Request) raises -> Response:
     ``{"status": 200, "handle": StreamHandle}`` for streaming) that maps
     cleanly onto an HTTP response.
     """
+    var auth_header = req.headers.get("authorization")
+    var bridge = _import_bridge()
+    var gate = bridge.check_authorization(auth_header)
+    var gate_status = Int(py=gate["status"])
+    if gate_status != 200:
+        return _build_error(gate_status, String(py=gate["body"]))
+
     var body_text = req.text()
     if body_text.byte_length() == 0:
         return _json_error(400, "invalid_request_error", "empty request body")
-
-    var auth_header = req.headers.get("authorization")
 
     # An exception left to escape here takes the whole process down.
     var payload: PythonObject
@@ -270,11 +278,9 @@ def _chat_completions_locked(req: Request) raises -> Response:
         )
 
     var model = String(py=payload["model"])
-    var bridge = _import_bridge()
     # Ask the bridge so ROUTES_JSON is applied before the prefix table.
     # A routed model with no legacy prefix used to die here as
-    # "unknown model". An empty result is still rejected before auth,
-    # matching the missing-field checks above.
+    # "unknown model".
     var provider_module = String(py=bridge.resolve_provider_module(model))
     if provider_module == "":
         return _json_error(
