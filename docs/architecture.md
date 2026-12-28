@@ -175,7 +175,7 @@ primary adapter module is not installed is also 503
 |---|---|---|
 | Mojo (default) | `pixi run -e mojo mojo run opengateway/mojo/main.mojo` | Run the flare server locally |
 | FastAPI | `uv run opengateway` | Debug the bridge or adapters in Python |
-| Docker image | `docker build -t opengateway:mojo .` | Build from the root Dockerfile with `opengateway-mojo` as the entrypoint |
+| Docker image | `docker build --platform linux/amd64 -t opengateway:mojo .` | Build from the root Dockerfile with `opengateway-mojo` as the entrypoint |
 | Docker Compose | `docker compose up --build` | Run the Mojo gateway with Postgres and Redis |
 
 See `docs/release-process.md` for the full release flow and

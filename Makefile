@@ -20,7 +20,7 @@ run:
 	opengateway
 
 docker-build:
-	docker build -t opengateway:latest .
+	docker build --platform linux/amd64 -t opengateway:latest .
 
 docker-run:
 	docker run -p 8080:8080 --env-file .env opengateway:latest
