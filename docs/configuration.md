@@ -1,6 +1,6 @@
 # Configuration
 
-Configure the gateway with environment variables or a `.env` file. The default Mojo server listens on `127.0.0.1:8080` with one worker. Its entry point fixes these values in [main.mojo](../opengateway/mojo/main.mojo).
+Configure the gateway with environment variables or a `.env` file. The default Mojo server listens on `127.0.0.1:8080` with one worker. It reads `HOST` and `PORT` from the process environment, not from `.env`. The container image sets `HOST=0.0.0.0`. The worker count is fixed in [main.mojo](../opengateway/mojo/main.mojo).
 
 ## Environment variables
 
@@ -13,8 +13,8 @@ Configure the gateway with environment variables or a `.env` file. The default M
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection URL for virtual key lookups and token usage recording. |
 | `REDIS_URL` | _(unset)_ | Redis connection URL for per-key request and token limits (RPM and TPM). |
 | `DEFAULT_TIMEOUT` | `60` | Upstream request timeout in seconds for every provider adapter, on both servers. |
-| `HOST` | `0.0.0.0` | FastAPI only. Bind address. |
-| `PORT` | `8080` | FastAPI only. Bind port. |
+| `HOST` | `0.0.0.0` (FastAPI), `127.0.0.1` (Mojo) | Bind address. Mojo takes an IP address, and the container image sets `0.0.0.0`. |
+| `PORT` | `8080` | Bind port. |
 | `WORKERS` | `1` | FastAPI only. Number of uvicorn workers. |
 | `DEBUG` | `false` | FastAPI only. Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | Python log level for both servers. See [Log level](#log-level). |
@@ -178,7 +178,7 @@ The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_req
 
 ## TLS termination (in-binary)
 
-Set `TLS_CERT_FILE` and `TLS_KEY_FILE` (PEM-encoded) to terminate TLS inside the Mojo binary via flare's reactor-side TLS state machine, no sidecar and no edge LB. Mojo serves HTTPS when both paths are set and plain HTTP otherwise. Both use `127.0.0.1:8080`. Neither `PORT` nor `TLS_PORT` changes the Mojo listener.
+Set `TLS_CERT_FILE` and `TLS_KEY_FILE` (PEM-encoded) to terminate TLS inside the Mojo binary via flare's reactor-side TLS state machine, no sidecar and no edge LB. Mojo serves HTTPS when both paths are set and plain HTTP otherwise. Both use the `HOST` and `PORT` above. `TLS_PORT` is not read.
 
 ```bash
 $ TLS_CERT_FILE=./server.pem TLS_KEY_FILE=./server.key ./og-tls3

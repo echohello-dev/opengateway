@@ -445,4 +445,9 @@ def serve(
 
 
 def main() raises:
-    serve(host="127.0.0.1", port=8080, num_workers=1)
+    # Loopback unless ``HOST`` says otherwise, so a local run is not exposed
+    # to the network by default. The container image sets ``HOST=0.0.0.0``.
+    var host = getenv("HOST")
+    if host.byte_length() == 0:
+        host = "127.0.0.1"
+    serve(host=host, port=_env_int("PORT", 8080), num_workers=1)
