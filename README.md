@@ -46,15 +46,17 @@ And unlike every other Python AI gateway, OpenGateway ships a **second server on
 $ curl -fsSL https://pixi.sh/install.sh | sh     # one-time
 $ pixi install -e mojo
 $ pixi run -e mojo mojo run opengateway/mojo/main.mojo
-opengateway (mojo): listening on 0.0.0.0:8080 with 4 workers
+opengateway (mojo): listening on 127.0.0.1:8080 with 1 workers
 ```
 
 The [Dockerfile](Dockerfile) packages the Mojo binary with Python 3.12 and the dependencies the bridge needs at runtime.
 
 ```bash
-$ docker build -t opengateway:mojo .
-$ docker run --rm -p 8080:8080 --env-file .env opengateway:mojo
+$ docker build --platform linux/amd64 -t opengateway:mojo .
+$ docker run --rm --platform linux/amd64 -p 8080:8080 --env-file .env opengateway:mojo
 ```
+
+The image is `linux/amd64` only. The server listens on `0.0.0.0:8080` inside the container, so set a real `ROOT_KEY` before publishing the port beyond your machine.
 
 ### Python (FastAPI, opt-in for local dev)
 
