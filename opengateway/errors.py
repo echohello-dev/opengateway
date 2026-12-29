@@ -32,8 +32,8 @@ class ProviderAdapterMissingError(Exception):
 
 
 class ProviderNotConfiguredError(Exception):
-    """A route matched, but that provider has no API key configured."""
+    """A route matched, but required provider settings are missing."""
 
-    def __init__(self, provider_module: str) -> None:
+    def __init__(self, provider_module: str, setting: str = "API key") -> None:
         self.provider_module = provider_module
-        super().__init__(f"no API key configured for provider {provider_module}")
+        super().__init__(f"no {setting} configured for provider {provider_module}")

@@ -54,6 +54,8 @@ def chat_completion(
     _validate_request(body)
     route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_model_access(auth, body["model"])
+    if not resolved_primary:
+        raise ValueError("unknown model")
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
