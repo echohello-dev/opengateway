@@ -11,9 +11,16 @@ class OpenAIProvider(BaseProvider):
     """OpenAI-compatible provider adapter."""
 
     DEFAULT_BASE_URL = "https://api.openai.com/v1"
+    require_done = False
 
     def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
         super().__init__(api_key, base_url or self.DEFAULT_BASE_URL, timeout)
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
         """Send a chat completion request to OpenAI."""
@@ -32,10 +39,7 @@ class OpenAIProvider(BaseProvider):
 
         response = await self._client.post(
             f"{self.base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
+            headers=self._headers(),
             json=payload,
         )
         response.raise_for_status()
@@ -51,7 +55,7 @@ class OpenAIProvider(BaseProvider):
             if isinstance(raw_tools, list) and all(isinstance(item, dict) for item in raw_tools)
             else None
         )
-        usage = data.get("usage", {})
+        usage = data.get("usage") or {}
         return ChatResponse(
             id=data.get("id", f"chatcmpl-{uuid.uuid4().hex[:8]}"),
             model=data.get("model", request.model),
@@ -59,7 +63,8 @@ class OpenAIProvider(BaseProvider):
             usage={
                 "prompt_tokens": usage.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0),
-                "total_tokens": usage.get("total_tokens", 0),
+                "total_tokens": usage.get("total_tokens")
+                or (usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)),
             },
             finish_reason=choice.get("finish_reason"),
             tool_calls=tool_calls,
@@ -87,10 +92,7 @@ class OpenAIProvider(BaseProvider):
         async with self._client.stream(
             "POST",
             f"{self.base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
+            headers=self._headers(),
             json=payload,
         ) as response:
             response.raise_for_status()
@@ -108,6 +110,8 @@ class OpenAIProvider(BaseProvider):
                 data_lines.clear()
                 stripped_data = data.strip()
                 if stripped_data == "[DONE]":
-                    break
+                    return
                 if stripped_data:
                     yield data
+            if self.require_done:
+                raise RuntimeError("upstream stream ended before [DONE]")

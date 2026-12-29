@@ -26,12 +26,14 @@ from typing import Any
 import httpx
 
 from opengateway.config import RouteRule, get_settings
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.errors import ProviderNotConfiguredError, error_envelope
 from opengateway.providers.base import BaseProvider
 
 logger = logging.getLogger("opengateway.mojo_bridge.routing")
 
 _OpenAIEnvelope = dict[str, Any]
+OLLAMA_MODULE = "opengateway.providers.ollama"
+STREAM_UPSTREAM_ERROR = json.dumps(error_envelope("upstream_error", "upstream provider error"))
 
 
 # Conservative average-chars-per-token for OpenAI-compatible tokenisers.
@@ -49,6 +51,7 @@ _PROVIDER_MODULE_TO_SETTINGS_API_KEY = {
 }
 
 _PROVIDER_MODULE_TO_SETTINGS_BASE_URL = {
+    OLLAMA_MODULE: "ollama_base_url",
     "opengateway.providers.openai": "openai_base_url",
     "opengateway.providers.anthropic": "anthropic_base_url",
 }
@@ -100,6 +103,10 @@ def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | Non
         if rule.model == model:
             return rule, _module_name_for(rule.primary)
 
+    # With a local upstream, only explicit routes are eligible. Never infer
+    # a paid provider from an unrecognised model or a caller's default.
+    if settings.ollama_base_url or any(rule.is_ollama for rule in settings.routes):
+        return None, ""
     if default_module:
         return None, default_module
     return None, _prefix_to_module(model)
@@ -255,7 +262,10 @@ def _provider_call_kwargs(provider_module: str, body: dict[str, Any]) -> tuple[s
     api_key = resolve_provider_api_key(provider_module)
     if not api_key and provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
         raise ProviderNotConfiguredError(provider_module)
-    return api_key or "", resolve_provider_base_url(provider_module)
+    base_url = resolve_provider_base_url(provider_module)
+    if provider_module == OLLAMA_MODULE and not base_url:
+        raise ProviderNotConfiguredError(provider_module, "OLLAMA_BASE_URL")
+    return api_key or "", base_url
 
 
 async def _close_provider(provider: Any) -> None:
@@ -405,6 +415,10 @@ async def chat_stream_with_fallback(
             yield chunk
         return
     except Exception as exc:
+        if primary_started and primary_module == OLLAMA_MODULE:
+            # Both servers have committed HTTP 200. Report truncation in-band.
+            yield STREAM_UPSTREAM_ERROR
+            return
         if primary_started or not is_retryable_error(exc):
             raise StreamFallbackError(exc, on_fallback=False) from exc
         primary_failed = exc

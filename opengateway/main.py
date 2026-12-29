@@ -120,7 +120,7 @@ async def _relay_chat_stream(
     finally:
         total_tokens = usage["total_tokens"] if usage else 0
         if not client_gone:
-            record_usage_for(key_id, total_tokens)
+            await asyncio.to_thread(record_usage_for, key_id, total_tokens)
             observe_tokens(model, total_tokens)
         log_chat_outcome(
             key_id=key_id,
@@ -377,7 +377,7 @@ async def _complete_chat(
     raw_usage = envelope.get("usage")
     usage = raw_usage if isinstance(raw_usage, dict) else None
     total_tokens = int((usage or {}).get("total_tokens") or 0)
-    record_usage_for(virtual_key.key_id, total_tokens)
+    await asyncio.to_thread(record_usage_for, virtual_key.key_id, total_tokens)
     observe_tokens(body.model, total_tokens)
     log_chat_outcome(
         key_id=virtual_key.key_id,

@@ -17,6 +17,7 @@ memory without bound.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import queue
 import threading
@@ -24,7 +25,6 @@ import time
 from typing import Any
 
 from opengateway.config import RouteRule
-from opengateway.errors import ProviderNotConfiguredError
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -37,6 +37,8 @@ from opengateway.mojo_bridge.chat import (
 )
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
+    OLLAMA_MODULE,
+    STREAM_UPSTREAM_ERROR,
     StreamFallbackError,
     chat_stream_with_fallback,
     resolve_route,
@@ -172,8 +174,6 @@ class StreamHandle:
 
     def _pump(self) -> None:
         try:
-            import asyncio
-
             asyncio.run(self._run())
         except Exception:
             logger.exception("streaming pump crashed before event loop start")
@@ -224,6 +224,8 @@ class StreamHandle:
             # cleanly with the canonical terminator and let the
             # client surface the truncation.
             if not self._cancel.is_set():
+                if self._primary_module == OLLAMA_MODULE:
+                    self._offer(format_data_event(STREAM_UPSTREAM_ERROR))
                 self._offer(_DONE_FRAME)
         except Exception:
             logger.exception("upstream streaming failure")
@@ -232,7 +234,8 @@ class StreamHandle:
         finally:
             total_tokens = self._usage["total_tokens"] if self._usage else 0
             if not self._cancel.is_set():
-                record_usage_for(self._key_id, total_tokens)
+                # The synchronous Postgres store runs its own event loop.
+                await asyncio.to_thread(record_usage_for, self._key_id, total_tokens)
                 if self._model:
                     observe_bridge_tokens(self._model, total_tokens)
             self._emit_log()
@@ -276,6 +279,8 @@ def start_streaming_chat(
     _validate_request(body)
     _enforce_model_access(auth, body["model"])
     route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
+    if not resolved_primary:
+        raise ValueError("unknown model")
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
@@ -293,13 +298,11 @@ def start_streaming_chat(
     # implementations can decide how to handle a missing key.
     from opengateway.mojo_bridge.routing import (
         _PROVIDER_MODULE_TO_SETTINGS_API_KEY,
+        _provider_call_kwargs,
         resolve_provider_api_key,
     )
 
-    if resolved_primary in _PROVIDER_MODULE_TO_SETTINGS_API_KEY and not resolve_provider_api_key(
-        resolved_primary
-    ):
-        raise ProviderNotConfiguredError(resolved_primary)
+    _provider_call_kwargs(resolved_primary, body)
 
     fallback_module = (
         _routing_module_name(route.fallback) if route is not None and route.fallback else None

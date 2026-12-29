@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from dataclasses import dataclass
@@ -138,7 +139,9 @@ class AuthService:
             )
 
         try:
-            result = authenticate_authorization(request.headers.get("authorization"))
+            result = await asyncio.to_thread(
+                authenticate_authorization, request.headers.get("authorization")
+            )
         except PermissionError as exc:
             _log_auth_failure(started)
             raise HTTPException(status_code=401, detail="invalid virtual key") from exc
