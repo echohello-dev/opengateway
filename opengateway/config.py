@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_OLLAMA_PROVIDERS = {"ollama", "opengateway.providers.ollama"}
+
 
 class RouteRule(BaseSettings):
     """One per-model routing rule.
@@ -37,10 +39,12 @@ class RouteRule(BaseSettings):
 
     @property
     def is_ollama(self) -> bool:
-        return self.primary in {"ollama", "opengateway.providers.ollama"}
+        return self.primary in _OLLAMA_PROVIDERS
 
     @model_validator(mode="after")
     def _validate_local_route(self) -> RouteRule:
+        if self.fallback in _OLLAMA_PROVIDERS:
+            raise ValueError("Ollama cannot be a fallback")
         if self.is_ollama:
             if self.fallback or not (self.upstream_model or "").strip():
                 raise ValueError("Ollama requires upstream_model and forbids fallback")

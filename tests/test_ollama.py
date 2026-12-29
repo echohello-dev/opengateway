@@ -226,3 +226,11 @@ def test_invalid_route(monkeypatch: pytest.MonkeyPatch, invalid: dict[str, str])
     monkeypatch.setenv("ROUTES_JSON", json.dumps([{**ROUTES[0], **invalid}]))
     with pytest.raises(ValidationError):
         get_settings()
+
+
+@pytest.mark.parametrize("fallback", ["ollama", "opengateway.providers.ollama"])
+def test_reject_ollama_fallback(monkeypatch: pytest.MonkeyPatch, fallback: str) -> None:
+    route = {"model": "gpt-test", "primary": "openai", "fallback": fallback}
+    monkeypatch.setenv("ROUTES_JSON", json.dumps([route]))
+    with pytest.raises(ValidationError, match="Ollama cannot be a fallback"):
+        get_settings()
