@@ -263,6 +263,12 @@ def _load_provider_class(provider_module: str) -> Any:
     inside an installed adapter still propagates.
     """
     from opengateway.providers.base import BaseProvider
+    from opengateway.providers.registry import hosted_name
+
+    if hosted_name(provider_module):
+        from opengateway.providers.openai import OpenAIProvider
+
+        return OpenAIProvider
 
     try:
         module = importlib.import_module(provider_module)

@@ -28,6 +28,7 @@ import httpx
 from opengateway.config import RouteRule, get_settings
 from opengateway.errors import ProviderNotConfiguredError
 from opengateway.providers.base import BaseProvider
+from opengateway.providers.registry import HOSTED_BASE_URLS, hosted_name
 
 logger = logging.getLogger("opengateway.mojo_bridge.routing")
 
@@ -40,9 +41,7 @@ _OpenAIEnvelope = dict[str, Any]
 _CHARS_PER_TOKEN = 4
 
 
-# Provider module name → settings field name. Keep this table small:
-# adding a provider means adding both a key here and a row to the
-# default ``_PREFIX_ROUTE`` fallback.
+# Adapters with standalone settings fields.
 _PROVIDER_MODULE_TO_SETTINGS_API_KEY = {
     "opengateway.providers.openai": "openai_api_key",
     "opengateway.providers.anthropic": "anthropic_api_key",
@@ -125,9 +124,19 @@ def _prefix_to_module(model: str) -> str:
     return ""
 
 
+def requires_api_key(provider_module: str) -> bool:
+    return (
+        provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
+        or hosted_name(provider_module) is not None
+    )
+
+
 def resolve_provider_api_key(provider_module: str) -> str | None:
     """Return the configured API key for ``provider_module``, or ``None``."""
     settings = get_settings()
+    if name := hosted_name(provider_module):
+        entry = settings.hosted_providers.get(name)
+        return entry.api_key.get_secret_value().strip() if entry else None
     field = _PROVIDER_MODULE_TO_SETTINGS_API_KEY.get(provider_module)
     if field is None:
         return None
@@ -138,6 +147,11 @@ def resolve_provider_api_key(provider_module: str) -> str | None:
 def resolve_provider_base_url(provider_module: str) -> str | None:
     """Return the configured base URL override for ``provider_module``."""
     settings = get_settings()
+    if name := hosted_name(provider_module):
+        entry = settings.hosted_providers.get(name)
+        if entry and entry.base_url:
+            return str(entry.base_url).rstrip("/")
+        return HOSTED_BASE_URLS.get(name)
     field = _PROVIDER_MODULE_TO_SETTINGS_BASE_URL.get(provider_module)
     if field is None:
         return None
@@ -248,14 +262,17 @@ def _provider_call_kwargs(provider_module: str, body: dict[str, Any]) -> tuple[s
     """Resolve the API key + base URL for ``provider_module``.
 
     Only enforces "API key configured" for modules with a registered
-    key field (``openai``, ``anthropic``). Custom adapters and test
+    key field or hosted registry entry. Custom adapters and test
     stubs that don't need a real key are passed through; their
     provider class can decide what to do with ``""``.
     """
     api_key = resolve_provider_api_key(provider_module)
-    if not api_key and provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
+    if not api_key and requires_api_key(provider_module):
         raise ProviderNotConfiguredError(provider_module)
-    return api_key or "", resolve_provider_base_url(provider_module)
+    base_url = resolve_provider_base_url(provider_module)
+    if hosted_name(provider_module) and not base_url:
+        raise ValueError("Hosted provider requires a base URL")
+    return api_key or "", base_url
 
 
 async def _close_provider(provider: Any) -> None:

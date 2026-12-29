@@ -1,0 +1,307 @@
+# Hosted chat providers
+
+Both servers use the same [registry](../opengateway/providers/registry.py). Configure a key and an exact model route in the gateway environment. Replace the placeholders with values from the provider account.
+
+```dotenv
+HOSTED_PROVIDERS='{"groq":{"api_key":"REPLACE_ME"}}'
+ROUTES_JSON='[{"model":"llama-3.3-70b-versatile","primary":"groq"}]'
+```
+
+Send the same model ID to `POST /v1/chat/completions`. The gateway forwards it unchanged, including any organisation prefix. Use `stream: true` for SSE. A fallback must accept the same ID and request options. Configure pricing separately in [routing rules](configuration.md#routing-table). Existing prefix routes and standalone OpenAI settings still apply.
+
+For a regional override or another hosted service, set a trusted HTTPS API root. The gateway sends the configured bearer key to that host and appends `/chat/completions`. Keep secrets out of source control and restart after changes.
+
+```dotenv
+HOSTED_PROVIDERS='{"groq":{"api_key":"KEY_A","base_url":"https://proxy.example.org/openai/v1"},"hosted_team":{"api_key":"KEY_B","base_url":"https://tenant.example.org/v1"}}'
+ROUTES_JSON='[{"model":"org/model","primary":"hosted_team","fallback":"groq"}]'
+```
+
+Custom IDs start with `hosted_` and require a base URL. A missing primary key returns 503 before streaming. Check model access, region and key scope for upstream 401 or 403 responses. Native authentication, token refresh and provider-specific payload translations require separate adapters.
+
+## Default endpoints
+
+Each ID links to provider documentation. Defaults select one service or region, including DashScope international, BytePlus Singapore and OVHcloud AI Routers in GRA. Confirm residency before use. Tests exercise the shared Chat Completions contract offline. Model availability, tools, sampling options and SSE support vary.
+
+| Route ID and reference | API root |
+|---|---|
+| [`aiml`](https://docs.aimlapi.com/capabilities/models-comparsion) | `https://api.aimlapi.com/v1` |
+| [`baseten`](https://docs.baseten.co/reference/inference-api/chat-completions) | `https://inference.baseten.co/v1` |
+| [`byteplus`](https://docs.byteplus.com/en/docs/ModelArk/deepseek-v4-1-flash) | `https://ark.ap-southeast.bytepluses.com/api/v3` |
+| [`cerebras`](https://inference-docs.cerebras.ai/api-reference/authentication) | `https://api.cerebras.ai/v1` |
+| [`chutes`](https://chutes.ai/agents/connect/) | `https://llm.chutes.ai/v1` |
+| [`cohere`](https://docs.cohere.com/docs/compatibility-api) | `https://api.cohere.ai/compatibility/v1` |
+| [`cometapi`](https://apidoc.cometapi.com/guides/change-base-url-to-cometapi) | `https://api.cometapi.com/v1` |
+| [`dashscope`](https://www.alibabacloud.com/help/en/model-studio/base-url) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
+| [`deepinfra`](https://docs.deepinfra.com/chat/overview) | `https://api.deepinfra.com/v1/openai` |
+| [`deepseek`](https://api-docs.deepseek.com/) | `https://api.deepseek.com` |
+| [`digitalocean`](https://docs.digitalocean.com/products/inference/reference/api/agent-inference/) | `https://inference.do-ai.run/v1` |
+| [`featherless`](https://featherless.ai/docs/quickstart-guide) | `https://api.featherless.ai/v1` |
+| [`fireworks`](https://docs.fireworks.ai/tools-sdks/openai-compatibility) | `https://api.fireworks.ai/inference/v1` |
+| [`friendli`](https://learn.friendli.ai/articles/2289276183-q8-2-i-get-a-404-on-v1-chat-completions) | `https://api.friendli.ai/serverless/v1` |
+| [`gemini`](https://ai.google.dev/gemini-api/docs/openai) | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| [`groq`](https://console.groq.com/docs/openai) | `https://api.groq.com/openai/v1` |
+| [`helicone`](https://docs.helicone.ai/getting-started/quick-start) | `https://ai-gateway.helicone.ai` |
+| [`huggingface`](https://huggingface.co/docs/inference-providers/index) | `https://router.huggingface.co/v1` |
+| [`inception`](https://docs.inceptionlabs.ai/get-started) | `https://api.inceptionlabs.ai/v1` |
+| [`inference`](https://docs.inference.net/cli/deployment) | `https://api.inference.net/v1` |
+| [`minimax`](https://platform.minimax.io/docs/guides/text-generation) | `https://api.minimax.io/v1` |
+| [`mistral`](https://docs.mistral.ai/inference/conversations/chat-completion) | `https://api.mistral.ai/v1` |
+| [`moonshot`](https://platform.moonshot.ai/docs/guide/start-using-kimi-api) | `https://api.moonshot.ai/v1` |
+| [`morph`](https://docs.morphllm.com/general-inference) | `https://api.morphllm.com/v1` |
+| [`nanogpt`](https://nano-gpt.com/blog/blog-typingmind-api) | `https://nano-gpt.com/api/v1` |
+| [`nebius`](https://docs.tokenfactory.nebius.com/quickstart) | `https://api.tokenfactory.nebius.com/v1` |
+| [`novita`](https://blogs.novita.ai/typingmind-novita-ai-integration/) | `https://api.novita.ai/openai/v1` |
+| [`nvidia`](https://docs.api.nvidia.com/nim/reference/openai-gpt-oss-20b-infer) | `https://integrate.api.nvidia.com/v1` |
+| [`openrouter`](https://www.openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) | `https://openrouter.ai/api/v1` |
+| [`ovh`](https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-routers-getting-started) | `https://ai-routers.eu-west-gra.ai.cloud.ovh.net/v1` |
+| [`poe`](https://creator.poe.com/docs/external-applications/openai-compatible-api) | `https://api.poe.com/v1` |
+| [`sambanova`](https://docs.sambanova.ai/docs/api-reference/chat-completions/create-chat-based-completion) | `https://api.sambanova.ai/v1` |
+| [`sarvam`](https://docs.sarvam.ai/api-reference/authentication) | `https://api.sarvam.ai/v1` |
+| [`scaleway`](https://www.scaleway.com/en/docs/generative-apis/api-cli/using-chat-api/) | `https://api.scaleway.ai/v1` |
+| [`siliconflow`](https://docs.siliconflow.com/en/usercases/how-to-use-sillytavern-with-siliconflow-apis) | `https://api.siliconflow.com/v1` |
+| [`stepfun`](https://platform.stepfun.ai/cookbook/step-5-vision-structured) | `https://api.stepfun.ai/v1` |
+| [`synthetic`](https://dev.synthetic.new/docs/api/overview) | `https://api.synthetic.new/v1` |
+| [`together`](https://docs.together.ai/docs/inference/sdk-integrations) | `https://api.together.ai/v1` |
+| [`vercel`](https://vercel.com/docs/ai-gateway) | `https://ai-gateway.vercel.sh/v1` |
+| [`wafer`](https://docs.wafer.ai/serverless) | `https://pass.wafer.ai/v1` |
+| [`xai`](https://docs.x.ai/developers/rest-api-reference/inference/chat) | `https://api.x.ai/v1` |
+| [`zai`](https://docs.z.ai/guides/overview/quick-start) | `https://api.z.ai/api/paas/v4` |
+
+## Public catalogue crosswalk
+
+Snapshot on 29 December 2026 from [T - TrueFoundry](https://www.truefoundry.com/docs/ai-gateway/supported-providers), [B - Bifrost](https://docs.getbifrost.ai/providers/supported-providers/overview), [V - Vercel AI Gateway](https://vercel.com/ai-gateway/models/providers), [C - Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/), [L - LiteLLM](https://docs.litellm.ai/docs/providers). Only public names were used for discovery. The 230 rows group common spelling and service aliases, including Google AI Studio under Gemini. Some directories also name frameworks, custom endpoints and product variants. A listing indicates discovery only.
+
+Route IDs identify configured integrations. Other entries give a first backlog triage, not a capability assessment. Check chat spec means verify an official endpoint, authentication and response contract before adding a default. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Separate work covers local runtimes and Anthropic.
+
+| Public name | Catalogues | Route or follow-up |
+|---|---|---|
+| Abliteration | L | Check chat spec |
+| AI/ML API | L | `aiml` |
+| AI21 | T L | Check chat spec |
+| Aleph Alpha | L | Check chat spec |
+| Alibaba Cloud | V | Check chat spec |
+| Amazon Nova | L | Native / account |
+| Amazon OpenSearch - Vector Store | L | Retrieval / agents |
+| Anthropic | T B V C L | Separate work |
+| Anyscale | L | Check chat spec |
+| Apertis AI (Stima API) | L | Check chat spec |
+| AssemblyAI | V | Speech |
+| AWS Bedrock | T B V C L | Native / account |
+| AWS Bedrock Mantle | T B | Native / account |
+| AWS Claude Platform | T V | Separate work |
+| AWS S3 Vectors | L | Retrieval / agents |
+| AWS SageMaker | T B L | Native / account |
+| Azure | B V | Native / account |
+| Azure AI | L | Native / account |
+| Azure AI Foundry | T | Native / account |
+| Azure Model Router | B | Native / account |
+| Azure OpenAI | T C L | Native / account |
+| Baseten | T B V C L | `baseten` |
+| Black Forest Labs | V L | Media |
+| Boundless | V | Check chat spec |
+| Browserbase | V | Retrieval / agents |
+| ByteDance | V | Check chat spec |
+| BytePlus | B | `byteplus` |
+| Bytez | L | Check chat spec |
+| Callstack | V | Check chat spec |
+| Cartesia | T C | Speech |
+| Cerebras | T B V C L | `cerebras` |
+| ChatGPT Subscription | L | Native / account |
+| Chutes | L | `chutes` |
+| Clarifai | L | Check chat spec |
+| CLF AI Gateway | L | Check chat spec |
+| Cloudera | T | Native / account |
+| Cloudflare | B | Native / account |
+| Cloudflare Workers AI | C L | Native / account |
+| Codestral API [Mistral AI] | L | Check chat spec |
+| Cognition | L | Check chat spec |
+| Cohere | T B V C L | `cohere` |
+| CometAPI | L | `cometapi` |
+| CompactifAI | L | Check chat spec |
+| CoralBricks | L | Check chat spec |
+| CoreWeave | T L | Check chat spec |
+| CoreWeave (wandb) | L | Check chat spec |
+| Crusoe | T V L | Check chat spec |
+| Custom API Server (Custom Format) | L | Check chat spec |
+| Custom Endpoints | T | Check chat spec |
+| Cysuo | L | Check chat spec |
+| Dashscope API (Qwen models) | L | `dashscope` |
+| Databricks | T B L | Native / account |
+| DataRobot | L | Check chat spec |
+| Deepgram | T V C L | Speech |
+| DeepInfra | T V L | `deepinfra` |
+| DeepSeek | B V C L | `deepseek` |
+| DigitalOcean | V | `digitalocean` |
+| Docker Model Runner | L | Separate work |
+| Eden AI | L | Check chat spec |
+| ElevenLabs | T B V C L | Speech |
+| Elorian | V | Check chat spec |
+| EmpirioLabs AI | L | Check chat spec |
+| Exa | V | Retrieval / agents |
+| Fal AI | C L | Media |
+| Featherless AI | L | `featherless` |
+| Fireworks AI | T B V L | `fireworks` |
+| Fish Audio | V | Speech |
+| FriendliAI | V L | `friendli` |
+| Galadriel | L | Check chat spec |
+| Gemini Enterprise Agent Platform | L | Native / account |
+| Github | L | Check chat spec |
+| GitHub Copilot | B L | Native / account |
+| GMI Cloud | L | Check chat spec |
+| Gnani | L | Speech |
+| Google Gemini | T B V C L | `gemini` |
+| Google Vertex AI | T B V C | Native / account |
+| GradientAI | L | Check chat spec |
+| Gradium | L | Speech |
+| Groq | T B V C L | `groq` |
+| Helicone | L | `helicone` |
+| Heroku | L | Check chat spec |
+| HeyGen | V | Media |
+| Hostinger AI Router | L | Check chat spec |
+| Hugging Face | B C L | `huggingface` |
+| Humans& | V | Check chat spec |
+| Hyperbolic | L | Check chat spec |
+| Ideogram | C | Media |
+| Inception | L | `inception` |
+| Inference APIs | L | Check chat spec |
+| Inference.net | V | `inference` |
+| Infinity | L | Separate work |
+| Interfaze | V | Check chat spec |
+| Inworld | V | Speech |
+| io.net | T | Check chat spec |
+| Jev | T | Check chat spec |
+| Jina AI | L | Retrieval / agents |
+| Juice AI | V | Check chat spec |
+| Kimchi | B | Check chat spec |
+| Kling AI | V | Media |
+| Lambda AI | L | Check chat spec |
+| LangChain | V | Retrieval / agents |
+| LangGraph | L | Retrieval / agents |
+| Lemonade | L | Separate work |
+| Liquid AI | V | Check chat spec |
+| LiteLLM Proxy (LLM Gateway) | L | Check chat spec |
+| Llamafile | L | Separate work |
+| LlamaGate | L | Check chat spec |
+| LM Studio | L | Separate work |
+| Lyceum | L | Check chat spec |
+| MachGen | B | Check chat spec |
+| Manus | L | Check chat spec |
+| Meituan LongCat | V | Check chat spec |
+| Meta | V | Check chat spec |
+| Meta Llama | L | Check chat spec |
+| Meta Model API | L | Check chat spec |
+| Microsoft 365 Copilot | L | Native / account |
+| Microsoft Foundry | T | Native / account |
+| Milvus - Vector Store | L | Retrieval / agents |
+| MiniMax | B V L | `minimax` |
+| Mistral AI | T B V C L | `mistral` |
+| Mixedbread | V | Retrieval / agents |
+| Modaic | V | Check chat spec |
+| Modal | V | Check chat spec |
+| MongoDB - Vector Store (BETA) | L | Retrieval / agents |
+| Moonshot AI | V L | `moonshot` |
+| Morph | V L | `morph` |
+| Nace AI | V | Check chat spec |
+| Nace Drex | L | Check chat spec |
+| Nace OCR | L | Retrieval / agents |
+| Nadir | L | Check chat spec |
+| NanoGPT | L | `nanogpt` |
+| Nebius | B V L | `nebius` |
+| Neosantara | L | Check chat spec |
+| NLP Cloud | L | Check chat spec |
+| Novita AI | V L | `novita` |
+| Nscale (EU Sovereign) | L | Check chat spec |
+| NVIDIA | V | `nvidia` |
+| Nvidia NIM | L | Check chat spec |
+| Nvidia Riva (Speech-to-Text) | L | Speech |
+| Oathbreaker | L | Check chat spec |
+| Ollama | B L | Separate work |
+| OpenAI | T B V C L | `openai` |
+| OpenAI-Compatible Endpoints | L | Check chat spec |
+| OpenCode | B | Check chat spec |
+| OpenCode Console | L | Check chat spec |
+| OpenCode Go | L | Check chat spec |
+| OpenInfer | L | Check chat spec |
+| OpenRouter | T B C L | `openrouter` |
+| Oracle Cloud Infrastructure (OCI) | L | Native / account |
+| OVHCloud AI Endpoints | L | `ovh` |
+| Parallel AI | V C | Retrieval / agents |
+| Parasail | B V | Check chat spec |
+| Pareto Inference | V | Check chat spec |
+| Particle.AI | V | Check chat spec |
+| Perplexity | T B V C L | Native / account |
+| Petals | L | Separate work |
+| PipeShift | T | Check chat spec |
+| Piris Labs | V | Check chat spec |
+| Poe | L | `poe` |
+| Predibase | L | Check chat spec |
+| Prism | L | Check chat spec |
+| Prodia | V | Media |
+| PublicAI | L | Check chat spec |
+| Pydantic AI Agents | L | Retrieval / agents |
+| QuiverAI | V | Media |
+| QwenCloud and Qianwen AI Platform (Qwen models) | L | Check chat spec |
+| RAGFlow | L | Retrieval / agents |
+| RAGFlow Vector Stores | L | Retrieval / agents |
+| Recraft | V L | Media |
+| Recursive | V | Check chat spec |
+| Reflection | V | Check chat spec |
+| Refuseless | L | Check chat spec |
+| Reka | L | Check chat spec |
+| Relace | V | Check chat spec |
+| Replicate | B C L | Native / account |
+| Resemble AI | T | Speech |
+| ResetData | L | Check chat spec |
+| Ringg.AI | T | Speech |
+| Runware | B V | Media |
+| Runway ML | B L | Media |
+| Sail Research | V | Check chat spec |
+| Sakana AI | V | Check chat spec |
+| SambaNova | T L | `sambanova` |
+| SAP Generative AI Hub | L | Native / account |
+| Sarvam AI | B L | `sarvam` |
+| ScaleDown | V L | Check chat spec |
+| Scaleway | L | `scaleway` |
+| SCX.ai | T V L | Check chat spec |
+| Self-Hosted | T | Separate work |
+| SGLang | B | Separate work |
+| SiliconFlow | T | `siliconflow` |
+| Smallest AI | T | Speech |
+| Snowflake Cortex | T L | Native / account |
+| Soniox | B L | Speech |
+| Stability AI | L | Media |
+| Stealth | V | Check chat spec |
+| StepFun | V | `stepfun` |
+| Strands Decider | L | Retrieval / agents |
+| StreamLake | V L | Check chat spec |
+| Subconscious | V | Check chat spec |
+| SubQ | T | Check chat spec |
+| Subquadratic | V | Check chat spec |
+| Synthetic | L | `synthetic` |
+| Tako | V | Check chat spec |
+| Telnyx | V | Speech |
+| Tencent Cloud | V | Check chat spec |
+| Tencent TokenHub | L | Check chat spec |
+| Tensormesh | L | Check chat spec |
+| Thinking Machines | V | Check chat spec |
+| Together AI | T V L | `together` |
+| Topaz Labs | V L | Media |
+| Triton Inference Server | L | Separate work |
+| TypeSafe | T B V | Check chat spec |
+| Upstage | V | Check chat spec |
+| v0 | L | Check chat spec |
+| Valkey - Vector Store | L | Retrieval / agents |
+| Vercel AI Gateway | L | `vercel` |
+| vLLM | B L | Separate work |
+| Volcano Engine (Volcengine) | L | Check chat spec |
+| Voyage AI by MongoDB | V L | Retrieval / agents |
+| Wafer | T B V | `wafer` |
+| Wally | L | Check chat spec |
+| WatsonX | L | Native / account |
+| xAI | T B V C L | `xai` |
+| Xiaomi | V | Check chat spec |
+| Xiaomi MiMo | L | Check chat spec |
+| Xinference [Xorbits Inference] | L | Separate work |
+| Z.AI | V L | `zai` |
+| ZeroGPU | L | Check chat spec |
+| Zoom AI Services | L | Check chat spec |
