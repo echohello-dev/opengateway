@@ -1,5 +1,7 @@
 # Configuration
 
+See [Self-host chat models](local-models.md) for `LOCAL_SERVERS`, model IDs and local fallback examples.
+
 Configure the gateway with environment variables or a `.env` file. The default Mojo server listens on `127.0.0.1:8080` with one worker. It reads `HOST` and `PORT` from the process environment, not from `.env`. The container image sets `HOST=0.0.0.0`. The worker count is fixed in [main.mojo](../opengateway/mojo/main.mojo).
 
 ## Environment variables

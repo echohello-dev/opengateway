@@ -2,9 +2,36 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from typing import Literal, Self, get_args
 
-from pydantic import AliasChoices, AnyHttpUrl, BaseModel, Field, SecretStr, field_validator
+from pydantic import (
+    AliasChoices,
+    AnyHttpUrl,
+    BaseModel,
+    Field,
+    HttpUrl,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LocalName = Literal["lmstudio", "vllm", "llamacpp", "localai", "sglang"]
+
+
+class LocalServer(BaseModel, extra="forbid"):
+    base_url: HttpUrl
+    api_key: SecretStr | None = None
+    models: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("base_url")
+    @classmethod
+    def check_endpoint(cls, url: HttpUrl) -> HttpUrl:
+        if url.username or url.password or url.query is not None or url.fragment is not None:
+            raise ValueError("Use a base URL without credentials, query or fragment")
+        if not (url.path or "").rstrip("/").endswith("/v1"):
+            raise ValueError("Include /v1 in the local server base URL")
+        return url
 
 
 class RouteRule(BaseSettings):
@@ -56,6 +83,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    local_servers: dict[LocalName, LocalServer] = Field(default_factory=dict)
 
     # App
     app_name: str = Field(default="opengateway")
@@ -128,6 +157,15 @@ class Settings(BaseSettings):
                 raise ValueError("ROUTES_JSON must be a JSON array of route objects")
             return parsed
         return value
+
+    @model_validator(mode="after")
+    def check_local_routes(self) -> Self:
+        for rule in self.routes:
+            for provider in (rule.primary, rule.fallback):
+                name = (provider or "").removeprefix("opengateway.providers.")
+                if name in get_args(LocalName) and name not in self.local_servers:
+                    raise ValueError(f"Missing LOCAL_SERVERS entry for {name}")
+        return self
 
     @property
     def database_url_str(self) -> str | None:
