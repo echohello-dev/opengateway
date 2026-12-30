@@ -169,6 +169,16 @@ Existing virtual-key columns still work and are preserved:
   deployments.
 - `rpm_limit` keeps the per-key RPM limiter and appears in `/v1/limits`.
 
+## Multi-dialect routes
+
+Budget evaluation, concurrency caps, success headers, refusal envelopes
+and spend settlement apply to every dialect route (`/v1/chat/completions`,
+OpenAI Responses `/v1/responses`, Anthropic `/v1/messages` and Gemini
+`/v1/models/{model}:generateContent`). Refusals use the dialect's native
+error envelope and carry the same `limit` metadata (amounts only for
+visible key/person scopes); `countTokens` endpoints do not charge spend
+or refuse on budget.
+
 ## Control-plane integration
 
 Control-plane inference keys (`#138`) carry `workspace_id`, owning

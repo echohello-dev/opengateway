@@ -1214,7 +1214,7 @@ def test_per_dialect_routes_are_represented_but_only_supported_dialects_listed(
     assert set(entry.routes) == {"openai", "anthropic"}
     with TestClient(app) as client:
         rows = client.get("/v1/models", headers=ROOT).json()["data"]
-    assert [row["dialect"] for row in rows] == ["openai"]
+    assert [row["dialect"] for row in rows] == ["anthropic", "openai"]
 
 
 def test_key_allow_list_accepts_canonical_or_alias(monkeypatch: pytest.MonkeyPatch) -> None:

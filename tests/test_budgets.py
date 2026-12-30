@@ -940,6 +940,71 @@ def test_control_plane_key_and_workspace_scoped_admin_integration(
         assert report.json()["records"][0]["workspace_id"] == ws_id
 
 
+def test_dialect_routes_enforce_budgets_headers_and_spend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    _setup(monkeypatch)
+    _register_provider(["ok"])
+    create_budget(scope="key", target="vk_test", limit_usd=10.0, window="month")
+    with TestClient(app) as client:
+        anthropic = client.post(
+            "/v1/messages",
+            headers={
+                "Authorization": f"Bearer {TENANT_KEY}",
+                "anthropic-version": "2023-06-01",
+            },
+            json={
+                "model": "local-writer",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert anthropic.status_code == 200
+        assert anthropic.headers["x-og-budget-scope"] == "key"
+
+        gemini = client.post(
+            "/v1/models/local-writer:generateContent",
+            headers={"x-goog-api-key": TENANT_KEY},
+            json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+        assert gemini.status_code == 200
+        assert gemini.headers["x-og-budget-scope"] == "key"
+
+        responses = client.post(
+            "/v1/responses",
+            headers=TENANT,
+            json={"model": "local-writer", "input": "hi", "max_output_tokens": 16},
+        )
+        assert responses.status_code == 200
+        assert responses.headers["x-og-budget-scope"] == "key"
+
+        create_budget(scope="workspace", target="ws-1", limit_usd=1.0, window="month")
+        _insert_spend(cost=50.0, key_id="other-key")
+        refused = client.post(
+            "/v1/messages",
+            headers={
+                "Authorization": f"Bearer {TENANT_KEY}",
+                "anthropic-version": "2023-06-01",
+            },
+            json={
+                "model": "local-writer",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert refused.status_code == 402
+        assert refused.headers["x-should-retry"] == "false"
+        error = refused.json()["error"]
+        assert error["code"] == "budget_exceeded"
+        assert error["limit"]["scope"] == "workspace"
+        assert "limit_usd" not in error["limit"]
+        assert "spent_usd" not in error["limit"]
+
+    report = spend_report(key_id="vk_test")
+    assert report["count"] == 3
+
+
 def test_ops_docs_include_overrun_guidance() -> None:
     docs = Path(__file__).resolve().parent.parent / "docs" / "budgets.md"
     assert docs.exists()

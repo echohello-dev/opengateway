@@ -348,13 +348,29 @@ def _to_chat_request(body: dict[str, Any], *, stream: bool = False) -> ChatReque
     extra = {
         k: v
         for k, v in body.items()
-        if k not in {"model", "messages", "temperature", "max_tokens", "top_p", "stream"}
+        if k
+        not in {
+            "model",
+            "messages",
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stream",
+            "_og_provider_headers",
+        }
+        and not str(k).startswith("_og_")
     }
     if stream:
         # Guarantee a usage-bearing final chunk so the bridge can record
         # spend for streamed requests; spec-compliant for OpenAI-shaped
         # upstreams and harmless to clients.
         extra.setdefault("stream_options", {"include_usage": True})
+    raw_headers = body.get("_og_provider_headers")
+    headers = (
+        {str(name): str(value) for name, value in raw_headers.items()}
+        if isinstance(raw_headers, dict)
+        else {}
+    )
     return ChatRequest(
         model=body["model"],
         messages=body["messages"],
@@ -363,6 +379,7 @@ def _to_chat_request(body: dict[str, Any], *, stream: bool = False) -> ChatReque
         top_p=body.get("top_p"),
         stream=stream,
         extra=extra,
+        headers=headers,
     )
 
 

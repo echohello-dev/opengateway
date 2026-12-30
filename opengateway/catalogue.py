@@ -37,7 +37,7 @@ from opengateway.errors import (
 
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 RETIRING_SOON_DAYS = 14
-SUPPORTED_DIALECTS = ("openai",)
+SUPPORTED_DIALECTS = ("openai", "responses", "anthropic", "gemini")
 TRUST_REVIEWED = "reviewed"
 TRUST_UNREVIEWED = "unreviewed"
 
@@ -1267,6 +1267,27 @@ def _resolve_synthetic(
     raise ModelNotFoundError(f"Unknown model: {requested}")
 
 
+def _route_for_dialect(entry: ModelEntry, dialect: str) -> ModelRoute | None:
+    """Return the route serving ``dialect``, falling back to the legacy openai route.
+
+    Entries created before the extra dialects shipped (and legacy
+    ``ROUTES_JSON`` rules) only declare an ``openai`` route. Requests in
+    another dialect can still be translated onto that provider route;
+    explicit per-dialect routes win when present.
+    """
+    route = entry.routes.get(dialect)
+    if route is not None:
+        return route
+    if dialect == "responses":
+        for name in ("openai_responses", "responses"):
+            route = entry.routes.get(name)
+            if route is not None:
+                return route
+    if dialect != "openai":
+        return entry.routes.get("openai")
+    return None
+
+
 def _resolve_router_model(
     requested: str,
     *,
@@ -1311,7 +1332,7 @@ def _resolve_router_model(
         raise ModelNotFoundError(f"No qualifying member for router: {requested}")
 
     selected = evaluation.ranked[0]
-    selected_route = selected.entry.routes.get(dialect)
+    selected_route = _route_for_dialect(selected.entry, dialect)
     first_offer = selected.representative_offer
     input_price = (
         selected_route.input_price_per_1k
@@ -1429,10 +1450,10 @@ def resolve_model(
     if entry is not None:
         if not entry.enabled:
             raise ModelNotFoundError(f"Model disabled: {requested}")
-        route = entry.routes.get(dialect)
+        route = _route_for_dialect(entry, dialect)
         if route is None:
             raise ModelNotFoundError(f"Unknown model: {requested}")
-        all_ordered, override = order_route_offers(entry, route, dialect)
+        all_ordered, override = order_route_offers(entry, route, route.dialect)
         active = tuple(offer for offer in all_ordered if offer.enabled)
         if provider_allow is not None:
             allowed_all = [offer for offer in all_ordered if offer.provider in provider_allow]

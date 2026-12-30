@@ -56,19 +56,12 @@ class AuthResult:
 _cache: dict[str, tuple[AuthResult, float]] = {}
 
 
-def authenticate_authorization(authorization: str | None) -> AuthResult:
-    """Validate the Authorization header.
-
-    Returns the root AuthResult when the bearer matches the configured
-    root key; otherwise consults the virtual key store (when
-    configured). Raises ``InvalidApiKeyError`` for any failure.
-    """
+def authenticate_token(token: str | None) -> AuthResult:
+    """Validate a raw API key token (already extracted from its header)."""
     settings = get_settings()
-
-    token = _extract_bearer(authorization)
-    if token is None:
+    if not token or not token.strip():
         raise InvalidApiKeyError("missing or malformed authorization header")
-
+    token = token.strip()
     key_hash = _hash_key(token)
 
     if key_hash == _hash_key(settings.root_key):
@@ -111,6 +104,19 @@ def authenticate_authorization(authorization: str | None) -> AuthResult:
     if record is None:
         raise InvalidApiKeyError("invalid virtual key")
     return record
+
+
+def authenticate_authorization(authorization: str | None) -> AuthResult:
+    """Validate the Authorization header.
+
+    Returns the root AuthResult when the bearer matches the configured
+    root key; otherwise consults the virtual key store (when
+    configured). Raises ``InvalidApiKeyError`` for any failure.
+    """
+    token = _extract_bearer(authorization)
+    if token is None:
+        raise InvalidApiKeyError("missing or malformed authorization header")
+    return authenticate_token(token)
 
 
 def auth_result_to_dict(auth: AuthResult) -> dict[str, Any]:

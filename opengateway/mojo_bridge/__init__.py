@@ -76,6 +76,18 @@ __all__ = [
     "handle_get_model",
     "handle_limits",
     "handle_models_request",
+    "handle_responses_request",
+    "handle_responses",
+    "handle_responses_not_found",
+    "handle_messages_request",
+    "handle_messages",
+    "handle_messages_count_tokens",
+    "handle_gemini_request",
+    "handle_gemini",
+    "handle_gemini_files_request",
+    "handle_http_request",
+    "handle_http_request_mojo",
+    "DialectStreamHandle",
     "health_check",
     "authenticate_authorization",
     "resolve_provider_module",
@@ -325,3 +337,39 @@ def error_response(error: GatewayError) -> dict[str, Any]:
 
 def _json_dumps(obj: Any) -> str:
     return json.dumps(obj)
+
+
+_DIALECT_EXPORTS = {
+    "DialectStreamHandle",
+    "handle_gemini",
+    "handle_gemini_files_request",
+    "handle_gemini_request",
+    "handle_http_request",
+    "handle_http_request_mojo",
+    "handle_api_request",
+    "handle_gemini_files",
+    "handle_anthropic_messages",
+    "handle_anthropic_count_tokens",
+    "handle_messages",
+    "handle_messages_count_tokens",
+    "handle_messages_request",
+    "handle_responses",
+    "handle_responses_not_found",
+    "handle_responses_request",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose dialect bridge helpers without an import cycle.
+
+    Dialect modules import routing/chat from this package; importing them
+    at package initialisation time would run before those submodules are
+    defined. PEP 562 module-level ``__getattr__`` keeps
+    ``from opengateway.mojo_bridge import handle_responses_request``
+    working while avoiding the cycle.
+    """
+    if name in _DIALECT_EXPORTS:
+        from opengateway.mojo_bridge import dialects as _dialects
+
+        return getattr(_dialects, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

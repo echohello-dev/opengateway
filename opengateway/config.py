@@ -261,6 +261,61 @@ class Settings(BaseSettings):
     trace_retention_max_count: int | None = Field(default=None)
     trace_sweep_interval_seconds: float = Field(default=0.0)
 
+    # Stored OpenAI Responses state (issue #128). Responses are stored by
+    # default and available through ``previous_response_id`` until the TTL
+    # elapses or the entry is replaced/deleted.
+    response_store_ttl_seconds: float = Field(
+        default=86_400.0,
+        validation_alias=AliasChoices(
+            "RESPONSE_STORE_TTL_SECONDS",
+            "RESPONSES_STORE_TTL_SECONDS",
+            "RESPONSE_TTL_SECONDS",
+            "response_store_ttl_seconds",
+            "responses_ttl_seconds",
+        ),
+    )
+    response_store_path: str = Field(
+        default=".opengateway/responses.sqlite3",
+        validation_alias=AliasChoices(
+            "RESPONSE_STORE_PATH",
+            "RESPONSES_STORE_PATH",
+            "response_store_path",
+        ),
+    )
+    response_store: str = Field(
+        default="auto",
+        validation_alias=AliasChoices("RESPONSE_STORE", "response_store"),
+    )
+
+    # Gemini Files API limits (issue #130), scoped per authenticating key.
+    gemini_files_max_file_bytes: int = Field(
+        default=20 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "GEMINI_FILES_MAX_FILE_BYTES",
+            "GEMINI_FILES_MAX_FILE_SIZE",
+            "GEMINI_FILES_MAX_UPLOAD_BYTES",
+            "GEMINI_FILE_MAX_BYTES",
+            "gemini_files_max_file_bytes",
+        ),
+    )
+    gemini_files_max_bytes: int = Field(
+        default=100 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "GEMINI_FILES_MAX_BYTES",
+            "GEMINI_FILES_MAX_TOTAL_BYTES",
+            "GEMINI_FILES_TOTAL_BYTES",
+            "gemini_files_max_bytes",
+        ),
+    )
+    gemini_files_max_count: int = Field(
+        default=100,
+        validation_alias=AliasChoices(
+            "GEMINI_FILES_MAX_COUNT",
+            "GEMINI_FILE_MAX_COUNT",
+            "gemini_files_max_count",
+        ),
+    )
+
     # Trace ingest (ADR-010 / issue #142): write-only token for
     # POST /observability/v1/traces. It is never accepted on read routes.
     trace_ingest_token: str | None = Field(

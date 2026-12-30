@@ -37,13 +37,14 @@ can read the code without parsing the body.
 
 ### Other dialects
 
-`opengateway/errors.py` also builds the native envelopes that the
-Anthropic Messages and Gemini routes will use. Those routes have not
-shipped yet. Each code has the same HTTP status in every dialect.
+`opengateway/errors.py` builds the native envelopes used by the Responses,
+Anthropic Messages and Gemini routes. Each code has the same HTTP status in
+every dialect. See [docs/dialects.md](dialects.md) for dialect endpoints and
+examples.
 
 | Dialect | Body | Where the code goes |
 |---|---|---|
-| OpenAI | `{"error": {"message", "type", "param", "code"}}` | `error.code` |
+| OpenAI Chat Completions / Responses | `{"error": {"message", "type", "param", "code"}}` | `error.code` |
 | Anthropic | `{"type": "error", "error": {"type", "message", "code"}, "request_id"}` | `error.code`. `error.type` is Anthropic's, e.g. `not_found_error`, `billing_error`. |
 | Gemini | `{"error": {"code": <http status>, "message", "status", "details"}}` | `details[0].reason` in a `google.rpc.ErrorInfo` with `domain: "opengateway"`. Google clients read `error.code` as the numeric status, so the gateway leaves that field alone. |
 
@@ -123,9 +124,10 @@ data: [DONE]
 ```
 
 The HTTP status is already `200` at that point, so check for an `error`
-frame before `[DONE]`. Anthropic streams will use `event: error` with the
-Anthropic error body. Gemini streams will use a `data:` frame with the
-Google error object.
+frame before `[DONE]`. Responses streams use an `event: error` event with
+the Responses error payload (no `[DONE]`). Anthropic streams use
+`event: error` with the Anthropic error body. Gemini streams use a `data:`
+frame with the Google error object.
 
 A structured-output request (`response_format` `json_object` /
 `json_schema`) whose streamed content fails JSON or schema validation ends

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -127,7 +128,10 @@ def _wants_stream(value: Any) -> bool:
 def _requires_structured_output(response_format: Any) -> bool:
     if not isinstance(response_format, dict):
         return False
-    return response_format.get("type") in {"json_object", "json_schema"}
+    kind = response_format.get("type")
+    if kind == "text":
+        return False
+    return kind in {"json_object", "json_schema", "grammar"}
 
 
 def _message_part_fields(
@@ -173,23 +177,43 @@ def _web_search_tool_entries(tools: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _mapped_field(field: str, field_map: Mapping[str, str]) -> str:
+    """Translate a canonical field path to the caller's dialect field name."""
+    if not field_map:
+        return field
+    if field in field_map:
+        return field_map[field]
+    mapped = field
+    for canonical, external in field_map.items():
+        if canonical in {"messages", "input", "contents"} and mapped.startswith(canonical):
+            mapped = mapped.replace(canonical, external, 1)
+        elif mapped.endswith(f".{canonical}"):
+            mapped = mapped[: -len(canonical)] + external
+    return mapped
+
+
 def negotiate_request(
     body: dict[str, Any],
     capabilities: ModelCapabilities,
     policy: FidelityPolicy,
+    *,
+    field_map: Mapping[str, str] | None = None,
 ) -> NegotiationResult:
     """Check ``body`` against ``capabilities`` and apply ``policy``.
 
     Returns the effective body to dispatch plus a degradation list.
     Raises :class:`UnsupportedError` (422 ``unsupported``) when strict
     mode finds an unsupported field, or when best_effort encounters a
-    field that cannot be degraded safely.
+    field that cannot be degraded safely. ``field_map`` maps canonical
+    internal field names back to the caller's dialect names for error and
+    degradation reports.
     """
     effective = dict(body)
     degradations: list[Degradation] = []
+    aliases: Mapping[str, str] = field_map or {}
 
     def refuse(field: str, reason: str) -> UnsupportedError:
-        return UnsupportedError(field, reason)
+        return UnsupportedError(_mapped_field(field, aliases), reason)
 
     def record(
         field: str,
@@ -200,7 +224,9 @@ def negotiate_request(
     ) -> None:
         if policy == "strict":
             raise refuse(field, reason)
-        degradations.append(Degradation(field, requested, effective_value, action, reason))
+        degradations.append(
+            Degradation(_mapped_field(field, aliases), requested, effective_value, action, reason)
+        )
 
     # ── Tools ────────────────────────────────────────────────────────────
     if not capabilities.tools:
@@ -266,7 +292,7 @@ def negotiate_request(
                 effective.pop("tools", None)
             degradations.append(
                 Degradation(
-                    "tools",
+                    _mapped_field("tools", aliases),
                     requested,
                     remaining if remaining else None,
                     "dropped",

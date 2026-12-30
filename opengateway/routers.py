@@ -1023,7 +1023,12 @@ def _evaluate_router(
     provider_order: tuple[str, ...] | None = None,
     key_models: list[str] | None = None,
 ) -> RouterEvaluation:
-    from opengateway.catalogue import key_access_for_entry, offer_key_configured, order_route_offers
+    from opengateway.catalogue import (
+        _route_for_dialect,
+        key_access_for_entry,
+        offer_key_configured,
+        order_route_offers,
+    )
 
     benchmarks = _parse_benchmarks(settings)
     router_allowed = True
@@ -1082,7 +1087,7 @@ def _evaluate_router(
                 },
             )
             continue
-        route = entry.routes.get(dialect)
+        route = _route_for_dialect(entry, dialect)
         if route is None:
             add_excluded(
                 entry.id,

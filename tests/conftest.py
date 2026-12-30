@@ -84,6 +84,21 @@ _GATEWAY_ENV_VARS = (
     "SLACK_WEBHOOK_URL",
     "SLACK_BOT_TOKEN",
     "SLACK_CHANNEL",
+    "RESPONSE_STORE_TTL_SECONDS",
+    "RESPONSES_STORE_TTL_SECONDS",
+    "RESPONSE_TTL_SECONDS",
+    "RESPONSE_STORE_PATH",
+    "RESPONSES_STORE_PATH",
+    "RESPONSE_STORE",
+    "GEMINI_FILES_MAX_FILE_BYTES",
+    "GEMINI_FILES_MAX_FILE_SIZE",
+    "GEMINI_FILES_MAX_UPLOAD_BYTES",
+    "GEMINI_FILE_MAX_BYTES",
+    "GEMINI_FILES_MAX_BYTES",
+    "GEMINI_FILES_MAX_TOTAL_BYTES",
+    "GEMINI_FILES_TOTAL_BYTES",
+    "GEMINI_FILES_MAX_COUNT",
+    "GEMINI_FILE_MAX_COUNT",
     "TRACE_INGEST_TOKEN",
     "OBSERVABILITY_INGEST_TOKEN",
     "OTEL_INGEST_TOKEN",
@@ -180,6 +195,7 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
         monkeypatch.delenv(var, raising=False)
     from opengateway.alerts import reset_delivery_state
     from opengateway.budgets import reset_concurrency_state, reset_store_cache
+    from opengateway.response_store import reset_response_store_cache
     from opengateway.traces import reset_observability_state, reset_trace_store_cache
 
     reset_trace_store_cache()
@@ -187,9 +203,11 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_store_cache()
     reset_concurrency_state()
     reset_delivery_state()
+    reset_response_store_cache()
     reset_audit_store_cache()
     reset_audit_state()
     reset_otel_exporter()
+
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
@@ -200,8 +218,10 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_store_cache()
     reset_concurrency_state()
     reset_delivery_state()
+    reset_response_store_cache()
     reset_audit_store_cache()
     reset_audit_state()
+
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()

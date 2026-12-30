@@ -65,6 +65,12 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ALERT_EMAIL_TO` | _(unset)_ | Comma-separated default alert email recipients. |
 | `SLACK_WEBHOOK_URL` | _(unset)_ | Default Slack incoming webhook (never returned by API). |
 | `SLACK_BOT_TOKEN` / `SLACK_CHANNEL` | _(unset)_ | Optional Slack app token and channel. |
+| `RESPONSE_STORE_TTL_SECONDS` | `86400` | TTL for OpenAI Responses state used by `previous_response_id`. |
+| `RESPONSE_STORE_PATH` | `.opengateway/responses.sqlite3` | Embedded SQLite response store when Redis/Postgres are unset. |
+| `RESPONSE_STORE` | `auto` | Responses store backend override: `auto`, `redis`, `postgres` or `sqlite`. |
+| `GEMINI_FILES_MAX_FILE_BYTES` | `20971520` | Gemini Files per-file upload limit in bytes. |
+| `GEMINI_FILES_MAX_BYTES` | `104857600` | Gemini Files total stored bytes per key. |
+| `GEMINI_FILES_MAX_COUNT` | `100` | Gemini Files maximum stored files per key. |
 | `TRACE_INGEST_TOKEN` | _(unset)_ | Write-only token for `POST /observability/v1/traces`; rejected on read routes. Aliases: `OBSERVABILITY_INGEST_TOKEN`, `OTEL_INGEST_TOKEN`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP/HTTP collector base URL; `/v1/traces` appended unless present. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(unset)_ | Explicit OTLP/HTTP traces URL; wins over the base endpoint. |
@@ -127,6 +133,16 @@ metadata; single-model lookup is `GET /v1/models/{model}`. Request headers
 narrow or reorder providers per request. See
 [docs/models.md](models.md) for the `MODELS_JSON`/`PROVIDERS_JSON` schema,
 ordering rules, availability states, custom model flow and examples.
+
+## Multi-dialect endpoints
+
+Besides `POST /v1/chat/completions`, the gateway serves the OpenAI Responses
+dialect (`POST /v1/responses`), native Anthropic Messages
+(`POST /v1/messages`, `/v1/messages/count_tokens`) and Gemini GenerateContent
+(`/v1/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`,
+`:countTokens`) plus limited Gemini Files endpoints. Auth headers, supported
+fields, streaming event lifecycles, stored response TTL and file limits are
+documented in [docs/dialects.md](dialects.md).
 
 ## Fidelity (`x-og-fidelity`)
 

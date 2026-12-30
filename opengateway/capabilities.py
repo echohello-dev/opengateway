@@ -179,12 +179,20 @@ def _apply_route_overrides(base: ModelCapabilities, overrides: dict[str, Any]) -
     return capabilities
 
 
-def capabilities_for(model: str, provider_module: str | None = None) -> ModelCapabilities:
+def capabilities_for(
+    model: str,
+    provider_module: str | None = None,
+    *,
+    dialect: str | None = None,
+) -> ModelCapabilities:
     """Return capabilities for ``model`` on ``provider_module``.
 
     ``provider_module`` is resolved from the routing table when omitted.
     A matching ``ROUTES_JSON`` rule's ``capabilities`` object overrides
-    the built-in profile field by field.
+    the built-in profile field by field. ``dialect`` is accepted so
+    per-dialect capability metadata can narrow future routes; the shipped
+    adapters expose the same provider-side capabilities for every client
+    dialect and the translation layer maps dialect fields onto them.
     """
     provider = provider_module
     if provider is None:

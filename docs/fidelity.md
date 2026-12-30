@@ -172,8 +172,19 @@ it in `x-og-degradation`, and therefore does not enforce the schema.
 
 ## Token counting routes
 
-The same capability and fidelity checks are intended for `count_tokens`
-/ `countTokens` estimates when those dialect routes land (#129/#130).
+The same capability and fidelity checks run for Anthropic
+`POST /v1/messages/count_tokens` and Gemini `:countTokens` estimates.
 `opengateway.fidelity.negotiate_request` is the shared pre-dispatch helper
-and `capabilities_for(model, provider_module)` is the shared capability
-lookup.
+and `capabilities_for(model, provider_module, dialect=...)` is the shared
+capability lookup. Dialect field names are preserved in strict refusals and
+`x-og-degradation` reports via the shared `field_map` (for example
+`reasoning` → provider reasoning effort, `thinking` → reasoning,
+`generationConfig.thinkingConfig` → reasoning).
+
+## Dialect field mapping
+
+The Responses, Anthropic and Gemini adapters all translate into the shared
+Chat Completions canonical request before fidelity negotiation, so the same
+capability table and structured-output enforcement apply. See
+[docs/dialects.md](dialects.md) for the per-dialect request fields and
+mappings.

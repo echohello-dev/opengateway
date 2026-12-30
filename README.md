@@ -4,7 +4,7 @@
 
 **The fastest way to add SSO, audit logs, guardrails, and routing to any AI app.**
 
-OpenAI-compatible. Every feature free. MIT, forever.
+OpenAI-compatible with native Responses, Anthropic Messages and Gemini GenerateContent dialects ([docs](docs/dialects.md)). Every feature free. MIT, forever.
 
 [Docs](docs/architecture.md) · [Quick Start](#quick-start) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
 
