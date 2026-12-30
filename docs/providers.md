@@ -63,6 +63,11 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`inferenceapis`](https://inferenceapis.com/docs) | `https://api.inferenceapis.com/v1` |
 | [`interfaze`](https://interfaze.ai/docs/api/chat-completion) | `https://api.interfaze.ai/v1` |
 | [`ionet`](https://io.net/docs/reference/ai-models/get-started-with-io-intelligence-api) | `https://api.intelligence.io.solutions/api/v1` |
+| [`kimchi`](https://docs.kimchi.dev/docs/inference-quickstart) | `https://llm.kimchi.dev/openai/v1` |
+| [`liquid`](https://docs.liquid.ai/api/quickstart) | `https://api.liquid.ai/openai/v1` |
+| [`longcat`](https://longcat.com/platform/docs/api/chat) | `https://api.longcat.chat/openai/v1` |
+| [`lyceum`](https://docs.lyceum.technology/docs/inference/serverless) | `https://api.lyceum.technology/openai/v1` |
+| [`meta`](https://dev.meta.ai/docs/api-reference) | `https://api.meta.ai/v1` |
 | [`minimax`](https://platform.minimax.io/docs/guides/text-generation) | `https://api.minimax.io/v1` |
 | [`mistral`](https://docs.mistral.ai/inference/conversations/chat-completion) | `https://api.mistral.ai/v1` |
 | [`moonshot`](https://platform.moonshot.ai/docs/guide/start-using-kimi-api) | `https://api.moonshot.ai/v1` |
@@ -192,31 +197,31 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Jev | T | Not chat completions |
 | Jina AI | L | Retrieval / agents |
 | Juice AI | V | Not chat completions |
-| Kimchi | B | Check chat spec |
+| Kimchi | B | `kimchi` |
 | Kling AI | V | Media |
-| Lambda AI | L | Check chat spec |
+| Lambda AI | L | No public API |
 | LangChain | V | Retrieval / agents |
 | LangGraph | L | Retrieval / agents |
 | Lemonade | L | Separate work |
-| Liquid AI | V | Check chat spec |
-| LiteLLM Proxy (LLM Gateway) | L | Check chat spec |
+| Liquid AI | V | `liquid` |
+| LiteLLM Proxy (LLM Gateway) | L | Local runtime |
 | Llamafile | L | Separate work |
-| LlamaGate | L | Check chat spec |
+| LlamaGate | L | Unverified |
 | LM Studio | L | Separate work |
-| Lyceum | L | Check chat spec |
-| MachGen | B | Check chat spec |
-| Manus | L | Check chat spec |
-| Meituan LongCat | V | Check chat spec |
-| Meta | V | Check chat spec |
-| Meta Llama | L | Check chat spec |
-| Meta Model API | L | Check chat spec |
+| Lyceum | L | `lyceum` |
+| MachGen | B | Not chat completions |
+| Manus | L | Not chat completions |
+| Meituan LongCat | V | `longcat` |
+| Meta | V | `meta` |
+| Meta Llama | L | No public API |
+| Meta Model API | L | `meta` |
 | Microsoft 365 Copilot | L | Native / account |
 | Microsoft Foundry | T | Native / account |
 | Milvus - Vector Store | L | Retrieval / agents |
 | MiniMax | B V L | `minimax` |
 | Mistral AI | T B V C L | `mistral` |
 | Mixedbread | V | Retrieval / agents |
-| Modaic | V | Check chat spec |
+| Modaic | V | Not chat completions |
 | Modal | V | Check chat spec |
 | MongoDB - Vector Store (BETA) | L | Retrieval / agents |
 | Moonshot AI | V L | `moonshot` |

@@ -37,6 +37,11 @@ API_ROOTS = {
     "inferenceapis": "https://api.inferenceapis.com/v1",
     "interfaze": "https://api.interfaze.ai/v1",
     "ionet": "https://api.intelligence.io.solutions/api/v1",
+    "kimchi": "https://llm.kimchi.dev/openai/v1",
+    "liquid": "https://api.liquid.ai/openai/v1",
+    "lyceum": "https://api.lyceum.technology/openai/v1",
+    "longcat": "https://api.longcat.chat/openai/v1",
+    "meta": "https://api.meta.ai/v1",
 }
 
 PEER = "groq"
