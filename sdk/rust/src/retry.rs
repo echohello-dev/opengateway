@@ -7,6 +7,7 @@ pub struct RetryPolicy {
     pub base_delay_ms: f64,
     pub max_delay_ms: f64,
     pub jitter: f64,
+    pub max_elapsed_ms: f64,
 }
 
 impl Default for RetryPolicy {
@@ -16,6 +17,7 @@ impl Default for RetryPolicy {
             base_delay_ms: 250.0,
             max_delay_ms: 8000.0,
             jitter: 0.25,
+            max_elapsed_ms: 30000.0,
         }
     }
 }
@@ -35,6 +37,11 @@ impl RetryPolicy {
         if !(0.0..=1.0).contains(&self.jitter) {
             return Err(OpenGatewayError::InvalidInput(
                 "jitter must be between 0 and 1".to_string(),
+            ));
+        }
+        if self.max_elapsed_ms < 0.0 {
+            return Err(OpenGatewayError::InvalidInput(
+                "max_elapsed_ms must be >= 0".to_string(),
             ));
         }
         Ok(())

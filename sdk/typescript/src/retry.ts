@@ -5,6 +5,7 @@ export interface RetryPolicyOptions {
   baseDelayMs?: number;
   maxDelayMs?: number;
   jitter?: number;
+  maxElapsedMs?: number;
 }
 
 export interface RetryPolicy {
@@ -12,6 +13,7 @@ export interface RetryPolicy {
   baseDelayMs: number;
   maxDelayMs: number;
   jitter: number;
+  maxElapsedMs: number;
 }
 
 export function resolveRetryPolicy(options: RetryPolicyOptions = {}): RetryPolicy {
@@ -20,6 +22,7 @@ export function resolveRetryPolicy(options: RetryPolicyOptions = {}): RetryPolic
     baseDelayMs: options.baseDelayMs ?? 250,
     maxDelayMs: options.maxDelayMs ?? 8000,
     jitter: options.jitter ?? 0.25,
+    maxElapsedMs: options.maxElapsedMs ?? 30000,
   };
   if (!Number.isInteger(policy.maxAttempts) || policy.maxAttempts < 1) {
     throw new Error("maxAttempts must be an integer >= 1");
@@ -29,6 +32,9 @@ export function resolveRetryPolicy(options: RetryPolicyOptions = {}): RetryPolic
   }
   if (policy.jitter < 0 || policy.jitter > 1) {
     throw new Error("jitter must be between 0 and 1");
+  }
+  if (!Number.isFinite(policy.maxElapsedMs) || policy.maxElapsedMs < 0) {
+    throw new Error("maxElapsedMs must be >= 0");
   }
   return policy;
 }

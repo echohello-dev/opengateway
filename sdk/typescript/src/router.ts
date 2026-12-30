@@ -132,6 +132,7 @@ export interface CoreRouterOptions {
   hooks?: Hooks;
   sleep?: (ms: number) => void | Promise<void>;
   random?: () => number;
+  clock?: () => number;
 }
 
 export class CoreRouter {
@@ -142,6 +143,7 @@ export class CoreRouter {
   hooks?: Hooks;
   sleepFn: (ms: number) => void | Promise<void>;
   randomFn?: () => number;
+  clockFn: () => number;
 
   constructor(routes: Route[], options: CoreRouterOptions = {}) {
     this.routes = routes;
@@ -153,6 +155,7 @@ export class CoreRouter {
       options.sleep ??
       ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.randomFn = options.random;
+    this.clockFn = options.clock ?? (() => Date.now());
   }
 
   private emit(
@@ -230,6 +233,8 @@ export class CoreRouter {
     const baseRequest = coerceRequest(input);
     const attempts: AttemptFailure[] = [];
     const required = requiredCapabilities(baseRequest, false);
+    const deadline = this.clockFn() + this.retryPolicy.maxElapsedMs;
+    let deadlineExceeded = false;
 
     for (const route of this.routes) {
       const routeDialect = route.dialect ?? dialect;
@@ -318,6 +323,13 @@ export class CoreRouter {
             retryAfterSeconds: error.retryAfterSeconds,
             random: this.randomFn?.(),
           });
+          const remainingMs = deadline - this.clockFn();
+          if (delayMs > remainingMs) {
+            // Do not sleep past the caller's retry deadline; surface the
+            // retryable error with its timing metadata untouched.
+            deadlineExceeded = true;
+            break;
+          }
           this.emit("retry_scheduled", route, routeDialect, attempt + 1, {
             stream: false,
             delayMs,
@@ -326,6 +338,7 @@ export class CoreRouter {
           if (delayMs > 0) await this.sleepFn(delayMs);
         }
       }
+      if (deadlineExceeded) break;
     }
     this.emitRequestFailed(attempts, dialect, false);
     throw new AllRoutesFailedError(attempts);
@@ -483,6 +496,7 @@ export interface RouterOptions {
   fetch?: typeof fetch;
   sleep?: (ms: number) => void | Promise<void>;
   random?: () => number;
+  clock?: () => number;
 }
 
 export class Router {
@@ -608,6 +622,7 @@ export class Router {
       hooks: options.hooks,
       sleep: options.sleep,
       random: options.random,
+      clock: options.clock,
     });
   }
 

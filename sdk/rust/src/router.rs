@@ -187,6 +187,7 @@ impl Route {
 
 type SleepFn = Arc<dyn Fn(u64) + Send + Sync>;
 type RandomFn = Arc<dyn Fn() -> f64 + Send + Sync>;
+type ClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 
 pub struct CoreRouter {
     pub routes: Vec<Route>,
@@ -196,10 +197,12 @@ pub struct CoreRouter {
     pub hooks: Option<Hooks>,
     sleep_fn: SleepFn,
     random_fn: Option<RandomFn>,
+    clock_fn: ClockFn,
 }
 
 impl CoreRouter {
     pub fn new(routes: Vec<Route>) -> Self {
+        let start = Instant::now();
         Self {
             routes,
             retry_policy: RetryPolicy::default(),
@@ -208,6 +211,7 @@ impl CoreRouter {
             hooks: None,
             sleep_fn: Arc::new(|ms| std::thread::sleep(Duration::from_millis(ms))),
             random_fn: None,
+            clock_fn: Arc::new(move || start.elapsed().as_secs_f64() * 1000.0),
         }
     }
 
@@ -238,6 +242,11 @@ impl CoreRouter {
 
     pub fn with_random(mut self, random: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
         self.random_fn = Some(Arc::new(random));
+        self
+    }
+
+    pub fn with_clock(mut self, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        self.clock_fn = Arc::new(clock);
         self
     }
 
@@ -327,6 +336,8 @@ impl CoreRouter {
         let base_request = request.into();
         let required = required_capabilities(&base_request, false);
         let mut attempts: Vec<AttemptFailure> = Vec::new();
+        let deadline_ms = (self.clock_fn)() + self.retry_policy.max_elapsed_ms;
+        let mut deadline_exceeded = false;
         for route in &self.routes {
             let route_dialect = route.dialect.unwrap_or(dialect);
             if let Some(error) = self.capability_error(route, route_dialect, &required) {
@@ -448,6 +459,14 @@ impl CoreRouter {
                             error.retry_after_seconds,
                             random,
                         );
+                        let remaining_ms = deadline_ms - (self.clock_fn)();
+                        if delay_ms > remaining_ms {
+                            // The requested wait would exceed the caller's
+                            // retry deadline; do not sleep or retry, and keep
+                            // the error's timing metadata intact.
+                            deadline_exceeded = true;
+                            break;
+                        }
                         self.emit(
                             "retry_scheduled",
                             route,
@@ -464,6 +483,9 @@ impl CoreRouter {
                         }
                     }
                 }
+            }
+            if deadline_exceeded {
+                break;
             }
         }
         self.emit_request_failed(&attempts, dialect, false);
@@ -700,6 +722,7 @@ pub struct RouterOptions {
     pub transport: Option<Arc<dyn Transport>>,
     pub sleep: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub random: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    pub clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
 }
 
 impl Default for RouterOptions {
@@ -720,6 +743,7 @@ impl Default for RouterOptions {
             transport: None,
             sleep: None,
             random: None,
+            clock: None,
         }
     }
 }
@@ -950,6 +974,9 @@ impl Router {
         }
         if let Some(random) = options.random {
             core = core.with_random(move || random());
+        }
+        if let Some(clock) = options.clock {
+            core = core.with_clock(move || clock());
         }
         Ok(Self {
             model,
