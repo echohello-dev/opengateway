@@ -24,12 +24,16 @@ Each ID links to provider documentation. Defaults select one service or region, 
 
 | Route ID and reference | API root |
 |---|---|
-| [`ai21`](https://docs.ai21.com/reference/jamba-1-6-api-ref) | `https://api.ai21.com/studio/v1` |
+| [`abliteration`](https://docs.abliteration.ai/api/openai-compatibility) | `https://api.abliteration.ai/v1` |
 | [`aiml`](https://docs.aimlapi.com/capabilities/models-comparsion) | `https://api.aimlapi.com/v1` |
+| [`apertis`](https://docs.apertis.ai/api/) | `https://api.apertis.ai/v1` |
 | [`baseten`](https://docs.baseten.co/reference/inference-api/chat-completions) | `https://inference.baseten.co/v1` |
+| [`boundless`](https://inference.boundless.network/docs/sdk-openai) | `https://api.inference.boundless.network/v1` |
 | [`byteplus`](https://docs.byteplus.com/en/docs/ModelArk/deepseek-v4-1-flash) | `https://ark.ap-southeast.bytepluses.com/api/v3` |
+| [`bytez`](https://docs.bytez.com/http-reference/examples/openai-compliant/chatCompletionsExample) | `https://api.bytez.com/models/v2/openai/v1` |
 | [`cerebras`](https://inference-docs.cerebras.ai/api-reference/authentication) | `https://api.cerebras.ai/v1` |
 | [`chutes`](https://chutes.ai/agents/connect/) | `https://llm.chutes.ai/v1` |
+| [`clf`](https://clfaigateway.dev/docs) | `https://api.clfaigateway.dev/v1` |
 | [`cohere`](https://docs.cohere.com/docs/compatibility-api) | `https://api.cohere.ai/compatibility/v1` |
 | [`cometapi`](https://apidoc.cometapi.com/guides/change-base-url-to-cometapi) | `https://api.cometapi.com/v1` |
 | [`dashscope`](https://www.alibabacloud.com/help/en/model-studio/base-url) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
@@ -64,6 +68,7 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`synthetic`](https://dev.synthetic.new/docs/api/overview) | `https://api.synthetic.new/v1` |
 | [`together`](https://docs.together.ai/docs/inference/sdk-integrations) | `https://api.together.ai/v1` |
 | [`vercel`](https://vercel.com/docs/ai-gateway) | `https://ai-gateway.vercel.sh/v1` |
+| [`volcengine`](https://docs.volcengine.com/docs/ark/base-url-and-authentication?lang=zh) | `https://ark.cn-beijing.volces.com/api/v3` |
 | [`wafer`](https://docs.wafer.ai/serverless) | `https://pass.wafer.ai/v1` |
 | [`xai`](https://docs.x.ai/developers/rest-api-reference/inference/chat) | `https://api.x.ai/v1` |
 | [`zai`](https://docs.z.ai/guides/overview/quick-start) | `https://api.z.ai/api/paas/v4` |
@@ -76,16 +81,16 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 
 | Public name | Catalogues | Route or follow-up |
 |---|---|---|
-| Abliteration | L | Check chat spec |
+| Abliteration | L | `abliteration` |
 | AI/ML API | L | `aiml` |
-| AI21 | T L | `ai21` |
-| Aleph Alpha | L | Check chat spec |
-| Alibaba Cloud | V | Check chat spec |
+| AI21 | T L | No public API |
+| Aleph Alpha | L | Custom root (`hosted_*`) |
+| Alibaba Cloud | V | `dashscope` |
 | Amazon Nova | L | Native / account |
 | Amazon OpenSearch - Vector Store | L | Retrieval / agents |
 | Anthropic | T B V C L | Separate work |
-| Anyscale | L | Check chat spec |
-| Apertis AI (Stima API) | L | Check chat spec |
+| Anyscale | L | Custom root (`hosted_*`) |
+| Apertis AI (Stima API) | L | `apertis` |
 | AssemblyAI | V | Speech |
 | AWS Bedrock | T B V C L | Native / account |
 | AWS Bedrock Mantle | T B | Native / account |
@@ -99,22 +104,22 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Azure OpenAI | T C L | Native / account |
 | Baseten | T B V C L | `baseten` |
 | Black Forest Labs | V L | Media |
-| Boundless | V | Check chat spec |
+| Boundless | V | `boundless` |
 | Browserbase | V | Retrieval / agents |
-| ByteDance | V | Check chat spec |
+| ByteDance | V | `volcengine` |
 | BytePlus | B | `byteplus` |
-| Bytez | L | Check chat spec |
-| Callstack | V | Check chat spec |
+| Bytez | L | `bytez` |
+| Callstack | V | Unverified |
 | Cartesia | T C | Speech |
 | Cerebras | T B V C L | `cerebras` |
 | ChatGPT Subscription | L | Native / account |
 | Chutes | L | `chutes` |
-| Clarifai | L | Check chat spec |
-| CLF AI Gateway | L | Check chat spec |
+| Clarifai | L | No public API |
+| CLF AI Gateway | L | `clf` |
 | Cloudera | T | Native / account |
 | Cloudflare | B | Native / account |
 | Cloudflare Workers AI | C L | Native / account |
-| Codestral API [Mistral AI] | L | Check chat spec |
+| Codestral API [Mistral AI] | L | Unverified |
 | Cognition | L | Check chat spec |
 | Cohere | T B V C L | `cohere` |
 | CometAPI | L | `cometapi` |

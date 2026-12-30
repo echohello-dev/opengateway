@@ -1,12 +1,16 @@
 """Hosted Chat Completions endpoints. See docs/providers.md for specifications."""
 
 HOSTED_BASE_URLS = {
-    "ai21": "https://api.ai21.com/studio/v1",
+    "abliteration": "https://api.abliteration.ai/v1",
     "aiml": "https://api.aimlapi.com/v1",
+    "apertis": "https://api.apertis.ai/v1",
     "baseten": "https://inference.baseten.co/v1",
+    "boundless": "https://api.inference.boundless.network/v1",
     "byteplus": "https://ark.ap-southeast.bytepluses.com/api/v3",
+    "bytez": "https://api.bytez.com/models/v2/openai/v1",
     "cerebras": "https://api.cerebras.ai/v1",
     "chutes": "https://llm.chutes.ai/v1",
+    "clf": "https://api.clfaigateway.dev/v1",
     "cohere": "https://api.cohere.ai/compatibility/v1",
     "cometapi": "https://api.cometapi.com/v1",
     "dashscope": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
@@ -41,6 +45,7 @@ HOSTED_BASE_URLS = {
     "synthetic": "https://api.synthetic.new/v1",
     "together": "https://api.together.ai/v1",
     "vercel": "https://ai-gateway.vercel.sh/v1",
+    "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
     "wafer": "https://pass.wafer.ai/v1",
     "xai": "https://api.x.ai/v1",
     "zai": "https://api.z.ai/api/paas/v4",

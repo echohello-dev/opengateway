@@ -17,7 +17,12 @@ from opengateway.config import get_settings
 from opengateway.mojo_bridge import handle_chat, handle_chat_stream
 
 API_ROOTS = {
-    "ai21": "https://api.ai21.com/studio/v1",
+    "abliteration": "https://api.abliteration.ai/v1",
+    "apertis": "https://api.apertis.ai/v1",
+    "boundless": "https://api.inference.boundless.network/v1",
+    "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
+    "bytez": "https://api.bytez.com/models/v2/openai/v1",
+    "clf": "https://api.clfaigateway.dev/v1",
 }
 
 PEER = "groq"
@@ -102,6 +107,7 @@ def _assert_only_own_key(request: httpx.Request, name: str) -> None:
     others = [n for n in [*API_ROOTS, PEER, "openai"] if n != name]
     assert not [n for n in others if _key(n) in sent]
     assert "test-root" not in sent
+    assert request.headers["User-Agent"]  # PublicAI rejects requests without one
 
 
 PATHS = pytest.mark.parametrize("send", [_fastapi, _bridge], ids=["fastapi", "bridge"])
