@@ -22,6 +22,19 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | Embedded SQLite control-plane state path (dev/tests). |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
+| `RATE_LIMIT_FAILURE_MODE` | `fail-open` | Redis limiter outage policy for configured RPM/TPM limits: `fail-open` admits with a warning, `fail-closed` rejects with 429. |
+| `RETRY_BACKOFF_BASE_SECONDS` | `0.25` | Base delay for bounded same-target retries (exponential backoff). |
+| `RETRY_BACKOFF_MAX_SECONDS` | `8` | Maximum backoff delay; jitter is applied within this cap. |
+| `RETRY_JITTER_FRACTION` | `0.25` | ± jitter fraction applied to backoff delays. |
+| `RETRY_TIME_BUDGET_SECONDS` | `30` | Per-request retry wait budget; upstream `Retry-After` hints longer than the remaining budget skip the retry. |
+| `RETRY_SAME_TARGET_ATTEMPTS` | `1` | Same-target retries for the final remaining provider target (continuations use up to 3). Provider fallback is never amplified by duplicate primary retries. |
+| `HEALTH_ENABLED` | `true` | Enable the process-wide provider/deployment circuit breaker and cooldown. |
+| `HEALTH_FAILURE_RATE_THRESHOLD` | `0.5` | Failure-rate threshold that opens a provider breaker once `HEALTH_MIN_REQUESTS` samples are present. |
+| `HEALTH_MIN_REQUESTS` | `5` | Minimum samples in the health window before the failure-rate threshold applies. |
+| `HEALTH_WINDOW_SECONDS` | `60` | Sliding window for provider health samples. |
+| `HEALTH_CONSECUTIVE_FAILURE_THRESHOLD` | `5` | Consecutive deployment failures that open the breaker regardless of rate volume. |
+| `HEALTH_COOLDOWN_SECONDS` | `30` | Initial open cooldown; failures on half-open probes escalate exponentially up to the max. |
+| `HEALTH_MAX_COOLDOWN_SECONDS` | `300` | Cap for escalated provider cooldowns. |
 | `HOST` | `127.0.0.1` (Mojo) / `0.0.0.0` (FastAPI) | Bind address. The Mojo binary/container default is loopback-only; the container image sets `HOST=0.0.0.0` and the Helm chart sets `gateway.host=0.0.0.0` inside the pod. |
 | `PORT` | `8080` | Bind port (both servers). |
 | `WORKERS` | `1` | Worker count (Mojo reactor workers; uvicorn workers on FastAPI). |
@@ -241,7 +254,7 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 
 ## Per-key request rate
 
-`rpm_limit` and `tpm_limit` on a virtual key are per-minute caps enforced with Redis weighted sliding windows. RPM counts requests; TPM charges a conservative admission estimate of prompt tokens plus requested maximum output tokens (or the route/default output ceiling). The bridge checks them after the token budget and USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window; TPM denials also carry `x-og-limit-scope: key`, `x-og-limit-kind: tpm` and `error.limit: {"scope":"key","window":"tpm"}`. Both checks are no-ops when the key has no limit or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server and dialect pipeline call the same helpers, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no limits.
+`rpm_limit` and `tpm_limit` on a virtual key are per-minute caps enforced with Redis weighted sliding windows. RPM counts requests; TPM charges a conservative admission estimate of prompt tokens plus requested maximum output tokens (or the route/default output ceiling). The bridge checks them after the token budget and USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window; TPM denials also carry `x-og-limit-scope: key`, `x-og-limit-kind: tpm` and `error.limit: {"scope":"key","window":"tpm"}`. Both checks are no-ops when the key has no limit or when `REDIS_URL` is unset. Admission and bucket increment run in one atomic Redis Lua script, so concurrent replicas cannot both pass at the boundary and rejected requests do not increment the bucket (a rejected retry cannot extend its own lockout). If Redis errors, `RATE_LIMIT_FAILURE_MODE` chooses `fail-open` (default: warn and admit) or `fail-closed` (warn and reject with 429). The FastAPI dev server and dialect pipeline call the same helpers, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no limits.
 
 ## Legacy virtual-key auth
 
@@ -251,7 +264,7 @@ Legacy `virtual_keys` rows are looked up live on every request rather than cache
 
 Fallback is scoped to structured failure classes: `rate-limited`, `timeout`, `provider-unavailable`, `transport-error` and `context-length-exceeded` (including structured provider 404 route/model errors and `context_length_exceeded`). Message text never decides fallback; unstructured 404s and private/permission/resource errors never fall back.
 
-`MAX_NATIVE_ATTEMPTS` (or `x-og-max-attempts`) caps native provider attempts per request at `1`–`16` (`1` disables fallback). Continuation requests retry the same provider up to 3 times for prompt-cache affinity before moving on. Self-contained text requests pre-filter router members by context window. See [docs/routing.md](routing.md) for the failure-class table, attempt rules and examples.
+`MAX_NATIVE_ATTEMPTS` (or `x-og-max-attempts`) caps native provider attempts per request at `1`–`16` (`1` disables fallback). Transient retries use jittered exponential backoff (250 ms base, 8 s cap, 25% jitter) and honour upstream `Retry-After` / `retry-after-ms` within the per-request retry budget; attempt records in traces carry `retry_wait_ms`, `retry_wait_source`, `retry_after_seconds` and skipped-hint reasons. Continuation requests retry the same provider up to 3 times for prompt-cache affinity before moving on. Non-continuation requests only retry the final remaining target, so provider fallback is not amplified. Self-contained text requests pre-filter router members by context window. Provider/deployment health uses a shared process-wide closed/open/half-open circuit breaker that ignores caller-attributable failures and lets an open sole target remain available as a last resort. See [docs/routing.md](routing.md) for the failure-class table, attempt rules and examples.
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -61,6 +62,19 @@ from opengateway.errors import (
     ProviderCredentialError,
     WorkloadIdentityError,
 )
+from opengateway.hotpath import (
+    hotpath_generation,
+    invalidate_hotpath_caches,
+    register_invalidator,
+)
+
+_KEY_POOLS_CACHE_LOCK = threading.Lock()
+_KEY_POOLS_CACHE: dict[tuple[int, int], tuple[Settings, list[KeyPool]]] = {}
+
+
+def _clear_key_pools_cache() -> None:
+    with _KEY_POOLS_CACHE_LOCK:
+        _KEY_POOLS_CACHE.clear()
 
 
 class CredentialValidationError(ValueError):
@@ -306,6 +320,8 @@ class CredentialService:
             companion_keys=tuple(sorted(cleaned_companion)),
         )
         self.store.put_record(record)
+        _clear_key_pools_cache()
+        invalidate_hotpath_caches()
         return CredentialSummary(
             name=validated_name,
             provider=validated_provider,
@@ -316,7 +332,10 @@ class CredentialService:
         )
 
     def delete_credential(self, name: str) -> bool:
-        return self.store.delete_record(name)
+        deleted = self.store.delete_record(name)
+        _clear_key_pools_cache()
+        invalidate_hotpath_caches()
+        return deleted
 
     # ── Resolution ───────────────────────────────────────────────────────
 
@@ -364,13 +383,23 @@ class CredentialService:
     # ── Pools and workload identity ──────────────────────────────────────
 
     def key_pools(self) -> list[KeyPool]:
+        key = (id(self.settings), hotpath_generation())
+        with _KEY_POOLS_CACHE_LOCK:
+            cached = _KEY_POOLS_CACHE.get(key)
+            if cached is not None and cached[0] is self.settings:
+                return cached[1]
         try:
-            return load_key_pools(
+            pools = load_key_pools(
                 inline=self.settings.provider_key_pools,
                 file_path=self.settings.provider_key_pools_file,
             )
         except KeyPoolConfigurationError as exc:
             raise CredentialConfigurationError(str(exc)) from exc
+        with _KEY_POOLS_CACHE_LOCK:
+            if len(_KEY_POOLS_CACHE) >= 8:
+                _KEY_POOLS_CACHE.clear()
+            _KEY_POOLS_CACHE[key] = (self.settings, pools)
+        return pools
 
     def find_pool(self, provider: str) -> KeyPool | None:
         for pool in self.key_pools():
@@ -446,6 +475,7 @@ class CredentialService:
         *,
         workspace_id: str | None = None,
         advance: bool = True,
+        affinity_key: str | None = None,
     ) -> ResolvedDispatch | None:
         """Resolve dispatch credentials with principal > pool > store > env precedence."""
         provider = provider_from_module(provider_module)
@@ -478,6 +508,7 @@ class CredentialService:
                     workspace_id=workspace_id,
                     credential_available=self.has_credential,
                     advance=advance,
+                    affinity_key=affinity_key,
                 )
             except CredentialStoreError as exc:
                 raise ProviderCredentialError(provider_module, str(exc)) from exc
@@ -546,15 +577,35 @@ class CredentialService:
         entry_id: str,
         *,
         retryable: bool,
+        affinity_key: str | None = None,
+        workspace_id: str | None = None,
     ) -> None:
         pool = self.find_pool(provider)
         if pool is not None:
-            self.pool_manager.record_failure(pool, entry_id, retryable=retryable)
+            self.pool_manager.record_failure(
+                pool,
+                entry_id,
+                retryable=retryable,
+                affinity_key=affinity_key,
+                workspace_id=workspace_id,
+            )
 
-    def report_pool_success(self, provider: str, entry_id: str) -> None:
+    def report_pool_success(
+        self,
+        provider: str,
+        entry_id: str,
+        *,
+        affinity_key: str | None = None,
+        workspace_id: str | None = None,
+    ) -> None:
         pool = self.find_pool(provider)
         if pool is not None:
-            self.pool_manager.record_success(pool, entry_id)
+            self.pool_manager.record_success(
+                pool,
+                entry_id,
+                affinity_key=affinity_key,
+                workspace_id=workspace_id,
+            )
 
     def pool_has_eligible_other(
         self,
@@ -605,11 +656,13 @@ def resolve_provider_credential(
     *,
     workspace_id: str | None = None,
     advance: bool = True,
+    affinity_key: str | None = None,
 ) -> ResolvedDispatch | None:
     return get_credential_service().resolve_provider_credential(
         provider_module,
         workspace_id=workspace_id,
         advance=advance,
+        affinity_key=affinity_key,
     )
 
 
@@ -617,3 +670,6 @@ def resolve_provider_base_url(provider_module: str) -> str | None:
     service = get_credential_service()
     provider = provider_from_module(provider_module)
     return service._base_url_for(provider_module, provider)
+
+
+register_invalidator(_clear_key_pools_cache)

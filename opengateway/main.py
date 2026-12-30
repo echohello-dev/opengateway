@@ -1557,6 +1557,15 @@ async def list_provider_key_pools(
     return {"pools": pools}
 
 
+@app.get("/admin/v1/provider-health")
+async def list_provider_health(
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
+) -> dict[str, Any]:
+    from opengateway.health import get_health_tracker
+
+    return {"providers": get_health_tracker().snapshot()}
+
+
 @app.get("/admin/v1/workload-identities")
 async def list_workload_identities(
     _principal: AdminPrincipal = Depends(require_scope("credentials:read")),

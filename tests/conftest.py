@@ -21,6 +21,8 @@ from opengateway.audit import reset_audit_state, reset_audit_store_cache
 from opengateway.config import get_settings
 from opengateway.credentials.pools import reset_pool_manager
 from opengateway.credentials.workload import reset_workload_cache
+from opengateway.health import reset_health_tracker
+from opengateway.hotpath import reset_hotpath_state
 from opengateway.otel import reset_otel_exporter
 
 _GATEWAY_ENV_VARS = (
@@ -40,6 +42,20 @@ _GATEWAY_ENV_VARS = (
     "ROUTERS_JSON",
     "BENCHMARKS_JSON",
     "MAX_NATIVE_ATTEMPTS",
+    "RETRY_BACKOFF_BASE_SECONDS",
+    "RETRY_BACKOFF_MAX_SECONDS",
+    "RETRY_JITTER_FRACTION",
+    "RETRY_TIME_BUDGET_SECONDS",
+    "RETRY_SAME_TARGET_ATTEMPTS",
+    "HEALTH_ENABLED",
+    "HEALTH_FAILURE_RATE_THRESHOLD",
+    "HEALTH_MIN_REQUESTS",
+    "HEALTH_WINDOW_SECONDS",
+    "HEALTH_CONSECUTIVE_FAILURE_THRESHOLD",
+    "HEALTH_COOLDOWN_SECONDS",
+    "HEALTH_MAX_COOLDOWN_SECONDS",
+    "RATE_LIMIT_FAILURE_MODE",
+    "RATE_LIMIT_FAILURE_POLICY",
     "ROUTING_COST_CONSTRAINT",
     "WORKSPACE_PAUSED",
     "DATABASE_URL",
@@ -267,10 +283,14 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_otel_exporter()
 
     get_settings.cache_clear()
+    reset_hotpath_state()
     reset_pool_manager()
+    reset_health_tracker()
     reset_workload_cache()
     yield
     reset_otel_exporter()
+    reset_health_tracker()
+    reset_hotpath_state()
     reset_trace_store_cache()
     reset_observability_state()
     reset_store_cache()
@@ -281,5 +301,7 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_audit_state()
 
     get_settings.cache_clear()
+    reset_hotpath_state()
     reset_pool_manager()
+    reset_health_tracker()
     reset_workload_cache()

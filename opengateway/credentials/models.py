@@ -210,6 +210,7 @@ class KeyPoolEntry(BaseModel):
     id: str = Field(min_length=1)
     credential: str = Field(min_length=1)
     availability: Literal["global"] | list[str] = "global"
+    weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
 
     @field_validator("credential")
     @classmethod
@@ -250,9 +251,13 @@ class KeyPool(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     provider: str
-    strategy: Literal["fill-first", "rotate"] = "fill-first"
+    strategy: Literal["fill-first", "rotate", "weighted", "health-aware"] = "fill-first"
     entries: list[KeyPoolEntry] = Field(min_length=1)
     cooldown_seconds: float = Field(default=60.0, ge=0.0)
+    failure_rate_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    min_requests: int = Field(default=5, ge=1)
+    failure_window_seconds: float = Field(default=60.0, ge=0.0)
+    affinity_ttl_seconds: float = Field(default=300.0, ge=0.0)
 
     @field_validator("provider")
     @classmethod
