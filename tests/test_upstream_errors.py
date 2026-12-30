@@ -3,7 +3,9 @@
 The upstream is offline: a transport patched into ``httpx.AsyncClient``.
 """
 
+import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -13,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from opengateway import main
 from opengateway.config import get_settings
-from opengateway.mojo_bridge import handle_chat, handle_chat_stream
+from opengateway.mojo_bridge import handle_chat, handle_chat_stream, routing
 
 PRIMARY_HOST = "api.openai.com"
 FALLBACK_HOST = "api.groq.com"
@@ -29,12 +31,28 @@ class _Broken(httpx.AsyncByteStream):
         raise httpx.ReadError("connection reset")
 
 
+class _Heartbeats(httpx.AsyncByteStream):
+    """SSE comments and no data. Ends with an empty EOF only if nobody gives up."""
+
+    def __init__(self) -> None:
+        self.closed = threading.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(200):
+            yield b": ping\n\n"
+            await asyncio.sleep(0.01)
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
 class Upstream:
     """``modes`` maps a host to a status code or a failure name; default is success."""
 
     def __init__(self) -> None:
         self.modes: dict[str, int | str] = {}
         self.hosts: list[str] = []
+        self.heartbeats = _Heartbeats()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.hosts.append(request.url.host)
@@ -52,6 +70,8 @@ class Upstream:
             return httpx.Response(200, text="data: <html>\n\n")
         if mode in ("empty", "done-only"):
             return httpx.Response(200, text="" if mode == "empty" else "data: [DONE]\n\n")
+        if mode == "heartbeats":
+            return httpx.Response(200, stream=self.heartbeats)
         if mode == "midstream":
             return httpx.Response(200, stream=_Broken())
         if streaming:
@@ -256,3 +276,24 @@ def test_stream_with_no_data_from_the_primary_uses_the_fallback(
     assert status == 200, text
     assert "ok" in text and "error" not in text
     assert upstream.hosts == [PRIMARY_HOST, FALLBACK_HOST]
+
+
+@PATHS
+def test_heartbeats_without_data_are_cancelled_at_the_deadline(
+    send: Any, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route(monkeypatch, "groq")
+    upstream.modes = {PRIMARY_HOST: "heartbeats"}
+    monkeypatch.setattr(routing, "first_frame_deadline_s", lambda: 0.2)
+
+    status, text = send(True)
+
+    assert status == 502, text
+    assert json.loads(text)["error"]["code"] == "upstream_timeout"
+    # The pending read is cancelled, so the socket closes and nothing is retried.
+    assert upstream.heartbeats.closed.wait(0.5)
+    for thread in threading.enumerate():
+        if thread.name == "opengateway-sse-pump":
+            thread.join(0.5)
+            assert not thread.is_alive()
+    assert upstream.hosts == [PRIMARY_HOST]

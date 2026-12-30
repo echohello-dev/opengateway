@@ -18,6 +18,7 @@ between the streaming and non-streaming paths:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
@@ -396,6 +397,13 @@ class StreamFallbackError(Exception):
         self.on_fallback = on_fallback
 
 
+def first_frame_deadline_s() -> float:
+    """Longest wait for a stream's first frame: one provider timeout for the
+    primary, one for the fallback, and some slack.
+    """
+    return 2 * get_settings().default_timeout + 5.0
+
+
 async def chat_stream_with_fallback(
     body: dict[str, Any],
     *,
@@ -416,6 +424,11 @@ async def chat_stream_with_fallback(
         _to_chat_request,
     )
 
+    # One deadline for both attempts, applied only until the first frame. It
+    # cancels the pending read, so a provider that sends nothing but
+    # keep-alives is closed and, being out of time, not retried.
+    deadline = asyncio.get_running_loop().time() + first_frame_deadline_s()
+
     # ── Primary attempt ─────────────────────────────────────────────────
     primary = _instantiate_provider(primary_module, body)
     primary_failed: BaseException | None = None
@@ -424,7 +437,8 @@ async def chat_stream_with_fallback(
     try:
         request = _to_chat_request(body, stream=True)
         primary_iter = primary.chat_stream(request)
-        first = await _first_chunk(primary_iter)
+        async with asyncio.timeout_at(deadline):
+            first = await _first_chunk(primary_iter)
         primary_started = True
         yield first
         if cancel.is_set():
@@ -470,7 +484,8 @@ async def chat_stream_with_fallback(
     try:
         request = _to_chat_request(body, stream=True)
         fallback_iter = fallback.chat_stream(request)
-        first = await _first_chunk(fallback_iter)
+        async with asyncio.timeout_at(deadline):
+            first = await _first_chunk(fallback_iter)
         yield first
         if cancel.is_set():
             return
