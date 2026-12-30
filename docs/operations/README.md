@@ -36,6 +36,8 @@ pretending features exist. In particular:
 - Provider credentials are currently env-only; the encrypted credential
   store and KEK consumption land with issue #137. The chart and backup
   procedures already cover both file and KMS KEK custody paths.
+- The web dashboard is served at `/dashboard` by both servers (issue #143);
+  see [../dashboard.md](../dashboard.md) for HTTPS/location guidance.
 - Virtual keys/budgets come from the Postgres `virtual_keys` table.
   Request traces and the control-plane audit log are implemented
   (ADR-010, issues #141/#142): traces use the Postgres `trace_entries`

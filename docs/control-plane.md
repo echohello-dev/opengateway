@@ -26,6 +26,15 @@ disabled/expired keys return `403 key_disabled` / `403 key_expired`.
 
 ### Dashboard sessions
 
+The browser dashboard is served at `/dashboard` (issue #143); see
+[dashboard.md](dashboard.md) for its flows, workspace selector and HTTPS
+guidance. `GET /admin/v1/me` returns the authenticated principal, active
+roles/scopes and accessible workspaces for the dashboard shell.
+
+`POST /dashboard/api/invites/accept` accepts an invite token and returns a new
+dashboard session token for the invited account (single-use invite tokens);
+the account is signed in without needing the master key.
+
 ```bash
 # Bootstrap an owner session (root key or an existing dashboard session):
 curl -X POST http://localhost:8080/admin/v1/sessions \
@@ -49,7 +58,7 @@ further (never widen it). `GET /admin/v1/authz` returns the live matrix.
 | Preset | Scopes |
 |---|---|
 | `admin` | All scopes. |
-| `operator` | `workspaces:read`, `workspaces:write`, `keys:read`, `keys:write`, `policies:read`, `policies:write`, `roles:read`, `providers:read`, `usage:read`, `observability:read`, `observability:write`, `audit:read`. |
+| `operator` | `workspaces:read`, `workspaces:write`, `keys:read`, `keys:write`, `policies:read`, `policies:write`, `roles:read`, `providers:read`, `providers:write`, `usage:read`, `observability:read`, `observability:write`, `audit:read`. |
 | `viewer` | `workspaces:read`, `keys:read`, `policies:read`, `roles:read`, `providers:read`, `usage:read`, `observability:read`, `audit:read`. |
 | `finance` | `workspaces:read`, `keys:read`, `policies:read`, `usage:read`, `audit:read`, `observability:read`. |
 | `credential-admin` | `workspaces:read`, `providers:read`, `credentials:read`, `credentials:write`. |
@@ -59,6 +68,13 @@ An admin key with `workspace_id` is restricted to that workspace. A session
 whose org role is `owner`/`admin` acts org-wide; other sessions reach only
 workspaces where they hold an active workspace role. Workspace roles grant
 inside that workspace only.
+
+List endpoints enforce that boundary: workspace, key, user/role/invite,
+admin-key, budget/spend, alert/delivery and trace list/detail reads filter to
+accessible workspaces; requesting or mutating another workspace returns `403
+permission_denied`. Global routing configuration reads require
+`providers:read`, and router/strategy mutations require `providers:write`
+(owner/admin/operator or `admin` preset; workspace roles are read-only).
 
 ### Roles and authz matrix
 
@@ -182,6 +198,8 @@ responses are the only places a secret appears. Usage updates key
 | `POST` | `/admin/v1/admin-keys/{id}/rotate` | Rotate secret; dashboard session required. |
 | `POST` | `/admin/v1/admin-keys/{id}/revoke` | Revoke; dashboard session required. |
 | `GET` | `/admin/v1/authz` | Public scope/preset/role matrix. |
+| `GET` | `/admin/v1/me` | Authenticated principal context: roles, scopes, accessible workspaces (`org_wide`). |
+| `GET` | `/admin/v1/models` | Catalogue rows with availability/access for the dashboard (optional `workspace_id`). |
 | `GET` | `/admin/v1/audit-events` | Control-plane mutation audit log; filters `action`, `target_type`, `target_id`, `actor_id`; cursor pagination. |
 
 Every control-plane mutation appends an audit event with actor, action,

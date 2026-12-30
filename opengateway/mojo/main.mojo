@@ -224,6 +224,11 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
 def _serve_bridge_envelope(req: Request, envelope: PythonObject) raises -> Response:
     """Turn a bridge envelope into a JSON or streaming SSE response."""
     var status = Int(py=envelope["status"])
+    if _has_key(envelope, "raw"):
+        var raw_resp = Response(status=status)
+        raw_resp.body = _string_to_bytes(String(py=envelope["body"]))
+        _apply_headers(raw_resp, envelope)
+        return raw_resp^
     if status == 200 and _has_key(envelope, "handle"):
         var source = PythonQueueSource(envelope["handle"])
         var resp = stream_response[PythonQueueSource](source^, 200)
@@ -291,6 +296,27 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
 
     def _serve(self, req: Request) raises -> Response:
         var bridge = _import_bridge()
+        if (
+            req.url == "/dashboard"
+            or req.url == "/dashboard?"
+            or req.url.startswith("/dashboard/")
+            or req.url == "/admin/v1"
+            or req.url == "/admin/v1?"
+            or req.url.startswith("/admin/v1/")
+            or req.url == "/observability"
+            or req.url == "/observability?"
+            or req.url.startswith("/observability/")
+        ):
+            var dashboard_envelope = bridge.handle_dashboard_request(
+                req.method,
+                req.url,
+                req.text(),
+                req.headers.get("authorization"),
+                req.headers.get("x-og-session"),
+                req.headers.get("content-type"),
+                req.headers.get("x-request-id"),
+            )
+            return _serve_bridge_envelope(req, dashboard_envelope)
         if req.url == "/v1/limits" or req.url.startswith("/v1/limits?"):
             var limits_envelope = bridge.handle_limits(
                 req.headers.get("authorization")
