@@ -177,7 +177,7 @@ When the primary provider returns a retryable failure (`5xx`, `429`, connection 
 
 That single fallback attempt is the only retry. The primary provider is not retried or backed off, and a route without a `fallback` returns the failure straight away.
 
-Streaming falls back only before the first frame is queued. Both servers wait for that frame before answering, so a stream that never starts is a JSON error, not a 200. Mid-stream errors are never retried: the client gets an error event and `[DONE]` (see [upstream failure codes](#upstream-failure-codes)).
+Streaming falls back only before the first frame is queued. Both servers wait for that frame before answering, so a stream that never starts is a JSON error, not a 200. The wait is capped at twice `DEFAULT_TIMEOUT` plus 5 seconds across both providers, keep-alive comments included; at the cap the upstream read is cancelled and the client gets `upstream_timeout`. Mid-stream errors are never retried: the client gets an error event and `[DONE]` (see [upstream failure codes](#upstream-failure-codes)).
 
 ## Request id
 
