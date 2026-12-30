@@ -1,0 +1,17 @@
+[package]
+name = "opengateway-sdk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Official Rust SDK for OpenGateway — multi-dialect router, streaming, tools, structured output and typed errors"
+license = "MIT"
+repository = "https://github.com/echohello-dev/opengateway"
+authors = ["echohello-dev"]
+keywords = ["ai-gateway", "llm", "openai", "anthropic", "gemini", "sdk"]
+categories = ["api-bindings"]
+readme = "README.md"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }

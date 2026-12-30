@@ -109,6 +109,27 @@ Every OpenAI SDK works without modification. Anthropic, Google GenAI, LiteLLM, a
 
 ---
 
+## Client SDKs (TypeScript, Python, Rust)
+
+First-party SDKs share one contract: a high-level `Router` with one model ID across Chat Completions, Responses, Messages and GenerateContent — switching from direct-provider keys to the gateway changes only constructor options — plus a lower-level ordered-route core router with streaming, structured output with typed parsing, tool loops, conversations, batch jobs, model listing, limits, typed errors and retry/backoff with capability checks. See [docs/sdks.md](docs/sdks.md).
+
+```python
+from opengateway_sdk import Router, Request
+
+router = Router("openai/gpt-4o-mini", mode="gateway",
+                base_url="http://localhost:8080", gateway_api_key="sk-og-...")
+print(router.chat(Request.from_prompt("Say hi")).text)
+```
+
+| Language | Package | Docs |
+|---|---|---|
+| TypeScript | `@opengateway/sdk` | [sdk/typescript](sdk/typescript/README.md) |
+| Python | `opengateway-sdk` | [sdk/python](sdk/python/README.md) |
+| Rust | `opengateway-sdk` | [sdk/rust](sdk/rust/README.md) |
+
+---
+
+
 ## Features
 
 ### Core Infrastructure
