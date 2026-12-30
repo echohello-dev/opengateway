@@ -9,6 +9,7 @@ import structlog
 from fastapi import Request
 
 from opengateway.errors import InvalidApiKeyError
+from opengateway.traces import mask_key
 
 logger = structlog.get_logger()
 
@@ -66,6 +67,47 @@ class AuthService:
             return auth[7:].strip()
         return None
 
+    @staticmethod
+    def _path(request: Request) -> str:
+        try:
+            return request.url.path
+        except Exception:  # pragma: no cover - defensive
+            return ""
+
+    @staticmethod
+    def _is_control_plane(path: str) -> bool:
+        return path.startswith("/admin/") or path.startswith("/observability/")
+
+    def _records_auth_success(self, request: Request) -> bool:
+        path = self._path(request)
+        if not self._is_control_plane(path):
+            return False
+        # Reading the audit log itself must not add a new audit entry, so
+        # listing after a mutation shows that mutation newest first.
+        return not path.startswith(("/admin/v1/audit", "/observability/audit"))
+
+    def _audit_auth(
+        self,
+        *,
+        actor: str,
+        action: str,
+        request: Request,
+        outcome: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        from opengateway.audit import record_audit_event
+
+        path = self._path(request)
+        record_id = getattr(getattr(request, "state", None), "request_id", None)
+        record_audit_event(
+            actor,
+            action,
+            path or "/",
+            outcome=outcome,
+            details=details,
+            request_id=str(record_id) if record_id else None,
+        )
+
     async def authenticate(self, request: Request) -> VirtualKey:
         """Authenticate a request and return the virtual key details.
 
@@ -78,12 +120,26 @@ class AuthService:
 
         token = self._extract_bearer(request)
         if not token:
+            self._audit_auth(
+                actor="anonymous",
+                action="auth.failure",
+                request=request,
+                outcome="denied",
+                details={"error_code": "invalid_api_key", "reason": "missing_token"},
+            )
             raise InvalidApiKeyError("missing or malformed authorization header")
 
         key_hash = self._hash_key(token)
         # Root key stays a local compare so the key this service was
         # constructed with is the one FastAPI accepts, with no store I/O.
         if key_hash == self._hash_key(self.root_key):
+            if self._records_auth_success(request):
+                self._audit_auth(
+                    actor="root",
+                    action="auth.success",
+                    request=request,
+                    outcome="allowed",
+                )
             return VirtualKey(
                 key_hash=key_hash,
                 key_id="root",
@@ -101,8 +157,29 @@ class AuthService:
             )
 
         # Raises InvalidApiKeyError (401 invalid_api_key) on failure.
-        result = authenticate_authorization(request.headers.get("authorization"))
+        try:
+            result = authenticate_authorization(request.headers.get("authorization"))
+        except Exception as exc:
+            code = getattr(exc, "code", "invalid_api_key")
+            self._audit_auth(
+                actor=mask_key(token) or "unknown",
+                action="auth.failure",
+                request=request,
+                outcome="denied",
+                details={
+                    "error_code": str(code),
+                    "reason": type(exc).__name__,
+                },
+            )
+            raise
 
+        if self._records_auth_success(request):
+            self._audit_auth(
+                actor=result.key_id,
+                action="auth.success",
+                request=request,
+                outcome="allowed",
+            )
         models = list(result.models) if result.models is not None else None
         return VirtualKey(
             key_hash=key_hash,
@@ -118,4 +195,5 @@ class AuthService:
             tpm_limit=result.tpm_limit,
             rpm_limit=result.rpm_limit,
             metadata={},
+            workspace_id=result.workspace_id,
         )

@@ -346,13 +346,14 @@ def start_streaming_chat(
                 headers={},
                 key_id=auth.key_id,
                 authorization=authorization,
+                workspace=auth.workspace_id,
             )
         trace.take_request(body)
         _validate_request(body)
         policy = parse_fidelity_policy(fidelity_header)
         allow, preference = parse_provider_controls(provider_header, provider_order_header)
         max_attempts = parse_max_attempts_header(max_attempts_header)
-        enforce_workspace_active()
+        enforce_workspace_active(workspace_id=auth.workspace_id)
         resolved = None
         resolution_error: ModelNotFoundError | None = None
         try:
@@ -363,6 +364,7 @@ def start_streaming_chat(
                 default_module=provider_module,
                 request_body=body,
                 key_models=auth.models,
+                workspace_id=auth.workspace_id,
             )
         except ModelNotFoundError as exc:
             resolution_error = exc

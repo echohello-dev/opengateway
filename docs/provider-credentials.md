@@ -158,8 +158,11 @@ Admin/root keys only (`is_admin`); inference virtual keys are rejected with
 | `GET` | `/admin/v1/provider-key-pools` | Secret-free key-pool health snapshot (optional `?workspace_id=...`). |
 | `GET` | `/admin/v1/workload-identities` | Configured principal metadata (no token file contents). |
 
-Administrative credentials use the same `Authorization: Bearer` header model as
-the dev server today; the full control-plane session/roles model lands in #138.
+Administrative credentials use the same `Authorization: Bearer` header model
+as the rest of the control plane. Root key, admin keys with the
+`credential-admin`/`admin` presets (or `credentials:*` scopes) and dashboard
+sessions with an active org role are accepted; inference keys are rejected
+with `403 permission_denied`. See [control-plane.md](control-plane.md).
 
 ## Workload identity principals
 
@@ -283,5 +286,5 @@ Strategies and health:
 | `PROVIDER_KEY_POOLS_JSON` | _(unset)_ | Inline JSON key-pool configuration. |
 | `WORKLOAD_IDENTITIES_JSON` | _(unset)_ | Inline JSON workload identity principal list. |
 
-Out of scope here (follow-ups): full control-plane workspaces/roles (#138),
-Helm deployment/secrets/migrations (#146), and budgets (#135).
+Out of scope here (follow-ups): Helm deployment/secrets/migrations (#146)
+and budgets/alerts (#135–#136).

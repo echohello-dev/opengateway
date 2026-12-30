@@ -325,6 +325,19 @@ def _response_tool_text(result: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def _response_finish_reason(result: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(result, Mapping):
+        return None
+    choices = result.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return None
+    reason = first.get("finish_reason")
+    return reason if isinstance(reason, str) and reason else None
+
+
 def _stream_chunk_parts(chunk: str) -> tuple[Mapping[str, Any] | None, str | None, Any]:
     """Return ``(parsed, delta_content, delta_tool_calls)`` for a chunk."""
     if not chunk:
@@ -394,6 +407,7 @@ class TraceContext:
         self._finished = False
         self._stream_content: list[str] = []
         self._stream_tool_calls: list[Any] = []
+        self._stream_finish_reason: str | None = None
         self._usage: dict[str, int] = {}
         self.attempts: list[dict[str, Any]] = []
         self.record: dict[str, Any] = {
@@ -416,6 +430,7 @@ class TraceContext:
             "outcome": "pending",
             "error_code": None,
             "error_message": None,
+            "finish_reason": None,
             "duration_ms": None,
             "timings": {},
             "tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -471,6 +486,13 @@ class TraceContext:
                 usage = parsed.get("usage")
                 if isinstance(usage, Mapping) and usage:
                     self._merge_usage(usage)
+                choices = parsed.get("choices")
+                if isinstance(choices, list) and choices:
+                    first = choices[0]
+                    if isinstance(first, Mapping):
+                        finish = first.get("finish_reason")
+                        if isinstance(finish, str) and finish:
+                            self._stream_finish_reason = finish
             if not self._capture_text:
                 return
             if content:
@@ -504,6 +526,7 @@ class TraceContext:
         primary_provider: str | None,
         error_code: str | None,
         error_message: str | None,
+        finish_reason: str | None = None,
     ) -> None:
         if not self._active or self._finished:
             return
@@ -521,6 +544,8 @@ class TraceContext:
             record["error_message"] = error_message
             record["provider"] = provider
             record["primary_provider"] = primary_provider
+            if finish_reason is not None:
+                record["finish_reason"] = finish_reason
             record["fallback_used"] = bool(
                 provider and primary_provider and provider != primary_provider
             )
@@ -598,6 +623,9 @@ class TraceContext:
                 self.record["tool_text"] = tool_text
         if stream:
             self.record["stream"] = True
+        finish_reason = _response_finish_reason(result)
+        if finish_reason is None:
+            finish_reason = self._stream_finish_reason
         self._common_finish(
             outcome="success",
             status_code=200,
@@ -607,6 +635,7 @@ class TraceContext:
             primary_provider=primary_provider,
             error_code=None,
             error_message=None,
+            finish_reason=finish_reason,
         )
 
     def finish_error(
@@ -783,11 +812,12 @@ class SQLiteTraceStore:
             self._conn.execute(_SQLITE_INDEX_SESSION)
 
     def insert(self, record: Mapping[str, Any]) -> None:
-        payload = _serialise(record)
-        request_id = str(record.get("request_id") or "")
+        stored = {key: value for key, value in record.items() if not key.startswith("_")}
+        payload = _serialise(stored)
+        request_id = str(record.get("_store_key") or record.get("request_id") or "")
         if not request_id:
             raise ValueError("trace record missing request_id")
-        created_at = float(record.get("started_at") or time.time())
+        created_at = float(record.get("created_at") or record.get("started_at") or time.time())
         with self._lock:
             self._conn.execute(
                 """
@@ -963,8 +993,9 @@ class PostgresTraceStore:
     async def _insert(self, record: Mapping[str, Any]) -> None:
         import asyncpg
 
-        payload = _serialise(record)
-        request_id = str(record.get("request_id") or "")
+        stored = {key: value for key, value in record.items() if not key.startswith("_")}
+        payload = _serialise(stored)
+        request_id = str(record.get("_store_key") or record.get("request_id") or "")
         if not request_id:
             raise ValueError("trace record missing request_id")
         conn = await asyncpg.connect(self._database_url)
@@ -990,7 +1021,7 @@ class PostgresTraceStore:
                     payload = EXCLUDED.payload
                 """,
                 request_id,
-                float(record.get("started_at") or time.time()),
+                float(record.get("created_at") or record.get("started_at") or time.time()),
                 record.get("session_id"),
                 record.get("project"),
                 record.get("model"),
@@ -1232,12 +1263,24 @@ def _maybe_sweep(store: TraceStore, settings: Settings) -> None:
         logger.warning("trace_retention_sweep_failed error_type=%s", type(exc).__name__)
 
 
-def record_trace(record: Mapping[str, Any], *, store: TraceStore | None = None) -> bool:
-    """Best-effort insert + retention sweep. Never raises."""
+def record_trace(
+    record: Mapping[str, Any],
+    *,
+    store: TraceStore | None = None,
+    export: bool = True,
+) -> bool:
+    """Best-effort insert, OTLP export and retention sweep. Never raises."""
     try:
         settings = get_settings()
         target = store or get_trace_store(settings)
         target.insert(record)
+        if export:
+            try:
+                from opengateway.otel import export_trace
+
+                export_trace(record, settings=settings)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("otel_export_hook_failed error_type=%s", type(exc).__name__)
         _maybe_sweep(target, settings)
     except Exception as exc:
         _mark_degraded(exc)
@@ -1319,6 +1362,15 @@ def observability_status() -> dict[str, Any]:
         except Exception as exc:
             _mark_degraded(exc)
         state = "degraded" if _is_degraded() else "ok"
+    try:
+        from opengateway.audit import audit_status
+        from opengateway.otel import otel_status
+
+        export_status = otel_status(settings)
+        audit_state = audit_status(settings)
+    except Exception:  # pragma: no cover - defensive
+        export_status = {"enabled": False, "destinations": []}
+        audit_state = {"enabled": False, "state": "degraded"}
     return {
         "state": state,
         "recording": recording,
@@ -1331,6 +1383,12 @@ def observability_status() -> dict[str, Any]:
             "max_bytes": settings.trace_retention_bytes,
             "max_count": settings.trace_retention_max_count,
         },
+        "export": export_status,
+        "ingest": {
+            "enabled": bool(settings.trace_ingest_token) and recording,
+            "token_configured": bool(settings.trace_ingest_token),
+        },
+        "audit": audit_state,
         "last_error": _last_error_value(),
         "per_replica": True,
     }

@@ -2,7 +2,9 @@
 
 OpenGateway is an OpenAI-compatible LLM gateway. It exposes
 `POST /v1/chat/completions`, model discovery (`GET /v1/models` and
-`GET /v1/models/{model}`), plus `/health` and `/metrics`, and dispatches
+`GET /v1/models/{model}`), a management control plane under `/admin/v1`
+(workspaces, roles, API keys and review-before-apply; see
+[control-plane.md](control-plane.md)), plus `/health` and `/metrics`, and dispatches
 requests to upstream providers based on the requested model. See
 [models.md](models.md) for canonical IDs, the catalogue and provider
 routing order.

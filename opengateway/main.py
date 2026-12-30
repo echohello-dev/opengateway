@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import threading
 from collections.abc import AsyncGenerator, Callable
@@ -12,6 +13,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from opengateway.audit import list_audit_events, record_audit_event
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
@@ -21,14 +23,19 @@ from opengateway.catalogue import (
     resolve_model,
 )
 from opengateway.config import get_settings
+from opengateway.control_plane.auth import require_scope
+from opengateway.control_plane.principal import AdminPrincipal
+from opengateway.control_plane.routes import router as control_plane_router
 from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
+    InvalidApiKeyError,
     InvalidJsonError,
     InvalidRequestError,
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderAdapterMissingError,
+    ReviewRequiredError,
     code_for_status,
     openai_error_body,
     retry_headers,
@@ -48,6 +55,7 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.ingest import ingest_otlp_payload
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
@@ -76,6 +84,7 @@ from opengateway.traces import (
     new_trace,
     observability_status,
     provider_name,
+    recording_enabled,
     request_id_from_state,
     session_traces,
     set_runtime_recording,
@@ -128,12 +137,40 @@ async def get_virtual_key(
 
 
 async def get_admin_key(
+    request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
 ) -> VirtualKey:
     """Management endpoints accept admin/root keys only, never inference keys."""
+    ingest_token = get_settings().trace_ingest_token
+    if ingest_token:
+        raw_auth = request.headers.get("authorization", "")
+        supplied = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else None
+        if supplied and hmac.compare_digest(supplied, ingest_token):
+            raise InvalidApiKeyError("trace ingest token is write-only")
     if not virtual_key.is_admin:
         raise PermissionDeniedError("admin key required")
     return virtual_key
+
+
+async def get_ingest_token(request: Request) -> None:
+    """Authenticate the write-only OTLP ingest token.
+
+    Ingest is available only while trace recording is enabled; while
+    recording is off the route behaves as not found. The token is only
+    ever accepted on the write endpoint, never on read routes.
+    """
+    settings = get_settings()
+    if not recording_enabled(settings):
+        raise GatewayError("trace ingest is disabled", code="not_found")
+    configured = settings.trace_ingest_token
+    if not configured:
+        raise InvalidApiKeyError("trace ingest token is not configured")
+    raw_auth = request.headers.get("authorization", "")
+    supplied = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else None
+    if not supplied:
+        supplied = request.headers.get("x-og-ingest-token")
+    if not supplied or not hmac.compare_digest(supplied, configured):
+        raise InvalidApiKeyError("invalid trace ingest token")
 
 
 def _credential_service() -> Any:
@@ -288,14 +325,27 @@ app = FastAPI(
 app.add_middleware(HttpMetricsMiddleware)
 # Outermost, so health, metrics, errors, and streams all carry the id.
 app.add_middleware(RequestIdMiddleware)
+app.include_router(control_plane_router)
 
 
 def gateway_error_response(error: GatewayError) -> JSONResponse:
-    """Same body and headers as the Mojo bridge's ``error_response``."""
+    """Same body and headers as the Mojo bridge's ``error_response``.
+
+    ``review_required`` errors additionally carry the review payload and
+    digest both inside ``error`` and at the top level.
+    """
+    body = openai_error_body(error)
+    headers = retry_headers(error)
+    if isinstance(error, ReviewRequiredError):
+        body["error"]["review"] = error.review
+        body["error"]["digest"] = error.digest
+        body["review"] = error.review
+        body["digest"] = error.digest
+        headers["x-og-review-digest"] = error.digest
     return JSONResponse(
         status_code=error.status,
-        content=openai_error_body(error),
-        headers=retry_headers(error),
+        content=body,
+        headers=headers,
     )
 
 
@@ -379,7 +429,7 @@ async def get_model(model_id: str, request: Request) -> Response:
 
 def _trace_for_request(request: Request, virtual_key: VirtualKey) -> TraceContext:
     headers = {key.lower(): value for key, value in request.headers.items()}
-    workspace = virtual_key.org_id or virtual_key.team_id
+    workspace = virtual_key.workspace_id or virtual_key.org_id or virtual_key.team_id
     return new_trace(
         request_id=request_id_from_state(request),
         headers=headers,
@@ -411,7 +461,7 @@ async def chat_completions(
             request.headers.get("x-og-provider-order"),
         )
         max_attempts = parse_max_attempts_header(request.headers.get("x-og-max-attempts"))
-        enforce_workspace_active()
+        enforce_workspace_active(workspace_id=virtual_key.workspace_id)
         resolved = None
         resolution_error: ModelNotFoundError | None = None
         try:
@@ -421,6 +471,7 @@ async def chat_completions(
                 provider_order=preference,
                 request_body=payload,
                 key_models=virtual_key.models,
+                workspace_id=virtual_key.workspace_id,
             )
         except ModelNotFoundError as exc:
             resolution_error = exc
@@ -595,7 +646,7 @@ async def observability_traces(
     model: str | None = None,
     outcome: str | None = None,
     status_code: int | None = None,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     traces = list_traces(
         limit=limit,
@@ -611,7 +662,7 @@ async def observability_traces(
 @app.get("/observability/traces/{request_id}")
 async def observability_trace(
     request_id: str,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     record = get_trace(request_id)
     if record is None:
@@ -623,7 +674,7 @@ async def observability_trace(
 async def observability_session(
     session_id: str,
     limit: int = 200,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     traces = session_traces(session_id, limit=limit)
     return {"session_id": session_id, "traces": traces, "count": len(traces)}
@@ -632,19 +683,71 @@ async def observability_session(
 @app.post("/observability/trace-recording")
 async def observability_trace_recording(
     payload: TraceRecordingToggle,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:write")),
 ) -> dict[str, Any]:
     if not set_runtime_recording(payload.enabled):
         raise GatewayError(
             "trace recording is pinned by TRACE_ENABLED",
             code="setting_pinned",
         )
+    record_audit_event(
+        _principal.id,
+        "observability.trace_recording",
+        "trace-recording",
+        details={"enabled": bool(payload.enabled)},
+    )
     return observability_status()
+
+
+@app.post("/observability/v1/traces")
+async def ingest_otlp_traces(
+    request: Request,
+    _ingest: None = Depends(get_ingest_token),
+) -> dict[str, Any]:
+    """OTLP/HTTP JSON trace ingest. Write-only ingest token required."""
+    raw = await request.body()
+    if not raw:
+        raise InvalidJsonError("empty request body")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise InvalidJsonError("request body must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise InvalidJsonError("request body must be a JSON object")
+    result = ingest_otlp_payload(payload)
+    response: dict[str, Any] = {
+        "partialSuccess": {},
+        "accepted": result["accepted"],
+        "rejected": result["rejected"],
+    }
+    if result["rejected"]:
+        response["partialSuccess"] = {"rejectedSpans": str(result["rejected"])}
+    return response
+
+
+@app.get("/admin/v1/audit")
+@app.get("/admin/v1/audit-log")
+@app.get("/observability/audit")
+@app.get("/observability/audit-log")
+async def audit_log(
+    limit: int = 100,
+    actor: str | None = None,
+    action: str | None = None,
+    target: str | None = None,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    events = list_audit_events(
+        limit=limit,
+        actor=actor,
+        action=action,
+        target=target,
+    )
+    return {"events": events, "count": len(events)}
 
 
 @app.get("/admin/v1/provider-credentials")
 async def list_provider_credentials(
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -657,7 +760,7 @@ async def list_provider_credentials(
 @app.get("/admin/v1/provider-credentials/{name}")
 async def get_provider_credential(
     name: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -672,7 +775,7 @@ async def get_provider_credential(
 @app.post("/admin/v1/provider-credentials")
 async def create_provider_credential(
     body: CredentialCreateRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> JSONResponse:
     service = _credential_service()
     try:
@@ -685,6 +788,12 @@ async def create_provider_credential(
         )
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.create",
+        body.name,
+        details={"provider": body.provider, "kind": body.kind or "key"},
+    )
     return JSONResponse(status_code=201, content={"credential": summary.to_dict()})
 
 
@@ -692,7 +801,7 @@ async def create_provider_credential(
 async def put_provider_credential(
     name: str,
     body: CredentialUpsertRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -705,13 +814,19 @@ async def put_provider_credential(
         )
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.update",
+        name,
+        details={"provider": body.provider, "kind": body.kind or "key"},
+    )
     return {"credential": summary.to_dict()}
 
 
 @app.delete("/admin/v1/provider-credentials/{name}")
 async def delete_provider_credential(
     name: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -719,6 +834,12 @@ async def delete_provider_credential(
         summary = service.get_credential(name)
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.delete",
+        name,
+        details={"deleted": bool(deleted)},
+    )
     return {
         "name": name,
         "deleted": deleted,
@@ -729,7 +850,7 @@ async def delete_provider_credential(
 @app.get("/admin/v1/provider-key-pools")
 async def list_provider_key_pools(
     workspace_id: str | None = None,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -741,7 +862,7 @@ async def list_provider_key_pools(
 
 @app.get("/admin/v1/workload-identities")
 async def list_workload_identities(
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:

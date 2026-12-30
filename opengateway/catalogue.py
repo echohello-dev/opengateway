@@ -1369,6 +1369,19 @@ def _resolve_router_model(
     )
 
 
+def workspace_policy_for(workspace_id: str | None) -> dict[str, Any] | None:
+    """Return the stored workspace policy for dispatch, or ``None``."""
+    if not workspace_id:
+        return None
+    try:
+        from opengateway.control_plane.service import get_control_plane_service
+
+        info = get_control_plane_service().effective_workspace_policy(workspace_id)
+    except Exception:
+        return None
+    return info
+
+
 def resolve_model(
     requested: str,
     *,
@@ -1381,10 +1394,21 @@ def resolve_model(
     for_request_id: bool = True,
     request_body: Mapping[str, Any] | None = None,
     key_models: list[str] | None = None,
+    workspace_id: str | None = None,
 ) -> ResolvedModel:
     """Resolve a caller model ID to ordered provider attempts for a dialect."""
     settings = settings or get_settings()
     catalogue = catalogue or build_catalogue(settings)
+    workspace_info = workspace_policy_for(workspace_id)
+    if workspace_info is not None:
+        workspace_providers = (workspace_info.get("policy") or {}).get("provider_allowlist")
+        if workspace_providers is not None:
+            if provider_allow is not None:
+                provider_allow = tuple(
+                    item for item in provider_allow if item in set(workspace_providers)
+                )
+            else:
+                provider_allow = tuple(workspace_providers)
     if not isinstance(requested, str) or not requested:
         raise ModelNotFoundError("Unknown model: ")
     router_resolved = _resolve_router_model(
@@ -1488,10 +1512,17 @@ def key_can_access_model(models: list[str] | None, resolved: ResolvedModel) -> b
     return any(candidate in models for candidate in candidates)
 
 
-def enforce_workspace_active(settings: Settings | None = None) -> None:
+def enforce_workspace_active(
+    settings: Settings | None = None, *, workspace_id: str | None = None
+) -> None:
     settings = settings or get_settings()
     if settings.workspace_paused:
         raise PermissionDeniedError("workspace is paused")
+    if workspace_id:
+        info = workspace_policy_for(workspace_id)
+        status = (info or {}).get("status")
+        if status in {"paused", "archived"}:
+            raise PermissionDeniedError(f"workspace is {status}")
 
 
 def trust_headers_for_model(model: str, *, catalogue: Catalogue | None = None) -> dict[str, str]:
@@ -1512,9 +1543,13 @@ def model_availability(
     key_models: list[str] | None,
     settings: Settings,
     catalogue: Catalogue,
+    workspace_id: str | None = None,
 ) -> str:
     """Compute the ADR-006 availability state for one model/dialect route."""
     if settings.workspace_paused:
+        return "workspace_paused"
+    workspace_info = workspace_policy_for(workspace_id)
+    if workspace_info is not None and workspace_info.get("status") in {"paused", "archived"}:
         return "workspace_paused"
     if not key_access_for_entry(entry, key_models):
         return "restricted"

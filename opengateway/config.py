@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     # Database (unset = root-key-only auth, no persistence)
     database_url: str | None = Field(default=None)
     database_pool_size: int = Field(default=10)
+    # Control-plane state (ADR-009 / #138): auto uses Postgres when
+    # DATABASE_URL is set, otherwise embedded SQLite.
+    control_plane_store: str = Field(default="auto")
+    control_plane_db_path: str = Field(default=".opengateway/control-plane.sqlite3")
 
     # Redis (unset = no distributed rate limiting)
     redis_url: str | None = Field(default=None)
@@ -179,6 +183,116 @@ class Settings(BaseSettings):
     trace_retention_bytes: int = Field(default=512 * 1024 * 1024)
     trace_retention_max_count: int | None = Field(default=None)
     trace_sweep_interval_seconds: float = Field(default=0.0)
+
+    # Trace ingest (ADR-010 / issue #142): write-only token for
+    # POST /observability/v1/traces. It is never accepted on read routes.
+    trace_ingest_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "TRACE_INGEST_TOKEN",
+            "OBSERVABILITY_INGEST_TOKEN",
+            "OTEL_INGEST_TOKEN",
+            "TRACE_INGEST_API_KEY",
+            "OG_INGEST_TOKEN",
+            "trace_ingest_token",
+        ),
+    )
+
+    # OpenTelemetry OTLP/HTTP export (ADR-010 / issue #142). Standard
+    # OTEL_EXPORTER_OTLP_* names are honoured so existing collector
+    # configuration keeps working. The generic endpoint gets /v1/traces
+    # appended unless it already ends with that path.
+    otel_service_name: str = Field(
+        default="opengateway",
+        validation_alias=AliasChoices("OTEL_SERVICE_NAME", "otel_service_name"),
+    )
+    otel_exporter_otlp_endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OTEL_EXPORTER_OTLP_ENDPOINT", "otel_exporter_otlp_endpoint"),
+    )
+    otel_exporter_otlp_traces_endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "otel_exporter_otlp_traces_endpoint",
+        ),
+    )
+    otel_exporter_otlp_headers: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OTEL_EXPORTER_OTLP_HEADERS", "otel_exporter_otlp_headers"),
+    )
+    otel_exporter_otlp_traces_headers: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "otel_exporter_otlp_traces_headers",
+        ),
+    )
+    # Standard OTEL_EXPORTER_OTLP_TIMEOUT is milliseconds; the explicit
+    # seconds setting wins when both are set. Export timeout is capped at
+    # 10 seconds so a slow collector can never hold a worker forever.
+    otel_exporter_otlp_timeout: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OTEL_EXPORTER_OTLP_TIMEOUT", "otel_exporter_otlp_timeout"),
+    )
+    otel_exporter_otlp_timeout_seconds: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS",
+            "OTEL_EXPORT_TIMEOUT_SECONDS",
+            "OTEL_EXPORT_TIMEOUT",
+            "otel_exporter_otlp_timeout_seconds",
+        ),
+    )
+    otel_max_inflight: int = Field(
+        default=64,
+        validation_alias=AliasChoices(
+            "OTEL_MAX_INFLIGHT",
+            "OTEL_EXPORT_MAX_INFLIGHT",
+            "OTEL_EXPORT_MAX_IN_FLIGHT",
+            "otel_max_inflight",
+        ),
+    )
+    otel_drains: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OTEL_DRAINS", "otel_drains"),
+    )
+    otel_sdk_disabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("OTEL_SDK_DISABLED", "otel_sdk_disabled"),
+    )
+
+    # Control-plane audit log (ADR-010 / issue #142). This records
+    # configuration/access changes and authentication attempts, never
+    # model request bodies or provider responses.
+    audit_enabled: bool = Field(default=True)
+    audit_store: str = Field(default="auto")
+    audit_db_path: str = Field(default=".opengateway/audit.sqlite3")
+    audit_retention_days: float = Field(
+        default=365.0,
+        validation_alias=AliasChoices(
+            "AUDIT_RETENTION_DAYS",
+            "AUDIT_MAX_AGE_DAYS",
+            "audit_retention_days",
+        ),
+    )
+    audit_retention_max_events: int | None = Field(
+        default=100_000,
+        validation_alias=AliasChoices(
+            "AUDIT_RETENTION_MAX_EVENTS",
+            "AUDIT_MAX_EVENTS",
+            "AUDIT_RETENTION_EVENTS",
+            "audit_retention_max_events",
+        ),
+    )
+    audit_retention_max_count: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "AUDIT_RETENTION_MAX_COUNT",
+            "audit_retention_max_count",
+        ),
+    )
+    audit_sweep_interval_seconds: float = Field(default=0.0)
 
     @field_validator("routes", mode="before")
     @classmethod

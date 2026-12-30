@@ -21,6 +21,7 @@ from opengateway.catalogue import (
     offer_key_configured,
     order_route_offers,
     resolve_model,
+    workspace_policy_for,
 )
 from opengateway.config import Settings, get_settings
 from opengateway.errors import ModelNotFoundError
@@ -67,6 +68,7 @@ def _entry_row(
     key_models: list[str] | None,
     settings: Settings,
     catalogue: Catalogue,
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
     availability = model_availability(
         entry,
@@ -74,6 +76,7 @@ def _entry_row(
         key_models=key_models,
         settings=settings,
         catalogue=catalogue,
+        workspace_id=workspace_id,
     )
     ordered, override = order_route_offers(entry, route, route.dialect)
     providers = [
@@ -241,10 +244,14 @@ def _synthetic_row(
     *,
     key_models: list[str] | None,
     settings: Settings,
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
     offer = resolved.offers[0]
     configured = offer_key_configured(offer, settings)
-    if settings.workspace_paused:
+    workspace_info = workspace_policy_for(workspace_id)
+    if settings.workspace_paused or (
+        workspace_info is not None and workspace_info.get("status") in {"paused", "archived"}
+    ):
         availability = "workspace_paused"
     elif not offer.enabled:
         availability = "provider_off"
@@ -283,6 +290,7 @@ def list_model_rows(
     dialect: str | None = None,
     settings: Settings | None = None,
     catalogue: Catalogue | None = None,
+    workspace_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Rows the calling key can call, once per serving dialect."""
     settings = settings or get_settings()
@@ -300,6 +308,7 @@ def list_model_rows(
                 key_models=key_models,
                 settings=settings,
                 catalogue=catalogue,
+                workspace_id=workspace_id,
             )
             if include_unavailable or row["availability"] == "available":
                 rows.append(row)
@@ -327,6 +336,7 @@ def get_model_row(
     settings: Settings | None = None,
     catalogue: Catalogue | None = None,
     dialect: str = "openai",
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
     """Single-model lookup with route and provider metadata."""
     settings = settings or get_settings()
@@ -358,6 +368,7 @@ def get_model_row(
             key_models=key_models,
             settings=settings,
             catalogue=catalogue,
+            workspace_id=workspace_id,
         )
         if model != entry.id:
             row["requested_id"] = model
@@ -368,10 +379,13 @@ def get_model_row(
             dialect=dialect,
             catalogue=catalogue,
             settings=settings,
+            workspace_id=workspace_id,
         )
     except ModelNotFoundError:
         raise
-    row = _synthetic_row(resolved, key_models=key_models, settings=settings)
+    row = _synthetic_row(
+        resolved, key_models=key_models, settings=settings, workspace_id=workspace_id
+    )
     if model != row["id"]:
         row["requested_id"] = model
     return row

@@ -17,9 +17,11 @@ from pathlib import Path
 
 import pytest
 
+from opengateway.audit import reset_audit_state, reset_audit_store_cache
 from opengateway.config import get_settings
 from opengateway.credentials.pools import reset_pool_manager
 from opengateway.credentials.workload import reset_workload_cache
+from opengateway.otel import reset_otel_exporter
 
 _GATEWAY_ENV_VARS = (
     "ROOT_KEY",
@@ -39,6 +41,8 @@ _GATEWAY_ENV_VARS = (
     "ROUTING_COST_CONSTRAINT",
     "WORKSPACE_PAUSED",
     "DATABASE_URL",
+    "CONTROL_PLANE_STORE",
+    "CONTROL_PLANE_DB_PATH",
     "REDIS_URL",
     "ENABLE_METRICS",
     "CREDENTIAL_STORE_PATH",
@@ -56,6 +60,92 @@ _GATEWAY_ENV_VARS = (
     "TRACE_RETENTION_BYTES",
     "TRACE_RETENTION_MAX_COUNT",
     "TRACE_SWEEP_INTERVAL_SECONDS",
+    "TRACE_INGEST_TOKEN",
+    "OBSERVABILITY_INGEST_TOKEN",
+    "OTEL_INGEST_TOKEN",
+    "TRACE_INGEST_API_KEY",
+    "OG_INGEST_TOKEN",
+    "OTEL_SERVICE_NAME",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS",
+    "OTEL_EXPORT_TIMEOUT_SECONDS",
+    "OTEL_EXPORT_TIMEOUT",
+    "OTEL_MAX_INFLIGHT",
+    "OTEL_EXPORT_MAX_INFLIGHT",
+    "OTEL_EXPORT_MAX_IN_FLIGHT",
+    "OTEL_DRAINS",
+    "OTEL_SDK_DISABLED",
+    "AUDIT_ENABLED",
+    "AUDIT_STORE",
+    "AUDIT_DB_PATH",
+    "AUDIT_RETENTION_DAYS",
+    "AUDIT_MAX_AGE_DAYS",
+    "AUDIT_RETENTION_MAX_EVENTS",
+    "AUDIT_MAX_EVENTS",
+    "AUDIT_RETENTION_EVENTS",
+    "AUDIT_RETENTION_MAX_COUNT",
+    "AUDIT_SWEEP_INTERVAL_SECONDS",
+    "BRAINTRUST_API_KEY",
+    "BRAINTRUST_API_TOKEN",
+    "BRAINTRUST_OTEL_ENDPOINT",
+    "BRAINTRUST_API_URL",
+    "ARIZE_API_KEY",
+    "ARIZE_PHOENIX_API_KEY",
+    "PHOENIX_API_KEY",
+    "ARIZE_SPACE_ID",
+    "ARIZE_PROJECT_NAME",
+    "ARIZE_PROJECT",
+    "PHOENIX_SPACE_ID",
+    "ARIZE_OTEL_ENDPOINT",
+    "ARIZE_PHOENIX_ENDPOINT",
+    "PHOENIX_COLLECTOR_ENDPOINT",
+    "SIGNOZ_OTEL_ENDPOINT",
+    "SIGNOZ_INGESTION_ENDPOINT",
+    "SIGNOZ_ENDPOINT",
+    "SIGNOZ_URL",
+    "SIGNOZ_INGESTION_KEY",
+    "SIGNOZ_API_KEY",
+    "SIGNOZ_ACCESS_TOKEN",
+    "LANGSMITH_API_KEY",
+    "LANGCHAIN_API_KEY",
+    "LANGSMITH_OTEL_ENDPOINT",
+    "LANGCHAIN_OTEL_ENDPOINT",
+    "LANGSMITH_ENDPOINT",
+    "LANGCHAIN_ENDPOINT",
+    "LANGFUSE_PUBLIC_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "LANGFUSE_HOST",
+    "LANGFUSE_BASEURL",
+    "LANGFUSE_OTEL_ENDPOINT",
+    "WANDB_API_KEY",
+    "WEAVE_API_KEY",
+    "WEAVE_OTEL_ENDPOINT",
+    "WANDB_OTEL_ENDPOINT",
+    "GALILEO_API_KEY",
+    "GALILEO_PROJECT_ID",
+    "GALILEO_PROJECT",
+    "GALILEO_LOG_STREAM_ID",
+    "GALILEO_LOG_STREAM",
+    "GALILEO_OTEL_ENDPOINT",
+    "DD_API_KEY",
+    "DATADOG_API_KEY",
+    "DD_SITE",
+    "DATADOG_SITE",
+    "DD_OTEL_ENDPOINT",
+    "DATADOG_OTEL_ENDPOINT",
+    "HONEYCOMB_API_KEY",
+    "HONEYCOMB_DATASET",
+    "HONEYCOMB_OTEL_ENDPOINT",
+    "NEW_RELIC_LICENSE_KEY",
+    "NEW_RELIC_API_KEY",
+    "NR_LICENSE_KEY",
+    "NEW_RELIC_ACCOUNT_ID",
+    "NEW_RELIC_OTEL_ENDPOINT",
+    "NEWRELIC_OTEL_ENDPOINT",
 )
 
 
@@ -68,12 +158,18 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
 
     reset_trace_store_cache()
     reset_observability_state()
+    reset_audit_store_cache()
+    reset_audit_state()
+    reset_otel_exporter()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
     yield
+    reset_otel_exporter()
     reset_trace_store_cache()
     reset_observability_state()
+    reset_audit_store_cache()
+    reset_audit_state()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
