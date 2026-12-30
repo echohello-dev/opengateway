@@ -313,7 +313,7 @@ def test_invite_acceptance_creates_account_and_session_with_workspace_scope(
     traces = client.get("/observability/traces", headers=invitee).json()["traces"]
     assert [item["request_id"] for item in traces] == ["trace-a"]
     assert client.get("/observability/traces/trace-a", headers=invitee).status_code == 200
-    assert client.get("/observability/traces/trace-b", headers=invitee).status_code == 403
+    assert client.get("/observability/traces/trace-b", headers=invitee).status_code == 404
     models = client.get(f"/admin/v1/models?workspace_id={ws_a['id']}", headers=invitee)
     assert models.status_code == 200
     assert (

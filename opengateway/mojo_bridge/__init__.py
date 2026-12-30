@@ -42,7 +42,6 @@ from typing import Any
 
 from opengateway.errors import (
     GatewayError,
-    InvalidJsonError,
     ModelNotFoundError,
     ProviderAdapterMissingError,
     ProviderNotConfiguredError,
@@ -213,15 +212,9 @@ def handle_chat_completions(
 
 
 def _parse_json_object(body_text: str) -> dict[str, Any]:
-    if not body_text:
-        raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(body_text)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    from opengateway.request_validation import parse_json_text
+
+    return parse_json_text(body_text)
 
 
 def handle_chat(

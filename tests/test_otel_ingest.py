@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -146,7 +147,10 @@ def test_ingest_token_writes_span_into_trace_store() -> None:
     assert record["prompt_tokens"] == 12
     assert record["completion_tokens"] == 4
     assert record["total_tokens"] == 16
-    assert record["prompt_text"] == "hello from sdk"
+    # Server text-capture policy is authoritative for ingest too.
+    assert record["prompt_text"] is None
+    assert record["text_captured"] is False
+    assert "hello from sdk" not in json.dumps(record)
     assert record["otlp"]["span"]["name"] == "llm openai/gpt-4o-mini"
     assert record["otlp"]["resource"]["service.name"] == "external-sdk"
     assert "prompt_text" not in listed[0]
@@ -261,3 +265,86 @@ def test_ingest_does_not_re_export(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert _post_traces(_otlp_span(), INGEST).status_code == 200
     assert calls == []
+
+
+def test_ingest_respects_text_capture_policy_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TRACE_CAPTURE_TEXT", "true")
+    get_settings.cache_clear()
+    response = _post_traces(_otlp_span(), INGEST)
+    assert response.status_code == 200
+    record = get_trace("otlp:" + "a" * 32 + ":" + "b" * 16)
+    assert record is not None
+    assert record["text_captured"] is True
+    assert record["prompt_text"] == "hello from sdk"
+    assert record["otlp"]["span"]["name"] == "llm openai/gpt-4o-mini"
+
+
+def test_ingest_enforces_server_workspace_identity_and_ignores_client_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _otlp_span()
+    attributes = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+    attributes.extend(
+        [
+            {"key": "gateway.workspace", "value": {"stringValue": "ws-victim"}},
+            {"key": "gateway.key_id", "value": {"stringValue": "forged-key"}},
+            {"key": "gateway.cost_usd", "value": {"doubleValue": 999.0}},
+        ]
+    )
+    response = _post_traces(payload, INGEST)
+    assert response.status_code == 200
+    record = get_trace("otlp:" + "a" * 32 + ":" + "b" * 16)
+    assert record is not None
+    assert record["workspace"] is None
+    assert record["key_id"] is None
+    assert record["cost_usd"] == 0.0
+
+    monkeypatch.setenv("TRACE_INGEST_WORKSPACE_ID", "ws-own")
+    get_settings.cache_clear()
+    payload_2 = _otlp_span(trace_id="d" * 32, span_id="e" * 16)
+    payload_2["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].append(
+        {"key": "gateway.workspace", "value": {"stringValue": "ws-victim"}}
+    )
+    response = _post_traces(payload_2, INGEST)
+    assert response.status_code == 200
+    record = get_trace("otlp:" + "d" * 32 + ":" + "e" * 16)
+    assert record is not None
+    assert record["workspace"] == "ws-own"
+
+
+def test_ingest_rejects_oversized_or_excessively_nested_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_JSON_BODY_BYTES", "512")
+    get_settings.cache_clear()
+    oversized = _post_traces(_otlp_span(), INGEST)
+    assert oversized.status_code == 400
+    assert oversized.json()["error"]["code"] == "invalid_request"
+
+    monkeypatch.setenv("MAX_JSON_BODY_BYTES", "1048576")
+    get_settings.cache_clear()
+    payload = _otlp_span()
+    attributes = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+    attributes.extend({"key": f"extra.{i}", "value": {"stringValue": "x"}} for i in range(150))
+    too_many = _post_traces(payload, INGEST)
+    assert too_many.status_code == 400
+    assert too_many.json()["error"]["code"] == "invalid_request"
+
+    long_payload = _otlp_span()
+    long_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].append(
+        {"key": "gateway.project", "value": {"stringValue": "x" * 9000}}
+    )
+    assert _post_traces(long_payload, INGEST).status_code == 400
+
+    nested = _otlp_span()
+    value: dict[str, Any] = {"stringValue": "leaf"}
+    for _ in range(12):
+        value = {"arrayValue": {"values": [value]}}
+    nested["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].append(
+        {"key": "nested", "value": value}
+    )
+    nested_response = _post_traces(nested, INGEST)
+    assert nested_response.status_code == 400
+    assert nested_response.json()["error"]["code"] == "invalid_request"

@@ -91,10 +91,14 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `RESPONSE_STORE_TTL_SECONDS` | `86400` | TTL for OpenAI Responses state used by `previous_response_id`. |
 | `RESPONSE_STORE_PATH` | `.opengateway/responses.sqlite3` | Embedded SQLite response store when Redis/Postgres are unset. |
 | `RESPONSE_STORE` | `auto` | Responses store backend override: `auto`, `redis`, `postgres` or `sqlite`. |
+| `RESPONSE_STORE_PURGE_INTERVAL_SECONDS` | `60` | Minimum interval between expired-response purges (also purged on save and by the FastAPI lifespan task). |
 | `GEMINI_FILES_MAX_FILE_BYTES` | `20971520` | Gemini Files per-file upload limit in bytes. |
 | `GEMINI_FILES_MAX_BYTES` | `104857600` | Gemini Files total stored bytes per key. |
 | `GEMINI_FILES_MAX_COUNT` | `100` | Gemini Files maximum stored files per key. |
 | `TRACE_INGEST_TOKEN` | _(unset)_ | Write-only token for `POST /observability/v1/traces`; rejected on read routes. Aliases: `OBSERVABILITY_INGEST_TOKEN`, `OTEL_INGEST_TOKEN`. |
+| `TRACE_INGEST_WORKSPACE_ID` | _(unset)_ | Pin all OTLP-ingested spans to this workspace; client `gateway.workspace` attributes are ignored. |
+| `MAX_JSON_BODY_BYTES` | `10485760` | Maximum JSON request body size in bytes (10 MiB) for FastAPI, dashboard and OTLP ingest endpoints. Alias: `MAX_REQUEST_BODY_BYTES`. |
+| `MAX_JSON_DEPTH` | `64` | Maximum JSON nesting depth for request bodies. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP/HTTP collector base URL; `/v1/traces` appended unless present. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(unset)_ | Explicit OTLP/HTTP traces URL; wins over the base endpoint. |
 | `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | _(unset)_ | URL-encoded `key=value` headers for the collector. |
@@ -250,7 +254,7 @@ Metadata traces are recorded by default for authenticated chat requests. Prompt,
 
 ## Request id
 
-Both servers set the same id in `X-Request-Id`, `Request-Id` and `X-OG-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. An inbound `X-Request-Id` is echoed unchanged. When the header is missing or empty, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a response header only. It is not added to the OpenAI error envelope.
+Both servers set the same id in `X-Request-Id`, `Request-Id` and `X-OG-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. A valid inbound `X-Request-Id` (1–128 characters from `A-Z a-z 0-9 . _ : + / = -`) is echoed; invalid or overlong values are replaced with a generated id. When the header is missing, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a correlation header only; it is not added to the OpenAI error envelope and is not used as the trace storage primary key (traces use a server-generated key, so clients cannot overwrite another request's trace).
 
 ## Prometheus metrics (FastAPI)
 
@@ -268,7 +272,7 @@ The scrape is process-local and uses a private registry, so it does not include 
 
 `opengateway_http_errors_total` counts responses whose status is 500 or higher, including a handler that raises before a response starts.
 
-`opengateway_tokens_total` counts `usage.total_tokens` from a successful FastAPI chat completion, labelled by the request `model`. A missing or zero total adds nothing. A stream the client closes before it finishes adds nothing. Failed requests add nothing. `ENABLE_METRICS=false` leaves the counter at zero.
+`opengateway_tokens_total` counts `usage.total_tokens` from a successful FastAPI chat completion, labelled by the request `model` when that model is configured in `ROUTES_JSON`/`MODELS_JSON` (unknown names collapse to `other` to bound label cardinality). A missing or zero total adds nothing. A stream the client closes before it finishes adds nothing. Failed requests add nothing. `ENABLE_METRICS=false` leaves the counter at zero.
 
 The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_requests_total`, `flare_http_request_duration_seconds`, plus the in-flight gauge and error counter). Those HTTP names are not the same series. The scrape appends `opengateway_tokens_total`, the same series name as FastAPI, counted by the Mojo bridge from `usage.total_tokens` on a successful chat completion and labelled by the request `model`. A missing or zero total adds nothing. A stream the client cancels before it finishes adds nothing. A request that fails before a completion is returned adds nothing. A stream that already carried a usage object and then fails mid-flight still counts that total, matching the FastAPI server. `ENABLE_METRICS` does not apply here: the route stays on and the counter keeps recording. Worker threads share one process-wide counter.
 

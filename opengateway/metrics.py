@@ -87,15 +87,43 @@ def observe_http_request(method: str, path: str, status: int, duration_seconds: 
         ERRORS.labels(method, path).inc()
 
 
+def _configured_model_labels() -> set[str]:
+    settings = get_settings()
+    labels: set[str] = set()
+    for rule in settings.routes:
+        if rule.model:
+            labels.add(rule.model)
+    for raw in settings.models:
+        if isinstance(raw, dict):
+            model_id = raw.get("id")
+            if isinstance(model_id, str) and model_id:
+                labels.add(model_id)
+            aliases = raw.get("aliases")
+            if isinstance(aliases, list):
+                labels.update(str(alias) for alias in aliases if isinstance(alias, str) and alias)
+    return labels
+
+
+def model_metric_label(model: str) -> str:
+    """Bound the ``model`` label cardinality to configured models."""
+    if not isinstance(model, str) or not model:
+        return "unknown"
+    known = _configured_model_labels()
+    if model in known:
+        return model
+    return "other"
+
+
 def observe_tokens(model: str, total_tokens: int) -> None:
     """Count ``usage.total_tokens`` from a finished chat completion.
 
     A missing or zero total adds nothing. When metrics are disabled the
-    counter stays at zero, matching the HTTP middleware.
+    counter stays at zero, matching the HTTP middleware. Unknown model
+    names collapse to ``other`` so clients cannot grow the registry.
     """
     if total_tokens <= 0 or not get_settings().enable_metrics:
         return
-    TOKENS.labels(model).inc(total_tokens)
+    TOKENS.labels(model_metric_label(model)).inc(total_tokens)
 
 
 def render_metrics() -> tuple[bytes, str]:

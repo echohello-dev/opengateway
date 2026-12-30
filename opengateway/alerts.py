@@ -160,13 +160,20 @@ class Actor:
             else:
                 role = "admin"
         user_id = getattr(principal, "user_id", None)
+        org_id: str | None = None
+        try:
+            from opengateway.control_plane.service import get_control_plane_service
+
+            org_id = get_control_plane_service().current_org_id()
+        except Exception:
+            org_id = None
         return cls(
             id=str(getattr(principal, "id", "unknown")),
             role=role or "admin",
             key_id=None,
             person_id=str(user_id) if user_id else None,
             workspace_id=getattr(principal, "workspace_id", None),
-            org_id=None,
+            org_id=org_id,
             groups=(),
         )
 
@@ -225,8 +232,11 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
     if role in {"owner", "admin", "finance"}:
         if actor.org_id and alert_org and actor.org_id != alert_org:
             return (False, False)
-        if actor.workspace_id and alert_workspace and actor.workspace_id != alert_workspace:
-            return (False, False)
+        if actor.workspace_id is not None:
+            if alert.get("scope") == "organisation":
+                return (False, False)
+            if alert_workspace != actor.workspace_id:
+                return (False, False)
         return (True, True)
     if role == "workspace_admin":
         if alert.get("scope") == "organisation":
@@ -254,7 +264,11 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
     if role in {"viewer", "workspace_viewer"}:
         if actor.org_id and alert_org and actor.org_id != alert_org:
             return (False, False)
-        if actor.workspace_id and alert_workspace and actor.workspace_id != alert_workspace:
+        if (
+            actor.workspace_id is not None
+            and alert.get("scope") != "organisation"
+            and alert_workspace != actor.workspace_id
+        ):
             return (False, False)
         if alert_workspace and alert.get("scope") not in {
             "workspace",
