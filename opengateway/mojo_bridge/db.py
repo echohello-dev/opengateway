@@ -49,11 +49,12 @@ CREATE TABLE IF NOT EXISTS virtual_keys (
 # up the new column without an out-of-band migration step.
 _SCHEMA_MIGRATIONS = [
     "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS max_cost_usd DOUBLE PRECISION;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS workspace_id TEXT;",
 ]
 
 _LOOKUP_SQL = """
 SELECT key_id, name, is_admin, models, max_budget, budget_used,
-       max_cost_usd, tpm_limit, rpm_limit
+       max_cost_usd, tpm_limit, rpm_limit, workspace_id
 FROM virtual_keys
 WHERE key_hash = $1 AND revoked_at IS NULL;
 """
@@ -83,6 +84,7 @@ class VirtualKeyRecord:
     max_cost_usd: float | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    workspace_id: str | None = None
 
 
 class VirtualKeyStore(Protocol):
@@ -132,6 +134,7 @@ class PostgresVirtualKeyStore:
             max_cost_usd=row["max_cost_usd"],
             tpm_limit=row["tpm_limit"],
             rpm_limit=row["rpm_limit"],
+            workspace_id=row["workspace_id"],
         )
 
     async def ensure_schema(self) -> None:
@@ -205,6 +208,10 @@ def record_usage_for(key_id: str, total_tokens: int) -> None:
     """
     if key_id == "root" or total_tokens <= 0:
         return
+    from opengateway.control_plane.service import get_control_plane_service
+
+    # Best-effort: a control-plane key may exist outside the legacy table.
+    get_control_plane_service().record_key_usage(key_id, total_tokens)
     store = get_store()
     if store is None:
         return

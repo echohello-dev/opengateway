@@ -145,6 +145,7 @@ def handle_chat_completions(
         headers=headers,
         key_id=auth.key_id,
         authorization=authorization,
+        workspace=auth.workspace_id,
     )
     try:
         payload = _parse_json_object(body_text)
@@ -228,6 +229,7 @@ def handle_chat(
                 headers={},
                 key_id=auth.key_id,
                 authorization=authorization,
+                workspace=auth.workspace_id,
             )
         trace.take_request(body)
         result, headers = chat_completion_with_headers(

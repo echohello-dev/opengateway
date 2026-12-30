@@ -42,6 +42,7 @@ class AuthResult:
     # the upstream cost of each request and rejects before the call when
     # the estimate would exceed this cap. ``None`` = no dollar cap.
     max_cost_usd: float | None = None
+    workspace_id: str | None = None
 
 
 # key_hash -> (AuthResult, expires_at). In-process only; revocation
@@ -75,6 +76,26 @@ def authenticate_authorization(authorization: str | None) -> AuthResult:
             budget_used=0.0,
             tpm_limit=None,
             rpm_limit=None,
+        )
+
+    # Control-plane keys (ADR-009) are checked live so revocation,
+    # expiry, workspace pause and personal-key role loss take effect at
+    # request time. They are deliberately not cached here.
+    from opengateway.control_plane.service import get_control_plane_service
+
+    cp_key = get_control_plane_service().lookup_inference_key(key_hash)
+    if cp_key is not None:
+        return AuthResult(
+            key_id=str(cp_key["key_id"]),
+            name=str(cp_key.get("name") or ""),
+            is_admin=False,
+            models=cp_key.get("models"),
+            max_budget=cp_key.get("max_budget"),
+            budget_used=float(cp_key.get("budget_used") or 0.0),
+            max_cost_usd=cp_key.get("max_cost_usd"),
+            tpm_limit=cp_key.get("tpm_limit"),
+            rpm_limit=cp_key.get("rpm_limit"),
+            workspace_id=cp_key.get("workspace_id"),
         )
 
     record = _lookup_virtual_key(key_hash)
@@ -111,6 +132,7 @@ def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
         max_cost_usd=record.max_cost_usd,
         tpm_limit=record.tpm_limit,
         rpm_limit=record.rpm_limit,
+        workspace_id=getattr(record, "workspace_id", None),
     )
     _cache[key_hash] = (result, time.monotonic() + _CACHE_TTL_S)
     return result

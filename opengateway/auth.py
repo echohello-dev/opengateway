@@ -118,4 +118,5 @@ class AuthService:
             tpm_limit=result.tpm_limit,
             rpm_limit=result.rpm_limit,
             metadata={},
+            workspace_id=result.workspace_id,
         )

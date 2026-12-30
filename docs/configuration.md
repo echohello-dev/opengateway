@@ -12,8 +12,10 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
 | `MODELS_JSON` (`CATALOGUE_JSON`) | _(unset)_ | Model catalogue definitions: per-dialect routes, ordered providers, flags, pricing, aliases and custom models. See [docs/models.md](models.md). |
 | `PROVIDERS_JSON` | _(unset)_ | Provider metadata overrides: enabled state, module, key requirement, first-party flag and retirement date. See [docs/models.md](models.md). |
-| `WORKSPACE_PAUSED` | `false` | Pause model availability for the workspace (`workspace_paused` state; full workspaces land in #138). |
-| `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
+| `WORKSPACE_PAUSED` | `false` | Global pause of model availability (`workspace_paused` state). Per-workspace pause/archive is managed through the control-plane API; see [docs/control-plane.md](control-plane.md). |
+| `DATABASE_URL` | `postgresql://...` | Tenants, keys, traces and control-plane state. |
+| `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
+| `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | Embedded SQLite control-plane state path (dev/tests). |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
 | `HOST` | `127.0.0.1` (Mojo) / `0.0.0.0` (FastAPI) | Bind address. The Mojo binary/container default is loopback-only; the container image sets `HOST=0.0.0.0` and the Helm chart sets `gateway.host=0.0.0.0` inside the pod. |
 | `PORT` | `8080` | Bind port (both servers). |
@@ -40,7 +42,7 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
-Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md).
+Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md). The control-plane workspaces, roles, API key lifecycle, admin-key presets, authz boundaries and review-before-apply workflow are documented in [docs/control-plane.md](control-plane.md).
 
 ## Error responses
 
