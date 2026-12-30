@@ -7,7 +7,6 @@ Sensitive changes additionally require a signed-in dashboard session
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from typing import Any
 
@@ -20,6 +19,7 @@ from opengateway.errors import (
     PermissionDeniedError,
     SessionRequiredError,
 )
+from opengateway.key_hashes import constant_time_equals
 from opengateway.mojo_bridge.auth import authenticate_authorization
 
 
@@ -35,8 +35,10 @@ def _extract_bearer(request: Request) -> str | None:
     return None
 
 
-def _hash_secret(secret: str) -> str:
-    return hashlib.sha256(secret.encode()).hexdigest()[:32]
+def _hash_secret(secret: str, settings: Any | None = None) -> str:
+    from opengateway.key_hashes import hash_secret
+
+    return hash_secret(secret, settings)
 
 
 def _audit_auth_failure(
@@ -73,7 +75,7 @@ def authenticate_management(request: Request, service: ControlPlaneService) -> A
         raise InvalidApiKeyError("missing or malformed authorization header")
 
     root_key = service.settings.root_key
-    if _hash_secret(token) == _hash_secret(root_key):
+    if constant_time_equals(token, root_key):
         return AdminPrincipal(
             kind="root",
             id="root",
@@ -90,7 +92,7 @@ def authenticate_management(request: Request, service: ControlPlaneService) -> A
             raise InvalidApiKeyError("invalid or expired dashboard session")
         return principal
 
-    admin_principal = service.authenticate_admin_key(_hash_secret(token))
+    admin_principal = service.authenticate_admin_token(token)
     if admin_principal is not None:
         return admin_principal
 

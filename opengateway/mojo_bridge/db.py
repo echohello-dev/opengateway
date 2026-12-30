@@ -154,6 +154,31 @@ class PostgresVirtualKeyStore:
             role=row["role"],
         )
 
+    def update_key_hash(self, key_id: str, old_hash: str, new_hash: str) -> None:
+        """Upgrade a legacy hash row after successful authentication (best-effort)."""
+        try:
+            asyncio.run(self._update_key_hash(key_id, old_hash, new_hash))
+        except Exception:
+            logger.warning("failed to upgrade key hash for %s", key_id, exc_info=True)
+
+    async def _update_key_hash(self, key_id: str, old_hash: str, new_hash: str) -> None:
+        import asyncpg
+
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            await conn.execute(
+                """
+                UPDATE virtual_keys
+                SET key_hash = $3
+                WHERE key_id = $1 AND key_hash = $2;
+                """,
+                key_id,
+                old_hash,
+                new_hash,
+            )
+        finally:
+            await conn.close()
+
     async def ensure_schema(self) -> None:
         import asyncpg
 

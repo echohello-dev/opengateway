@@ -16,6 +16,7 @@ import hashlib
 import json
 import secrets
 import threading
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -56,6 +57,12 @@ from opengateway.errors import (
     ReviewRequiredError,
     SessionRequiredError,
     SsoRequiredError,
+)
+from opengateway.key_hashes import (
+    constant_time_equals,
+    fingerprint_secret,
+    hash_secret,
+    secret_hash_candidates,
 )
 from opengateway.keys import generate_key
 from opengateway.secure_storage import open_text, seal_text
@@ -125,14 +132,131 @@ def _normalise_timestamp(value: str | None, field: str = "expires_at") -> str | 
     return _iso(_parse_timestamp(value, field))
 
 
-def _hash_secret(secret: str) -> str:
-    return hashlib.sha256(secret.encode()).hexdigest()[:32]
+def _hash_secret(secret: str, settings: Settings | None = None) -> str:
+    return hash_secret(secret, settings)
 
 
-def _fingerprint(secret: str) -> str:
-    if len(secret) <= 14:
-        return "****"
-    return f"{secret[:10]}...{secret[-4:]}"
+def _fingerprint(secret: str, settings: Settings | None = None) -> str:
+    return fingerprint_secret(secret, settings)
+
+
+def _resolve_grace_seconds(value: Any, settings: Settings) -> int:
+    if value is None:
+        value = int(getattr(settings, "key_rotation_grace_seconds", 86400))
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ControlPlaneValidationError("grace_seconds must be an integer")
+    max_grace = int(getattr(settings, "key_rotation_max_grace_seconds", 7 * 86400))
+    if value < 0:
+        raise ControlPlaneValidationError("grace_seconds must be non-negative")
+    if value > max_grace:
+        raise ControlPlaneValidationError(f"grace_seconds must be at most {max_grace} seconds")
+    return int(value)
+
+
+def _prune_previous_hashes(record: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    entries = record.get("previous_hashes")
+    active: list[dict[str, Any]] = []
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hash"), str):
+                continue
+            expires = entry.get("expires_at")
+            if expires is None:
+                continue
+            try:
+                if _parse_timestamp(str(expires)) <= now:
+                    continue
+            except ControlPlaneValidationError:
+                continue
+            active.append(dict(entry))
+    record["previous_hashes"] = active
+    return active
+
+
+def _active_previous_hashes(record: dict[str, Any], now: datetime) -> list[str]:
+    hashes: list[str] = []
+    entries = record.get("previous_hashes")
+    if not isinstance(entries, list):
+        return hashes
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        value = entry.get("hash")
+        if not isinstance(value, str):
+            continue
+        expires = entry.get("expires_at")
+        try:
+            if expires is not None and _parse_timestamp(str(expires)) <= now:
+                continue
+        except ControlPlaneValidationError:
+            continue
+        hashes.append(value)
+    return hashes
+
+
+def _add_previous_hash(
+    record: dict[str, Any],
+    old_hash: str,
+    now: datetime,
+    grace_seconds: int,
+) -> None:
+    if grace_seconds <= 0:
+        record["previous_hashes"] = []
+        return
+    active = _prune_previous_hashes(record, now)
+    active = [entry for entry in active if entry.get("hash") != old_hash]
+    active.append(
+        {
+            "hash": old_hash,
+            "created_at": _iso(now),
+            "expires_at": _iso(now + timedelta(seconds=grace_seconds)),
+        }
+    )
+    record["previous_hashes"] = active
+
+
+def _grace_expires_at(record: dict[str, Any], now: datetime) -> str | None:
+    entries = record.get("previous_hashes")
+    if not isinstance(entries, list):
+        return None
+    latest: datetime | None = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        expires = entry.get("expires_at")
+        if expires is None:
+            continue
+        try:
+            parsed = _parse_timestamp(str(expires))
+        except ControlPlaneValidationError:
+            continue
+        if parsed <= now:
+            continue
+        if latest is None or parsed > latest:
+            latest = parsed
+    return _iso(latest) if latest is not None else None
+
+
+def _match_record_hash(
+    records: Iterable[dict[str, Any]],
+    field: str,
+    candidates: list[str],
+    now: datetime,
+    *,
+    include_grace: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, bool]:
+    for record in records:
+        stored = record.get(field)
+        if isinstance(stored, str):
+            for candidate in candidates:
+                if constant_time_equals(stored, candidate):
+                    return record, candidate, False
+        if include_grace:
+            for previous in _active_previous_hashes(record, now):
+                for candidate in candidates:
+                    if constant_time_equals(previous, candidate):
+                        return record, candidate, True
+    return None, None, False
 
 
 def _new_id(prefix: str) -> str:
@@ -312,6 +436,15 @@ class ControlPlaneService:
 
     def _now_iso(self) -> str:
         return _iso(_now())
+
+    def _secret_hash(self, secret: str) -> str:
+        return _hash_secret(secret, self.settings)
+
+    def _secret_fingerprint(self, secret: str) -> str:
+        return _fingerprint(secret, self.settings)
+
+    def _secret_candidates(self, secret: str) -> list[str]:
+        return secret_hash_candidates(secret, self.settings)
 
     def _actor_dict(self, actor: AdminPrincipal) -> dict[str, Any]:
         return actor.to_actor()
@@ -627,17 +760,69 @@ class ControlPlaneService:
 
     # ── Lookup helpers for gateway auth ──────────────────────────────────
 
+    def _upgrade_stored_hash(
+        self,
+        collection: str,
+        field: str,
+        record_id: str,
+        old_hash: str,
+        new_hash: str,
+    ) -> None:
+        if old_hash == new_hash:
+            return
+
+        def _mutate(state_doc: dict[str, Any]) -> bool:
+            record = state_doc.get(collection, {}).get(record_id)
+            if not isinstance(record, dict) or record.get(field) != old_hash:
+                return False
+            record[field] = new_hash
+            record["hash_updated_at"] = self._now_iso()
+            return True
+
+        try:
+            self._atomic(_mutate)
+        except Exception:
+            # A best-effort upgrade must never fail authentication.
+            return
+
     def lookup_inference_key(self, key_hash: str) -> dict[str, Any] | None:
+        return self._lookup_inference_candidates([key_hash], primary_hash=None)
+
+    def lookup_inference_token(self, token: str) -> dict[str, Any] | None:
+        candidates = self._secret_candidates(token)
+        return self._lookup_inference_candidates(candidates, primary_hash=candidates[0])
+
+    def _lookup_inference_candidates(
+        self,
+        candidates: list[str],
+        *,
+        primary_hash: str | None,
+    ) -> dict[str, Any] | None:
+        now = _now()
         with _STATE_LOCK:
             state = self._load()
-            key = None
-            for candidate in state.get("keys", {}).values():
-                if candidate.get("key_hash") == key_hash:
-                    key = candidate
-                    break
+            key, matched, matched_grace = _match_record_hash(
+                state.get("keys", {}).values(),
+                "key_hash",
+                candidates,
+                now,
+                include_grace=True,
+            )
         if key is None:
             return None
-        now = _now()
+        if (
+            primary_hash is not None
+            and not matched_grace
+            and matched is not None
+            and matched != primary_hash
+        ):
+            self._upgrade_stored_hash(
+                "keys",
+                "key_hash",
+                str(key.get("id")),
+                str(key.get("key_hash") or ""),
+                primary_hash,
+            )
         status = _key_effective_status(key, now)
         if status == "revoked":
             raise InvalidApiKeyError("invalid virtual key")
@@ -1585,7 +1770,7 @@ class ControlPlaneService:
                 "org_role": org_role,
                 "workspace_id": workspace_id,
                 "workspace_role": workspace_role,
-                "token_hash": _hash_secret(token),
+                "token_hash": self._secret_hash(token),
                 "status": "pending",
                 "created_at": now,
                 "expires_at": expires,
@@ -1667,17 +1852,17 @@ class ControlPlaneService:
 
     def accept_invite(self, *, token: str, name: str | None = None) -> dict[str, Any]:
         token = _string(token, "token")
-        token_hash = _hash_secret(token)
+        candidates = self._secret_candidates(token)
 
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
-            invite = None
-            for candidate in state["invites"].values():
-                if candidate.get("token_hash") == token_hash:
-                    invite = candidate
-                    break
+            now_dt = _now()
+            invite, matched, _ = _match_record_hash(
+                state["invites"].values(), "token_hash", candidates, now_dt
+            )
             if invite is None:
                 raise InvalidApiKeyError("invalid invite token")
-            now_dt = _now()
+            if matched is not None and matched != candidates[0]:
+                invite["token_hash"] = candidates[0]
             now = _iso(now_dt)
             status = _invite_status(invite, now_dt)
             if status != "pending":
@@ -1940,6 +2125,8 @@ class ControlPlaneService:
         max_cost_usd: float | None = None,
         rpm_limit: int | None = None,
         tpm_limit: int | None = None,
+        auto_rotate: bool = False,
+        rotation_interval_days: int | None = None,
     ) -> dict[str, Any]:
         name = _string(name, "name")
         if kind not in KEY_KINDS:
@@ -1948,6 +2135,24 @@ class ControlPlaneService:
             raise ControlPlaneValidationError("workspace keys cannot have owner_user_id")
         if kind == "personal" and not owner_user_id:
             raise ControlPlaneValidationError("personal keys require owner_user_id")
+        if not isinstance(auto_rotate, bool):
+            raise ControlPlaneValidationError("auto_rotate must be a boolean")
+        if rotation_interval_days is not None and (
+            isinstance(rotation_interval_days, bool)
+            or not isinstance(rotation_interval_days, int)
+            or rotation_interval_days < 1
+            or rotation_interval_days > 3650
+        ):
+            raise ControlPlaneValidationError(
+                "rotation_interval_days must be an integer between 1 and 3650"
+            )
+        if auto_rotate and rotation_interval_days is None:
+            rotation_interval_days = 30
+        next_rotation_at = (
+            _iso(_now() + timedelta(days=rotation_interval_days))
+            if auto_rotate and rotation_interval_days is not None
+            else None
+        )
         clean_models = _allowlist(models, "models")
         expiry = _resolve_expiry(
             expires_at=expires_at,
@@ -1988,8 +2193,8 @@ class ControlPlaneService:
                 "name": name,
                 "kind": kind,
                 "owner_user_id": owner_user_id,
-                "key_hash": _hash_secret(secret),
-                "fingerprint": _fingerprint(secret),
+                "key_hash": self._secret_hash(secret),
+                "fingerprint": self._secret_fingerprint(secret),
                 "status": "active",
                 "models": clean_models,
                 "max_budget": limits["max_budget"],
@@ -2003,6 +2208,10 @@ class ControlPlaneService:
                 "rotated_at": None,
                 "revoked_at": None,
                 "created_by": actor.id,
+                "previous_hashes": [],
+                "auto_rotate": auto_rotate,
+                "rotation_interval_days": rotation_interval_days,
+                "next_rotation_at": next_rotation_at,
             }
             state["keys"][key["id"]] = key
             self._audit(
@@ -2017,6 +2226,8 @@ class ControlPlaneService:
                     "kind": kind,
                     "owner_user_id": owner_user_id,
                     "expires_at": effective_expiry,
+                    "auto_rotate": auto_rotate,
+                    "rotation_interval_days": rotation_interval_days,
                 },
             )
             result = _public_key(key, _now())
@@ -2097,6 +2308,8 @@ class ControlPlaneService:
             "max_cost_usd",
             "rpm_limit",
             "tpm_limit",
+            "auto_rotate",
+            "rotation_interval_days",
         }
         unknown = set(changes) - allowed
         if unknown:
@@ -2128,6 +2341,24 @@ class ControlPlaneService:
             for field in ("rpm_limit", "tpm_limit"):
                 if field in changes:
                     proposed[field] = _optional_number(changes[field], field, integer=True)
+            if "auto_rotate" in changes:
+                if not isinstance(changes["auto_rotate"], bool):
+                    raise ControlPlaneValidationError("auto_rotate must be a boolean")
+                proposed["auto_rotate"] = changes["auto_rotate"]
+            if "rotation_interval_days" in changes:
+                interval = changes["rotation_interval_days"]
+                if interval is not None and (
+                    isinstance(interval, bool)
+                    or not isinstance(interval, int)
+                    or interval < 1
+                    or interval > 3650
+                ):
+                    raise ControlPlaneValidationError(
+                        "rotation_interval_days must be an integer between 1 and 3650"
+                    )
+                proposed["rotation_interval_days"] = interval
+            if proposed.get("auto_rotate") and proposed.get("rotation_interval_days") is None:
+                proposed["rotation_interval_days"] = 30
             max_days = policy.get("max_key_lifetime_days")
             expires_at = proposed.get("expires_at")
             if max_days is not None:
@@ -2166,6 +2397,13 @@ class ControlPlaneService:
                     key[field] = proposed[field] if field != "name" else proposed["name"]
             if "lifetime_days" in changes:
                 key["expires_at"] = proposed["expires_at"]
+            if "auto_rotate" in changes or "rotation_interval_days" in changes:
+                if key.get("auto_rotate") and key.get("rotation_interval_days") is not None:
+                    key["next_rotation_at"] = _iso(
+                        _now() + timedelta(days=int(key["rotation_interval_days"]))
+                    )
+                else:
+                    key["next_rotation_at"] = None
             key["updated_at"] = now
             self._audit(
                 state,
@@ -2197,6 +2435,8 @@ class ControlPlaneService:
             "max_cost_usd",
             "rpm_limit",
             "tpm_limit",
+            "auto_rotate",
+            "rotation_interval_days",
         ):
             if current.get(field) != proposed.get(field):
                 changes.append(
@@ -2242,6 +2482,30 @@ class ControlPlaneService:
             )
         return changes, limits_lowered, budgets_lowered
 
+    def _apply_key_rotation(
+        self,
+        key: dict[str, Any],
+        secret: str,
+        now_dt: datetime,
+        grace_seconds: int,
+    ) -> None:
+        old_hash = key.get("key_hash")
+        key["key_hash"] = self._secret_hash(secret)
+        key["fingerprint"] = self._secret_fingerprint(secret)
+        key["rotated_at"] = _iso(now_dt)
+        key["updated_at"] = _iso(now_dt)
+        if isinstance(old_hash, str) and old_hash:
+            if grace_seconds > 0:
+                _add_previous_hash(key, old_hash, now_dt, grace_seconds)
+            else:
+                key["previous_hashes"] = []
+        elif grace_seconds <= 0:
+            key["previous_hashes"] = []
+        if key.get("auto_rotate") and key.get("rotation_interval_days") is not None:
+            key["next_rotation_at"] = _iso(
+                now_dt + timedelta(days=int(key["rotation_interval_days"]))
+            )
+
     def rotate_key(
         self,
         actor: AdminPrincipal,
@@ -2249,8 +2513,11 @@ class ControlPlaneService:
         *,
         expires_at: str | None = None,
         lifetime_days: int | None = None,
+        grace_seconds: int | None = None,
         acknowledge: str | None = None,
     ) -> dict[str, Any]:
+        effective_grace = _resolve_grace_seconds(grace_seconds, self.settings)
+
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             key = state["keys"].get(key_id)
             if key is None:
@@ -2314,12 +2581,9 @@ class ControlPlaneService:
             # rotation changes the secret but does not remove access.
             self._enforce_review(review, digest, reducing, acknowledge)
             secret = generate_key()
-            now = self._now_iso()
-            key["key_hash"] = _hash_secret(secret)
-            key["fingerprint"] = _fingerprint(secret)
+            now_dt = _now()
+            self._apply_key_rotation(key, secret, now_dt, effective_grace)
             key["expires_at"] = proposed_expiry
-            key["rotated_at"] = now
-            key["updated_at"] = now
             if status == "expired":
                 key["status"] = "active"
             self._audit(
@@ -2328,16 +2592,117 @@ class ControlPlaneService:
                 "key.rotate",
                 "api_key",
                 key_id,
-                details={"expires_at": proposed_expiry},
+                details={
+                    "expires_at": proposed_expiry,
+                    "grace_seconds": effective_grace,
+                    "grace_expires_at": _grace_expires_at(key, now_dt),
+                    "revived": status == "expired",
+                },
                 review_digest=digest if reducing else None,
             )
-            result = _public_key(key, _now())
+            result = _public_key(key, now_dt)
             result["secret"] = secret
             if reducing:
                 result["review_digest"] = digest
             return result
 
         return self._atomic(_mutate)
+
+    def rotate_due_keys(
+        self,
+        actor: AdminPrincipal,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Rotate all active keys whose scheduled auto-rotation is due.
+
+        Runs inside one store transaction, so concurrent replicas serialise
+        and only one rotation per due key happens. New secrets are returned
+        once in this response; callers must store them.
+        """
+        now_dt = now or _now()
+        effective_grace = _resolve_grace_seconds(None, self.settings)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            rotated: list[dict[str, Any]] = []
+            for key_id in sorted(state.get("keys", {})):
+                key = state["keys"].get(key_id)
+                if not isinstance(key, dict) or not key.get("auto_rotate"):
+                    continue
+                if _key_effective_status(key, now_dt) != "active":
+                    continue
+                interval = key.get("rotation_interval_days") or 30
+                due_raw = key.get("next_rotation_at") or key.get("created_at")
+                try:
+                    due_at = _parse_timestamp(str(due_raw)) + (
+                        timedelta(0)
+                        if key.get("next_rotation_at")
+                        else timedelta(days=int(interval))
+                    )
+                except ControlPlaneValidationError:
+                    due_at = now_dt
+                if due_at > now_dt:
+                    continue
+                secret = generate_key()
+                old_hash = key.get("key_hash")
+                self._apply_key_rotation(key, secret, now_dt, effective_grace)
+                self._audit(
+                    state,
+                    actor,
+                    "key.auto_rotate",
+                    "api_key",
+                    key_id,
+                    details={
+                        "grace_seconds": effective_grace,
+                        "grace_expires_at": _grace_expires_at(key, now_dt),
+                        "rotation_interval_days": interval,
+                        "previous_hash_id": (
+                            old_hash.split(":")[-1][:8] if isinstance(old_hash, str) else None
+                        ),
+                    },
+                )
+                result = _public_key(key, now_dt)
+                result["secret"] = secret
+                rotated.append(result)
+            # Opportunistically drop expired grace hashes from all key types.
+            self._prune_grace_hashes(state, now_dt)
+            return {"rotated": rotated, "count": len(rotated)}
+
+        return self._atomic(_mutate)
+
+    def cleanup_expired_grace_hashes(
+        self,
+        actor: AdminPrincipal | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_dt = now or _now()
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            removed = self._prune_grace_hashes(state, now_dt)
+            if actor is not None and removed:
+                self._audit(
+                    state,
+                    actor,
+                    "key.grace_cleanup",
+                    "api_key",
+                    "all",
+                    details={"removed": removed},
+                )
+            return {"removed": removed}
+
+        return self._atomic(_mutate)
+
+    def _prune_grace_hashes(self, state: dict[str, Any], now_dt: datetime) -> int:
+        removed = 0
+        for collection in ("keys", "admin_keys", "scim_tokens"):
+            for record in state.get(collection, {}).values():
+                if not isinstance(record, dict) or "previous_hashes" not in record:
+                    continue
+                before = len(record.get("previous_hashes") or [])
+                after = len(_prune_previous_hashes(record, now_dt))
+                removed += max(0, before - after)
+        return removed
 
     def key_transition(self, actor: AdminPrincipal, key_id: str, action: str) -> dict[str, Any]:
         if action not in {"enable", "disable", "revoke"}:
@@ -2371,6 +2736,7 @@ class ControlPlaneService:
                     return _public_key(key, now_dt)
                 key["status"] = "revoked"
                 key["revoked_at"] = now
+                key["previous_hashes"] = []
             key["updated_at"] = now
             self._audit(
                 state,
@@ -2435,14 +2801,15 @@ class ControlPlaneService:
                 "preset": preset,
                 "scopes": sorted(effective_scopes),
                 "workspace_id": workspace_id,
-                "key_hash": _hash_secret(secret),
-                "fingerprint": _fingerprint(secret),
+                "key_hash": self._secret_hash(secret),
+                "fingerprint": self._secret_fingerprint(secret),
                 "status": "active",
                 "expires_at": expiry,
                 "created_at": now,
                 "updated_at": now,
                 "created_by": actor.id,
                 "revoked_at": None,
+                "previous_hashes": [],
             }
             state["admin_keys"][record["id"]] = record
             self._audit(
@@ -2518,8 +2885,36 @@ class ControlPlaneService:
             raise ControlPlaneNotFoundError("admin key not found")
         return _public_admin_key(record, _now())
 
-    def rotate_admin_key(self, actor: AdminPrincipal, admin_key_id: str) -> dict[str, Any]:
+    def _apply_secret_rotation(
+        self,
+        record: dict[str, Any],
+        field: str,
+        secret: str,
+        now_dt: datetime,
+        grace_seconds: int,
+    ) -> None:
+        old_hash = record.get(field)
+        record[field] = self._secret_hash(secret)
+        record["fingerprint"] = self._secret_fingerprint(secret)
+        record["updated_at"] = _iso(now_dt)
+        record["rotated_at"] = _iso(now_dt)
+        if isinstance(old_hash, str) and old_hash:
+            if grace_seconds > 0:
+                _add_previous_hash(record, old_hash, now_dt, grace_seconds)
+            else:
+                record["previous_hashes"] = []
+        elif grace_seconds <= 0:
+            record["previous_hashes"] = []
+
+    def rotate_admin_key(
+        self,
+        actor: AdminPrincipal,
+        admin_key_id: str,
+        *,
+        grace_seconds: int | None = None,
+    ) -> dict[str, Any]:
         self.require_dashboard_session(actor, require_org_admin=True)
+        effective_grace = _resolve_grace_seconds(grace_seconds, self.settings)
 
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             record = state["admin_keys"].get(admin_key_id)
@@ -2528,13 +2923,24 @@ class ControlPlaneService:
             if _admin_key_effective_status(record, _now()) == "revoked":
                 raise ControlPlaneValidationError("revoked admin keys cannot be rotated")
             secret = generate_key(prefix="sk-admin-og")
-            now = self._now_iso()
-            record["key_hash"] = _hash_secret(secret)
-            record["fingerprint"] = _fingerprint(secret)
-            record["updated_at"] = now
-            record["rotated_at"] = now
-            self._audit(state, actor, "admin_key.rotate", "admin_key", admin_key_id)
-            result = _public_admin_key(record, _now())
+            now_dt = _now()
+            old_hash = record.get("key_hash")
+            self._apply_secret_rotation(record, "key_hash", secret, now_dt, effective_grace)
+            self._audit(
+                state,
+                actor,
+                "admin_key.rotate",
+                "admin_key",
+                admin_key_id,
+                details={
+                    "grace_seconds": effective_grace,
+                    "grace_expires_at": _grace_expires_at(record, now_dt),
+                    "previous_hash_id": (
+                        old_hash.split(":")[-1][:8] if isinstance(old_hash, str) else None
+                    ),
+                },
+            )
+            result = _public_admin_key(record, now_dt)
             result["secret"] = secret
             return result
 
@@ -2551,35 +2957,66 @@ class ControlPlaneService:
                 record["status"] = "revoked"
                 record["revoked_at"] = self._now_iso()
                 record["updated_at"] = self._now_iso()
+                record["previous_hashes"] = []
                 self._audit(state, actor, "admin_key.revoke", "admin_key", admin_key_id)
             return _public_admin_key(record, _now())
 
         return self._atomic(_mutate)
 
+    def authenticate_admin_token(self, token: str) -> AdminPrincipal | None:
+        candidates = self._secret_candidates(token)
+        return self._authenticate_admin_candidates(candidates, primary_hash=candidates[0])
+
     def authenticate_admin_key(self, key_hash: str) -> AdminPrincipal | None:
+        return self._authenticate_admin_candidates([key_hash], primary_hash=None)
+
+    def _authenticate_admin_candidates(
+        self,
+        candidates: list[str],
+        *,
+        primary_hash: str | None,
+    ) -> AdminPrincipal | None:
         now = _now()
         with _STATE_LOCK:
             state = self._load()
-            for record in state["admin_keys"].values():
-                if record.get("key_hash") != key_hash:
-                    continue
-                status = _admin_key_effective_status(record, now)
-                if status == "revoked":
-                    raise InvalidApiKeyError("invalid admin key")
-                if status == "expired":
-                    raise KeyExpiredError("admin key has expired")
-                if status == "disabled":
-                    raise KeyDisabledError("admin key is disabled")
-                return AdminPrincipal(
-                    kind="admin_key",
-                    id=str(record["id"]),
-                    label=str(record.get("name") or record["id"]),
-                    scopes=frozenset(str(scope) for scope in record.get("scopes") or []),
-                    session=False,
-                    workspace_id=record.get("workspace_id"),
-                    preset=record.get("preset"),
-                )
-        return None
+            record, matched, matched_grace = _match_record_hash(
+                state["admin_keys"].values(),
+                "key_hash",
+                candidates,
+                now,
+                include_grace=True,
+            )
+        if record is None:
+            return None
+        if (
+            primary_hash is not None
+            and not matched_grace
+            and matched is not None
+            and matched != primary_hash
+        ):
+            self._upgrade_stored_hash(
+                "admin_keys",
+                "key_hash",
+                str(record.get("id")),
+                str(record.get("key_hash") or ""),
+                primary_hash,
+            )
+        status = _admin_key_effective_status(record, now)
+        if status == "revoked":
+            raise InvalidApiKeyError("invalid admin key")
+        if status == "expired":
+            raise KeyExpiredError("admin key has expired")
+        if status == "disabled":
+            raise KeyDisabledError("admin key is disabled")
+        return AdminPrincipal(
+            kind="admin_key",
+            id=str(record["id"]),
+            label=str(record.get("name") or record["id"]),
+            scopes=frozenset(str(scope) for scope in record.get("scopes") or []),
+            session=False,
+            workspace_id=record.get("workspace_id"),
+            preset=record.get("preset"),
+        )
 
     def create_invite_session(
         self, *, user_id: str, invite_id: str, ttl_hours: int = 12
@@ -2599,7 +3036,7 @@ class ControlPlaneService:
             session = {
                 "id": _new_id("ses"),
                 "user_id": user_id,
-                "token_hash": _hash_secret(token),
+                "token_hash": self._secret_hash(token),
                 "created_at": now,
                 "expires_at": expires,
                 "revoked_at": None,
@@ -2704,7 +3141,7 @@ class ControlPlaneService:
             session = {
                 "id": _new_id("ses"),
                 "user_id": user["id"],
-                "token_hash": _hash_secret(token),
+                "token_hash": self._secret_hash(token),
                 "created_at": now,
                 "expires_at": expires,
                 "revoked_at": None,
@@ -2798,36 +3235,42 @@ class ControlPlaneService:
         return self._atomic(_mutate)
 
     def authenticate_session(self, token: str) -> AdminPrincipal | None:
-        token_hash = _hash_secret(token)
+        candidates = self._secret_candidates(token)
+        now = _now()
         with _STATE_LOCK:
             state = self._load()
-            record = None
-            for candidate in state["sessions"].values():
-                if candidate.get("token_hash") == token_hash:
-                    record = candidate
-                    break
-            if record is None:
-                return None
-            now = _now()
-            if record.get("revoked_at") is not None:
-                return None
-            if _parse_timestamp(str(record.get("expires_at"))) <= now:
-                return None
-            user = state["users"].get(record.get("user_id"))
-            if user is None or user.get("status") != "active":
-                return None
-            scopes, org_roles, _workspace_scopes = self.session_scopes(
-                state, str(record.get("user_id")), now=now
+            record, matched, _ = _match_record_hash(
+                state["sessions"].values(), "token_hash", candidates, now
             )
-            return AdminPrincipal(
-                kind="session",
-                id=str(record["id"]),
-                label=str(user.get("email") or record["id"]),
-                scopes=scopes,
-                session=True,
-                user_id=str(record.get("user_id")),
-                org_roles=org_roles,
+        if record is None:
+            return None
+        if record.get("revoked_at") is not None:
+            return None
+        if _parse_timestamp(str(record.get("expires_at"))) <= now:
+            return None
+        user = state["users"].get(record.get("user_id"))
+        if user is None or user.get("status") != "active":
+            return None
+        if matched is not None and matched != candidates[0]:
+            self._upgrade_stored_hash(
+                "sessions",
+                "token_hash",
+                str(record.get("id")),
+                str(record.get("token_hash") or ""),
+                candidates[0],
             )
+        scopes, org_roles, _workspace_scopes = self.session_scopes(
+            state, str(record.get("user_id")), now=now
+        )
+        return AdminPrincipal(
+            kind="session",
+            id=str(record["id"]),
+            label=str(user.get("email") or record["id"]),
+            scopes=scopes,
+            session=True,
+            user_id=str(record.get("user_id")),
+            org_roles=org_roles,
+        )
 
     # ── Device login (ADR-011 / issue #144) ─────────────────────────────
 
@@ -2887,7 +3330,7 @@ class ControlPlaneService:
                 )
             record = {
                 "id": _new_id("dev"),
-                "device_code_hash": _hash_secret(device_code),
+                "device_code_hash": self._secret_hash(device_code),
                 "user_code": user_code,
                 "client_name": client_name,
                 "preset": preset,
@@ -2999,8 +3442,8 @@ class ControlPlaneService:
                 "preset": chosen_preset,
                 "scopes": sorted(effective_scopes),
                 "workspace_id": record.get("workspace_id"),
-                "key_hash": _hash_secret(secret),
-                "fingerprint": _fingerprint(secret),
+                "key_hash": self._secret_hash(secret),
+                "fingerprint": self._secret_fingerprint(secret),
                 "status": "active",
                 "expires_at": _iso(now_dt + timedelta(days=DEVICE_ADMIN_KEY_TTL_DAYS)),
                 "created_at": now,
@@ -3008,6 +3451,7 @@ class ControlPlaneService:
                 "created_by": actor.id,
                 "devices": True,
                 "revoked_at": None,
+                "previous_hashes": [],
             }
             state["admin_keys"][key_record["id"]] = key_record
             record["status"] = "approved"
@@ -3048,7 +3492,7 @@ class ControlPlaneService:
 
     def poll_device_code(self, device_code: str) -> dict[str, Any]:
         device_code = _string(device_code, "device_code", max_length=512)
-        token_hash = _hash_secret(device_code)
+        candidates = self._secret_candidates(device_code)
         now_dt = _now()
 
         # Pending/denied/expired polls are read-only: they must not rewrite the
@@ -3087,13 +3531,16 @@ class ControlPlaneService:
             return public
 
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
-            record = None
-            for candidate in state["device_codes"].values():
-                if candidate.get("device_code_hash") == token_hash:
-                    record = candidate
-                    break
+            record, matched, _ = _match_record_hash(
+                state["device_codes"].values(),
+                "device_code_hash",
+                candidates,
+                now_dt,
+            )
             if record is None:
                 raise ControlPlaneNotFoundError("unknown device code")
+            if matched is not None and matched != candidates[0]:
+                record["device_code_hash"] = candidates[0]
             status = self._device_status(record, now_dt)
             if status == "expired":
                 record["status"] = "expired"
@@ -3475,7 +3922,7 @@ class ControlPlaneService:
                     requests_map.pop(key, None)
             requests_map[request_id] = {
                 "id": request_id,
-                "state_hash": _hash_secret(state_token),
+                "state_hash": self._secret_hash(state_token),
                 "nonce": nonce,
                 "code_verifier": verifier,
                 "redirect_uri": target_redirect,
@@ -3511,18 +3958,21 @@ class ControlPlaneService:
     def complete_sso_login(self, *, code: str, state: str) -> dict[str, Any]:
         code = _string(code, "code")
         state = _string(state, "state")
-        state_hash = _hash_secret(state)
+        candidates = self._secret_candidates(state)
         now_dt = _now()
         post_login_redirect = self._validated_post_login_redirect()
 
         def _consume(state_doc: dict[str, Any]) -> dict[str, Any]:
-            record = None
-            for candidate in state_doc.get("sso_auth_requests", {}).values():
-                if candidate.get("state_hash") == state_hash:
-                    record = candidate
-                    break
+            record, matched, _ = _match_record_hash(
+                state_doc.get("sso_auth_requests", {}).values(),
+                "state_hash",
+                candidates,
+                now_dt,
+            )
             if record is None or record.get("used_at") is not None:
                 raise ControlPlaneValidationError("invalid or already used SSO state")
+            if matched is not None and matched != candidates[0]:
+                record["state_hash"] = candidates[0]
             if _parse_timestamp(str(record.get("expires_at"))) <= now_dt:
                 raise ControlPlaneValidationError("SSO authorization request has expired")
             record["used_at"] = self._now_iso()
@@ -3723,7 +4173,7 @@ class ControlPlaneService:
             session = {
                 "id": _new_id("ses"),
                 "user_id": user["id"],
-                "token_hash": _hash_secret(session_token),
+                "token_hash": self._secret_hash(session_token),
                 "created_at": now,
                 "expires_at": expires,
                 "revoked_at": None,
@@ -3966,11 +4416,11 @@ class ControlPlaneService:
         now = self._now_iso()
 
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
-            record = {
+            record: dict[str, Any] = {
                 "id": _new_id("scimtok"),
                 "name": name,
-                "token_hash": _hash_secret(secret),
-                "fingerprint": _fingerprint(secret),
+                "token_hash": self._secret_hash(secret),
+                "fingerprint": self._secret_fingerprint(secret),
                 "status": "active",
                 "expires_at": expiry,
                 "created_at": now,
@@ -3978,6 +4428,7 @@ class ControlPlaneService:
                 "rotated_at": None,
                 "revoked_at": None,
                 "created_by": actor.id,
+                "previous_hashes": [],
             }
             state.setdefault("scim_tokens", {})[record["id"]] = record
             self._audit(
@@ -4018,8 +4469,15 @@ class ControlPlaneService:
         page, next_cursor = _paginate(items, cursor=cursor, limit=limit)
         return {"scim_tokens": page, "next_cursor": next_cursor}
 
-    def rotate_scim_token(self, actor: AdminPrincipal, token_id: str) -> dict[str, Any]:
+    def rotate_scim_token(
+        self,
+        actor: AdminPrincipal,
+        token_id: str,
+        *,
+        grace_seconds: int | None = None,
+    ) -> dict[str, Any]:
         self.require_dashboard_session(actor, require_org_admin=True)
+        effective_grace = _resolve_grace_seconds(grace_seconds, self.settings)
         prefix = self.settings.scim_token_prefix or "scim_"
         secret = f"{prefix}{secrets.token_urlsafe(32)}"
 
@@ -4029,13 +4487,24 @@ class ControlPlaneService:
                 raise ControlPlaneNotFoundError("SCIM token not found")
             if _scim_token_effective_status(record, _now()) == "revoked":
                 raise ControlPlaneValidationError("revoked SCIM tokens cannot be rotated")
-            now = self._now_iso()
-            record["token_hash"] = _hash_secret(secret)
-            record["fingerprint"] = _fingerprint(secret)
-            record["updated_at"] = now
-            record["rotated_at"] = now
-            self._audit(state, actor, "scim_token.rotate", "scim_token", token_id)
-            result = _public_scim_token(record, _now())
+            now_dt = _now()
+            old_hash = record.get("token_hash")
+            self._apply_secret_rotation(record, "token_hash", secret, now_dt, effective_grace)
+            self._audit(
+                state,
+                actor,
+                "scim_token.rotate",
+                "scim_token",
+                token_id,
+                details={
+                    "grace_seconds": effective_grace,
+                    "grace_expires_at": _grace_expires_at(record, now_dt),
+                    "previous_token_id": (
+                        old_hash.split(":")[-1][:8] if isinstance(old_hash, str) else None
+                    ),
+                },
+            )
+            result = _public_scim_token(record, now_dt)
             result["token"] = secret
             return result
 
@@ -4052,23 +4521,37 @@ class ControlPlaneService:
                 record["status"] = "revoked"
                 record["revoked_at"] = self._now_iso()
                 record["updated_at"] = self._now_iso()
+                record["previous_hashes"] = []
                 self._audit(state, actor, "scim_token.revoke", "scim_token", token_id)
             return _public_scim_token(record, _now())
 
         return self._atomic(_mutate)
 
     def authenticate_scim_token(self, token: str) -> dict[str, Any] | None:
-        token_hash = _hash_secret(token)
+        candidates = self._secret_candidates(token)
         now = _now()
         with _STATE_LOCK:
             state = self._load()
-            for record in state.get("scim_tokens", {}).values():
-                if record.get("token_hash") != token_hash:
-                    continue
-                if _scim_token_effective_status(record, now) != "active":
-                    return None
-                return _public_scim_token(record, now)
-        return None
+            record, matched, matched_grace = _match_record_hash(
+                state.get("scim_tokens", {}).values(),
+                "token_hash",
+                candidates,
+                now,
+                include_grace=True,
+            )
+        if record is None:
+            return None
+        if _scim_token_effective_status(record, now) != "active":
+            return None
+        if not matched_grace and matched is not None and matched != candidates[0]:
+            self._upgrade_stored_hash(
+                "scim_tokens",
+                "token_hash",
+                str(record.get("id")),
+                str(record.get("token_hash") or ""),
+                candidates[0],
+            )
+        return _public_scim_token(record, now)
 
     def _scim_actor(self, token: dict[str, Any]) -> AdminPrincipal:
         return AdminPrincipal(
@@ -4869,6 +5352,10 @@ def _public_key(key: dict[str, Any], now: datetime) -> dict[str, Any]:
         "rotated_at": key.get("rotated_at"),
         "revoked_at": key.get("revoked_at"),
         "created_by": key.get("created_by"),
+        "grace_expires_at": _grace_expires_at(key, now),
+        "auto_rotate": bool(key.get("auto_rotate", False)),
+        "rotation_interval_days": key.get("rotation_interval_days"),
+        "next_rotation_at": key.get("next_rotation_at"),
     }
 
 
@@ -4915,6 +5402,7 @@ def _public_admin_key(record: dict[str, Any], now: datetime) -> dict[str, Any]:
         "rotated_at": record.get("rotated_at"),
         "revoked_at": record.get("revoked_at"),
         "created_by": record.get("created_by"),
+        "grace_expires_at": _grace_expires_at(record, now),
     }
 
 
@@ -5078,6 +5566,7 @@ def _public_scim_token(record: dict[str, Any], now: datetime) -> dict[str, Any]:
         "rotated_at": record.get("rotated_at"),
         "revoked_at": record.get("revoked_at"),
         "created_by": record.get("created_by"),
+        "grace_expires_at": _grace_expires_at(record, now),
     }
 
 

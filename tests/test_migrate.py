@@ -34,3 +34,18 @@ def test_main_check_success(
     monkeypatch.setattr(migrate, "check", lambda _url: [])
     assert migrate.main(["check"]) == 0
     assert "schema check passed" in capsys.readouterr().out
+
+
+def test_reseal_credentials_command_runs_without_database_url(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(
+        migrate,
+        "reseal_credentials",
+        lambda force=False: {"resealed": 2, "total": 2, "remaining_legacy": 0, "force": force},
+    )
+    assert migrate.main(["reseal-credentials", "--force"]) == 0
+    output = capsys.readouterr().out
+    assert '"resealed": 2' in output
+    assert '"force": true' in output

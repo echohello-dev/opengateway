@@ -87,7 +87,11 @@ def test_scim_token_lifecycle_and_auth_boundary(client: TestClient) -> None:
     assert config.status_code == 200
     assert config.json()["patch"]["supported"] is True
 
-    rotated = client.post(f"/admin/v1/scim-tokens/{created['id']}/rotate", headers=session)
+    rotated = client.post(
+        f"/admin/v1/scim-tokens/{created['id']}/rotate",
+        headers=session,
+        json={"grace_seconds": 0},
+    )
     assert rotated.status_code == 200, rotated.text
     new_token = rotated.json()["scim_token"]["token"]
     assert new_token != token

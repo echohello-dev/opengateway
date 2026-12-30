@@ -71,6 +71,43 @@ class Settings(BaseSettings):
     # Auth
     root_key: str = Field(default="sk-root-change-me")
     require_auth: bool = Field(default=True)
+    # Versioned HMAC-SHA256 verifier pepper for API keys, admin keys, SCIM
+    # tokens and sessions. Falls back to ROOT_KEY when unset; set a dedicated
+    # value in production (see ADR-012 secret key set).
+    verifier_root: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("VERIFIER_ROOT", "API_KEY_PEPPER", "verifier_root"),
+    )
+    verifier_root_previous: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "VERIFIER_ROOT_PREVIOUS", "API_KEY_PEPPER_PREVIOUS", "verifier_root_previous"
+        ),
+    )
+    fingerprint_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("FINGERPRINT_KEY", "fingerprint_key"),
+    )
+    # Optional ISO-8601 deadline after which legacy truncated SHA-256 hashes
+    # are no longer accepted (unset keeps the upgrade window open).
+    key_hash_legacy_until: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("KEY_HASH_LEGACY_UNTIL", "key_hash_legacy_until"),
+    )
+    # Rotation overlap: the previous secret remains valid for this many
+    # seconds after rotation, bounded by key_rotation_max_grace_seconds.
+    key_rotation_grace_seconds: int = Field(
+        default=86400,
+        ge=0,
+        validation_alias=AliasChoices("KEY_ROTATION_GRACE_SECONDS", "key_rotation_grace_seconds"),
+    )
+    key_rotation_max_grace_seconds: int = Field(
+        default=7 * 86400,
+        ge=0,
+        validation_alias=AliasChoices(
+            "KEY_ROTATION_MAX_GRACE_SECONDS", "key_rotation_max_grace_seconds"
+        ),
+    )
     # Local-development escape hatch: allow the known default/weak ROOT_KEY
     # at startup. Never enable this on a reachable deployment.
     allow_insecure_dev_defaults: bool = Field(
@@ -258,6 +295,18 @@ class Settings(BaseSettings):
     # Provider credential store (ADR-012 / issue #137)
     credential_store_path: str = Field(default="provider-credentials.json")
     credential_kek_file: str | None = Field(default=None)
+    credential_kek_file_previous: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "CREDENTIAL_KEK_FILE_PREVIOUS", "credential_kek_file_previous"
+        ),
+    )
+    credential_kms_key_id_previous: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "CREDENTIAL_KMS_KEY_ID_PREVIOUS", "credential_kms_key_id_previous"
+        ),
+    )
     credential_kms_key_id: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
