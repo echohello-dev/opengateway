@@ -21,6 +21,7 @@ from opengateway.config import get_settings
 from opengateway.log_setup import configure_logging
 
 _GATEWAY_ENV_VARS = (
+    "LOCAL_SERVERS",
     "ROOT_KEY",
     "REQUIRE_AUTH",
     "OPENAI_API_KEY",

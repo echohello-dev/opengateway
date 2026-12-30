@@ -1,5 +1,7 @@
 # Configuration
 
+See [Self-host chat models](local-models.md) for `LOCAL_SERVERS`, model IDs and local fallback examples.
+
 Configure the gateway with environment variables or a `.env` file. The default Mojo server listens on `127.0.0.1:8080` with one worker. It reads `HOST` and `PORT` from the process environment, not from `.env`. The container image sets `HOST=0.0.0.0`. The worker count is fixed in [main.mojo](../opengateway/mojo/main.mojo).
 
 ## Environment variables
@@ -10,6 +12,7 @@ Configure the gateway with environment variables or a `.env` file. The default M
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
 | `HOSTED_PROVIDERS` | `{}` | JSON object with [hosted chat keys and endpoints](providers.md). |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Versioned API root for [Anthropic Messages](providers/anthropic.md). |
 | `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection URL for virtual key lookups and token usage recording. |
 | `REDIS_URL` | _(unset)_ | Redis connection URL for per-key request and token limits (RPM and TPM). |
@@ -93,7 +96,7 @@ A provider failure is 502 `upstream_error` with the message `upstream provider e
 | `upstream_rate_limited` | The provider answered 429. | Yes |
 | `upstream_timeout` | No reply within `DEFAULT_TIMEOUT`. | Yes |
 | `upstream_unavailable` | A 5xx, a refused or dropped connection. | Yes |
-| `upstream_invalid_response` | A non-streaming reply that was not JSON, or a stream that closed with no data. | Unknown |
+| `upstream_invalid_response` | A reply the gateway could not read, or a stream that closed with no data. | Unknown |
 | `upstream_error` | Any other provider failure. | Unknown |
 
 A stream that fails after its first frame has already answered 200, so it ends with one error event and then `[DONE]`:
@@ -141,16 +144,16 @@ ROUTES_JSON='[
 - `model`: exact match against the request body.
 - `primary` / `fallback`: short provider name (`openai`, `anthropic`) or full module path (`opengateway.providers.openai`).
 - Pricing fields are USD per 1k tokens. They drive the per-key `max_cost_usd` cap (below); if unset, the cap is not enforced.
-- `max_output_tokens`: ceiling used when the request omits `max_tokens`. Caps the worst-case completion cost.
+- `max_output_tokens`: output limit assumed when the request sends neither `max_tokens` nor `max_completion_tokens`. The Anthropic adapter also sends it upstream; other adapters do not.
 
-When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The Anthropic adapter posts that OpenAI-shaped body to `{base}/chat/completions`. `base` is `ANTHROPIC_BASE_URL` when set, otherwise `https://api.anthropic.com/v1`. It does not call the native Messages API. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge after auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
+When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The [Anthropic adapter](providers/anthropic.md) translates the request to native Messages at `{base}/messages`. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge after auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
 
 ## Per-key USD cost cap
 
 Set `max_cost_usd` on a virtual key (column added to the `virtual_keys` table). The bridge estimates the upstream cost of each request before calling the provider:
 
 ```
-estimate = prompt_chars / 4 × input_price + max_tokens × output_price
+estimate = prompt_chars / 4 × input_price + output_limit × output_price
 ```
 
 When `budget_used + estimate > max_cost_usd`, the request is rejected with `429 rate_limit_error` before any upstream call. Over-estimation is the right bias for a cap. The cap is independent from the token-denominated `max_budget` field (ADR-003 §166), so set both, set either, or set neither. The FastAPI dev server uses the same per-request estimate as the Mojo bridge and returns 429 before it resolves a provider, including when `stream` is true.
@@ -167,7 +170,7 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 
 `tpm_limit` on a virtual key is a tokens-per-minute cap. The bridge checks it after the per-key RPM limit and before any provider call. A denial is HTTP 429 and the message includes `rate limit` and `tpm`. The check is a no-op when the key has no `tpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request.
 
-The reservation is an upper bound, the same bias as the cost cap. Prompt tokens are the JSON length of `messages` divided by 4, and at least 1. Completion tokens are the request `max_tokens`, otherwise the route's `max_output_tokens`, otherwise 4096. An admission adds that estimate to a weighted sliding window. A denial adds nothing. Actual `usage` is not added on top, so the window can sit above the real spend. The buckets are separate from the RPM buckets. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `tpm_limit`.
+The reservation is an upper bound, the same bias as the cost cap. Prompt tokens are the JSON length of `messages` divided by 4, and at least 1. Completion tokens are the larger of the request's `max_tokens` and `max_completion_tokens`, otherwise the route's `max_output_tokens`, otherwise 4096. The cost cap counts them the same way. An admission adds that estimate to a weighted sliding window. A denial adds nothing. Actual `usage` is not added on top, so the window can sit above the real spend. The buckets are separate from the RPM buckets. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `tpm_limit`.
 
 ## Provider fallback
 

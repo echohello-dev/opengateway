@@ -156,11 +156,12 @@ Use `POST /v1/chat/completions` for both OpenAI and Anthropic. By default, a `gp
 | Provider | Status | Routing prefixes | Key env var |
 |---|---|---|---|
 | **OpenAI** | shipped | `gpt-*`, `openai/*` | `OPENAI_API_KEY` |
-| **Anthropic** | shipped (OpenAI-compatible chat completions) | `claude-*`, `anthropic/*` | `ANTHROPIC_API_KEY` |
+| **Anthropic** | shipped ([native Messages](docs/providers/anthropic.md)) | `claude-*`, `anthropic/*` | `ANTHROPIC_API_KEY` |
 | **AWS Bedrock** | routed, adapter pending | `bedrock/*`, `amazon.*` | _(AWS credentials)_ |
 | **Azure OpenAI** | planned | `azure/*` | `AZURE_OPENAI_API_KEY` |
 | **Google Vertex** | planned | `vertex/*` | _(GCP credentials)_ |
-| **vLLM / local** | planned | `local/*` | _(none)_ |
+| **LM Studio, vLLM, llama.cpp, LocalAI, SGLang** | shipped ([self-hosted](docs/local-models.md)) | `ROUTES_JSON` only | `LOCAL_SERVERS` (key optional) |
+| **Hosted OpenAI-compatible** | shipped ([catalogue](docs/providers.md)) | `ROUTES_JSON` only | `HOSTED_PROVIDERS` |
 
 [Adding a provider](docs/architecture.md#adding-a-provider) takes three steps: implement `BaseProvider`, add a routing rule, configure the key.
 
@@ -227,7 +228,7 @@ make mojo-test      # Mojo router tests (requires pixi)
 
 ## Project Status
 
-OpenGateway is alpha (0.x). The core proxy works end-to-end with the OpenAI provider. The Anthropic adapter uses Anthropic's OpenAI-compatible chat completions endpoint. The Bedrock adapter is routed but not yet implemented. Expect breaking changes before 1.0. Watch [releases](https://github.com/echohello-dev/opengateway/releases) for tagged versions, and check the [open issues](https://github.com/echohello-dev/opengateway/issues) for the current picture.
+OpenGateway is alpha (0.x). The core proxy works end-to-end with the OpenAI provider. The Anthropic adapter translates Chat Completions to Anthropic Messages. The Bedrock adapter is routed but not yet implemented. Expect breaking changes before 1.0. Watch [releases](https://github.com/echohello-dev/opengateway/releases) for tagged versions, and check the [open issues](https://github.com/echohello-dev/opengateway/issues) for the current picture.
 
 ---
 

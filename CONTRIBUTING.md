@@ -91,7 +91,7 @@ opengateway/
 │   ├── providers/           # Provider adapters (called by the bridge)
 │   │   ├── base.py
 │   │   ├── openai.py
-│   │   └── anthropic.py     # stub, falls back from OpenAI when configured
+│   │   └── anthropic.py     # native Anthropic Messages adapter
 │   ├── mojo/                # Mojo server on flare, default deployment
 │   │   ├── main.mojo        # flare HTTP server + middleware stack
 │   │   ├── router.mojo      # Model to provider module routing
