@@ -48,6 +48,8 @@ class Upstream:
             raise httpx.ConnectError("refused", request=request)
         if mode == "garbage":
             return httpx.Response(200, text="<html>not json</html>")
+        if mode in ("empty", "done-only"):
+            return httpx.Response(200, text="" if mode == "empty" else "data: [DONE]\n\n")
         if mode == "midstream":
             return httpx.Response(200, stream=_Broken())
         if streaming:
@@ -210,3 +212,18 @@ def test_success_is_unchanged(
     assert status == 200, text
     assert "ok" in text and "error" not in text
     assert upstream.hosts == [PRIMARY_HOST]
+
+
+@PATHS
+@pytest.mark.parametrize("mode", ["empty", "done-only"])
+@pytest.mark.parametrize("on", ["primary", "fallback"])
+def test_stream_with_no_data_is_an_invalid_response(
+    on: str, mode: str, send: Any, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route(monkeypatch, "groq" if on == "fallback" else None)
+    upstream.modes = (
+        {PRIMARY_HOST: mode} if on == "primary" else {PRIMARY_HOST: 500, FALLBACK_HOST: mode}
+    )
+    status, text = send(True)
+    assert status == 502, text
+    assert json.loads(text)["error"]["code"] == "upstream_invalid_response"
