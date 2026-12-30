@@ -473,4 +473,9 @@ def serve(
 
 
 def main() raises:
-    serve(host="127.0.0.1", port=8080, num_workers=1)
+    var host = getenv("HOST")
+    if host.byte_length() == 0:
+        host = String("127.0.0.1")
+    var port = _env_int("PORT", 8080)
+    var workers = _env_int("WORKERS", 1)
+    serve(host=host, port=port, num_workers=workers)

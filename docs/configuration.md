@@ -12,9 +12,9 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
 | `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
-| `HOST` | `0.0.0.0` | Bind address. |
-| `PORT` | `8080` | Bind port. |
-| `WORKERS` | `1` | uvicorn workers (Python only). |
+| `HOST` | `127.0.0.1` (Mojo) / `0.0.0.0` (FastAPI) | Bind address. The Mojo binary/container default is loopback-only; the container image sets `HOST=0.0.0.0` and the Helm chart sets `gateway.host=0.0.0.0` inside the pod. |
+| `PORT` | `8080` | Bind port (both servers). |
+| `WORKERS` | `1` | Worker count (Mojo reactor workers; uvicorn workers on FastAPI). |
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |

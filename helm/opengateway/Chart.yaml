@@ -1,0 +1,20 @@
+apiVersion: v2
+name: opengateway
+description: OpenGateway — hardened, multi-replica OpenAI-compatible AI gateway
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+keywords:
+  - ai
+  - gateway
+  - llm
+  - openai
+home: https://github.com/echohello-dev/opengateway
+sources:
+  - https://github.com/echohello-dev/opengateway
+maintainers:
+  - name: OpenGateway maintainers
+    url: https://github.com/echohello-dev/opengateway
+annotations:
+  adr: "ADR-012 production deployment and secret custody"
