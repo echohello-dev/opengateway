@@ -162,7 +162,7 @@ class CredentialService:
             raise CredentialConfigurationError(
                 "configure CREDENTIAL_KEK_FILE or CREDENTIAL_KMS_KEY_ID to read stored credentials"
             )
-        plaintext = decrypt_credential(wrapper, record.envelope)
+        plaintext = decrypt_credential(wrapper, record.envelope, credential_name=record.name)
         try:
             payload = json.loads(plaintext)
         except json.JSONDecodeError as exc:
@@ -293,7 +293,7 @@ class CredentialService:
             {"value": value, "companion": cleaned_companion},
             sort_keys=True,
         )
-        envelope = encrypt_credential(wrapper, payload)
+        envelope = encrypt_credential(wrapper, payload, credential_name=validated_name)
         existing = self.store.get_record(validated_name)
         now = _now_iso()
         record = StoredCredentialRecord(

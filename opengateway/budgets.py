@@ -619,7 +619,114 @@ _SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS governance_delivery_alert ON governance_alert_deliveries(alert_id)",
+    """
+    CREATE TABLE IF NOT EXISTS governance_alert_claims (
+        claim_key TEXT PRIMARY KEY,
+        alert_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS governance_delivery_claims (
+        delivery_id TEXT PRIMARY KEY,
+        token TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    )
+    """,
 ]
+
+
+_ENCRYPTED_SECRETS_KEY = "__og_encrypted_secrets__"
+_SECRET_CHANNEL_KEYS = frozenset(
+    {
+        "webhook_url",
+        "bot_token",
+        "token",
+        "password",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "smtp_password",
+    }
+)
+_SECRET_CHANNEL_MARKERS = ("secret", "token", "password", "webhook", "api_key", "apikey")
+
+
+def _is_secret_channel_key(key: str) -> bool:
+    lowered = str(key).lower()
+    if key in _SECRET_CHANNEL_KEYS or lowered in _SECRET_CHANNEL_KEYS:
+        return True
+    return any(marker in lowered for marker in _SECRET_CHANNEL_MARKERS)
+
+
+def _alert_secret_wrapper() -> Any:
+    from opengateway.config import get_settings
+    from opengateway.credentials.crypto import DerivedKekWrapper, get_key_wrapper
+
+    settings = get_settings()
+    wrapper = get_key_wrapper(
+        kek_file=settings.credential_kek_file,
+        kms_key_id=settings.credential_kms_key_id,
+        kms_region=settings.credential_kms_region,
+    )
+    if wrapper is not None:
+        return wrapper
+    return DerivedKekWrapper(settings.root_key, label="alert-channels")
+
+
+def _protect_channel_config(channel_id: str, config: dict[str, Any]) -> dict[str, Any]:
+    from opengateway.credentials.crypto import encrypt_credential
+
+    if not isinstance(config, dict):
+        return {}
+    if _ENCRYPTED_SECRETS_KEY in config:
+        return dict(config)
+    plain: dict[str, Any] = {}
+    secrets_out: dict[str, Any] = {}
+    wrapper: Any | None = None
+    for key, value in config.items():
+        if _is_secret_channel_key(str(key)):
+            if wrapper is None:
+                wrapper = _alert_secret_wrapper()
+            encoded = json.dumps(value, sort_keys=True)
+            secrets_out[str(key)] = encrypt_credential(
+                wrapper,
+                encoded,
+                credential_name=f"alert-channel:{channel_id}:{key}",
+            )
+        else:
+            plain[key] = value
+    if secrets_out:
+        plain[_ENCRYPTED_SECRETS_KEY] = {"v": 1, "items": secrets_out}
+    return plain
+
+
+def _unprotect_channel_config(channel_id: str, config: Any) -> dict[str, Any]:
+    from opengateway.credentials.crypto import CredentialCryptoError, decrypt_credential
+
+    if not isinstance(config, dict):
+        return {}
+    marker = config.get(_ENCRYPTED_SECRETS_KEY)
+    if marker is None:
+        return dict(config)
+    if not isinstance(marker, dict) or not isinstance(marker.get("items"), dict):
+        raise CredentialCryptoError("malformed encrypted alert channel secrets")
+    result = {key: value for key, value in config.items() if key != _ENCRYPTED_SECRETS_KEY}
+    wrapper = _alert_secret_wrapper()
+    for key, envelope in marker["items"].items():
+        if not isinstance(envelope, dict):
+            raise CredentialCryptoError("malformed encrypted alert channel secret")
+        plaintext = decrypt_credential(
+            wrapper,
+            envelope,
+            credential_name=f"alert-channel:{channel_id}:{key}",
+        )
+        try:
+            result[str(key)] = json.loads(plaintext)
+        except json.JSONDecodeError as exc:
+            raise CredentialCryptoError("corrupt encrypted alert channel secret") from exc
+    return result
 
 
 def _decode_json(value: Any, fallback: Any) -> Any:
@@ -704,11 +811,12 @@ def _row_to_alert(row: Any) -> dict[str, Any]:
 
 
 def _row_to_channel(row: Any) -> dict[str, Any]:
+    channel_id = str(row["id"])
     return {
-        "id": str(row["id"]),
+        "id": channel_id,
         "name": str(row["name"]),
         "kind": str(row["kind"]),
-        "config": _decode_json(row["config"], {}),
+        "config": _unprotect_channel_config(channel_id, _decode_json(row["config"], {})),
         "recipient_role": str(row["recipient_role"]),
         "workspace_id": row["workspace_id"],
         "org_id": row["org_id"],
@@ -760,7 +868,7 @@ class GovernanceStore(Protocol):
     def reprice_spend(
         self, model: str, input_price_per_1k: float, output_price_per_1k: float
     ) -> int: ...
-    def insert_alert(self, alert: dict[str, Any]) -> None: ...
+    def insert_alert(self, alert: dict[str, Any]) -> bool: ...
     def list_alerts(
         self,
         *,
@@ -786,6 +894,11 @@ class GovernanceStore(Protocol):
     ) -> list[dict[str, Any]]: ...
     def get_delivery(self, delivery_id: str) -> dict[str, Any] | None: ...
     def delete_deliveries_before(self, cutoff_iso: str) -> int: ...
+    def claim_alert(self, claim_key: str, alert_id: str, created_at: str) -> bool: ...
+    def claim_delivery(
+        self, delivery_id: str, token: str, now_iso: str, expires_at: str
+    ) -> bool: ...
+    def release_delivery_claim(self, delivery_id: str, token: str) -> None: ...
 
 
 def _translate_placeholders(sql: str) -> str:
@@ -969,8 +1082,8 @@ class _SQLGovernanceStore:
             updated += 1
         return updated
 
-    def insert_alert(self, alert: dict[str, Any]) -> None:
-        self._execute(
+    def insert_alert(self, alert: dict[str, Any]) -> bool:
+        inserted = self._execute(
             """
             INSERT INTO governance_alerts (
                 id, budget_id, scope, target, window, period_key, window_start,
@@ -978,6 +1091,7 @@ class _SQLGovernanceStore:
                 spent_usd, message, key_id, person_id, model, workspace_id,
                 org_id, groups, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
             """,
             (
                 alert["id"],
@@ -1002,6 +1116,38 @@ class _SQLGovernanceStore:
                 _encode_json(alert.get("groups", [])),
                 alert["created_at"],
             ),
+        )
+        return inserted > 0
+
+    def claim_alert(self, claim_key: str, alert_id: str, created_at: str) -> bool:
+        inserted = self._execute(
+            """
+            INSERT INTO governance_alert_claims (claim_key, alert_id, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(claim_key) DO NOTHING
+            """,
+            (claim_key, alert_id, created_at),
+        )
+        return inserted > 0
+
+    def claim_delivery(self, delivery_id: str, token: str, now_iso: str, expires_at: str) -> bool:
+        claimed = self._execute(
+            """
+            INSERT INTO governance_delivery_claims (delivery_id, token, expires_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(delivery_id) DO UPDATE SET
+                token = excluded.token,
+                expires_at = excluded.expires_at
+            WHERE governance_delivery_claims.expires_at <= ?
+            """,
+            (delivery_id, token, expires_at, now_iso),
+        )
+        return claimed > 0
+
+    def release_delivery_claim(self, delivery_id: str, token: str) -> None:
+        self._execute(
+            "DELETE FROM governance_delivery_claims WHERE delivery_id = ? AND token = ?",
+            (delivery_id, token),
         )
 
     def list_alerts(
@@ -1081,7 +1227,9 @@ class _SQLGovernanceStore:
                 channel["id"],
                 channel["name"],
                 channel["kind"],
-                _encode_json(channel.get("config", {})),
+                _encode_json(
+                    _protect_channel_config(str(channel["id"]), dict(channel.get("config") or {}))
+                ),
                 channel.get("recipient_role", "admin"),
                 channel.get("workspace_id"),
                 channel.get("org_id"),
@@ -1186,15 +1334,23 @@ class SQLiteGovernanceStore(_SQLGovernanceStore):
     def __init__(self, path: str) -> None:
         self._lock = threading.RLock()
         if path != ":memory:":
-            parent = os.path.dirname(os.path.abspath(path))
+            abs_path = os.path.abspath(path)
+            parent = os.path.dirname(abs_path)
             if parent:
-                os.makedirs(parent, exist_ok=True)
+                existed = os.path.isdir(parent)
+                os.makedirs(parent, exist_ok=True, mode=0o700)
+                if not existed:
+                    with contextlib.suppress(OSError):
+                        os.chmod(parent, 0o700)
         self._conn = sqlite3.connect(
             path,
             check_same_thread=False,
             timeout=10.0,
             isolation_level=None,
         )
+        if path != ":memory:":
+            with contextlib.suppress(OSError):
+                os.chmod(os.path.abspath(path), 0o600)
         self._conn.row_factory = sqlite3.Row
         self.ensure_schema()
 

@@ -42,9 +42,10 @@ def _locked_store_file(path: Path, *, exclusive: bool = True) -> Iterator[None]:
     """Serialise store access across threads and processes via an advisory lock."""
     lock = _process_lock_for(path)
     with lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = path.with_name(f".{path.name}.lock")
-        with open(lock_path, "a+", encoding="utf-8") as handle:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a+", encoding="utf-8") as handle:
             if fcntl is not None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
             try:
@@ -128,12 +129,16 @@ class EncryptedFileCredentialStore:
         records = payload.get("credentials", {})
         if not isinstance(records, dict):
             raise CredentialStoreError("credential store credentials must be an object")
-        return {
-            str(name): StoredCredentialRecord.from_dict(record) for name, record in records.items()
-        }
+        result: dict[str, StoredCredentialRecord] = {}
+        for name, record in records.items():
+            parsed = StoredCredentialRecord.from_dict(record)
+            if parsed.name != str(name):
+                raise CredentialStoreError("credential store record name does not match its key")
+            result[str(name)] = parsed
+        return result
 
     def _write_all(self, records: dict[str, StoredCredentialRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         payload = {
             "version": 1,
             "credentials": {name: records[name].to_dict() for name in sorted(records)},

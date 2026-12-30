@@ -551,6 +551,7 @@ def test_slack_test_send_and_failed_delivery_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ROOT_KEY", ROOT_KEY)
+    monkeypatch.setenv("ALERT_ALLOW_PRIVATE_WEBHOOKS", "1")
     monkeypatch.setenv("ALERT_DELIVERY_BACKOFF_SECONDS", "5")
     get_settings.cache_clear()
     with _SlackStub(fail_count=1) as stub:
@@ -620,6 +621,7 @@ def test_slack_test_send_and_failed_delivery_retry(
 def test_failed_delivery_retries_are_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ALERT_ALLOW_PRIVATE_WEBHOOKS", "1")
     monkeypatch.setenv("ALERT_DELIVERY_MAX_ATTEMPTS", "2")
     monkeypatch.setenv("ALERT_DELIVERY_BACKOFF_SECONDS", "1")
     monkeypatch.setenv("ALERT_TEST_SEND_COOLDOWN_SECONDS", "0")
@@ -699,6 +701,7 @@ def test_channel_secrets_are_never_returned(monkeypatch: pytest.MonkeyPatch) -> 
 def test_per_recipient_visibility_filtering_and_redaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ALERT_ALLOW_PRIVATE_WEBHOOKS", "1")
     get_settings.cache_clear()
     with _SlackStub() as stub:
         channel_admin = create_channel(
@@ -767,6 +770,7 @@ def test_max_delivery_connection_cap(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_test_send_direct_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALERT_ALLOW_PRIVATE_WEBHOOKS", "1")
     monkeypatch.setenv("ALERT_TEST_SEND_COOLDOWN_SECONDS", "10")
     get_settings.cache_clear()
     with _SlackStub() as stub:

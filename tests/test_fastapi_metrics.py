@@ -190,7 +190,7 @@ def test_in_flight_and_server_error() -> None:
     assert in_flight() == 0.0
 
 
-_ROOT_KEY = "sk-root-change-me"
+_ROOT_KEY = "sk-root-test-secure-key-1234"
 _ROOT = {"Authorization": f"Bearer {_ROOT_KEY}"}
 _CHAT = {"model": "local-writer", "messages": [{"role": "user", "content": "hi"}]}
 _USAGE_12 = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}

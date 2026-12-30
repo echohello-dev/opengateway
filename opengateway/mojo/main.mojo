@@ -534,6 +534,10 @@ def serve(
             "pin once the reactor integration lands upstream."
         )
 
+    # Refuse to bind with the known default/weak ROOT_KEY unless the
+    # operator explicitly opted into insecure local-development defaults.
+    _import_bridge().validate_startup_config()
+
     var router = Router()
     router.get("/health", health)
     router.post("/v1/chat/completions", chat_completions)
