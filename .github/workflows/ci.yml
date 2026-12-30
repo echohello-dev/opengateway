@@ -50,7 +50,6 @@ jobs:
   mojo:
     name: Mojo (Ubuntu)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
@@ -85,36 +84,35 @@ jobs:
             ${{ runner.os }}-mojo-cache-
 
       - name: Install dependencies
-        run: pixi install
+        run: pixi install -e mojo
 
       - name: Format check (mojo)
-        working-directory: opengateway/mojo
-        continue-on-error: true
         run: |
-          # Best-effort: the Mojo CLI format flags churn between nightly
-          # builds. We try the new --check flag first, then fall back to
-          # in-place format + diff. Either way, we don't block on
-          # this; the mojo test step below is the real check.
+          # Best-effort formatter check: the Mojo CLI format flags churn
+          # between nightly builds, so try --check then fall back to
+          # in-place format + diff. Build and tests below are blocking.
           if pixi run -e mojo mojo format --help 2>&1 | grep -q -- '--check'; then
-            pixi run -e mojo mojo format --check . || true
+            pixi run -e mojo mojo format --check opengateway/mojo/
           else
             SNAP=$(mktemp -d)
-            cp -R . "$SNAP/before"
-            pixi run -e mojo mojo format . >/dev/null 2>&1 || true
-            if ! diff -r "$SNAP/before" . >/dev/null 2>&1; then
-              echo "::warning::Mojo formatting diff (informational only):"
-              diff -r "$SNAP/before" . | head -50 || true
+            cp -R opengateway/mojo "$SNAP/before"
+            pixi run -e mojo mojo format opengateway/mojo/ >/dev/null 2>&1 || true
+            if ! diff -r "$SNAP/before" opengateway/mojo >/dev/null 2>&1; then
+              echo "::error::Mojo formatting diff; run 'pixi run -e mojo mojo format opengateway/mojo/'."
+              diff -r "$SNAP/before" opengateway/mojo | head -50 || true
+              exit 1
             fi
             rm -rf "$SNAP"
           fi
 
-      - name: Build (compile only)
-        working-directory: opengateway/mojo
-        run: pixi run -e mojo mojo build main.mojo 2>&1 | tail -30 || true
+      - name: Test (Mojo route/dispatch unit tests)
+        run: pixi run -e mojo bash scripts/mojo-test.sh
 
-      - name: Test
-        working-directory: opengateway/mojo
-        run: pixi run -e mojo mojo run test_router.mojo 2>&1 | tail -30 || true
+      - name: Build static binary
+        run: |
+          mkdir -p dist-mojo
+          pixi run -e mojo mojo build -I . opengateway/mojo/main.mojo \
+            -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo
 
   helm:
     name: Helm chart and ops scripts
@@ -185,11 +183,8 @@ jobs:
           cargo test
 
   # Convergence job — the single required status check on the main
-  # branch. Waits for the full Python matrix and treats Mojo as
-  # informational (its steps use ``continue-on-error: true`` since the
-  # Mojo toolchain is nightly-quality). PR branch protection rules
-  # (see repository ruleset) key off this job's name so reviewers see
-  # one green tick rather than nine.
+  # branch. Waits for the full Python matrix, Mojo build/tests, Helm
+  # and SDK jobs; any failure blocks the check.
   ci:
     name: CI
     runs-on: ubuntu-latest
@@ -223,14 +218,11 @@ jobs:
             exit 1
           fi
 
-      - name: Mojo result (informational)
+      - name: Mojo result
         run: |
           result="${{ needs.mojo.result }}"
           echo "Mojo job result: $result"
-          # Mojo is nightly-quality: failures are warnings, not
-          # blockers. The status check stays green so the ruleset
-          # passes; reviewers see Mojo's individual job status on the
-          # PR for the real signal.
-          if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
-            echo "::warning::Mojo job did not succeed (result=$result); continuing because Mojo is informational."
+          if [ "$result" != "success" ]; then
+            echo "::error::Mojo build/test did not succeed (result=$result)."
+            exit 1
           fi

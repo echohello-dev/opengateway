@@ -23,7 +23,7 @@ from typing import Any, Protocol, TypeVar
 from opengateway.async_utils import run_sync
 from opengateway.config import Settings, get_settings
 from opengateway.control_plane.errors import ControlPlaneStoreError
-from opengateway.secure_storage import secure_sqlite_connection, secure_sqlite_path
+from opengateway.secure_storage import secure_sqlite_connection
 
 DEFAULT_CONTROL_PLANE_DB_PATH = ".opengateway/control-plane.sqlite3"
 STATE_VERSION = 1
@@ -141,8 +141,9 @@ class SQLiteControlPlaneStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
-        if str(path) != ":memory:":
-            secure_sqlite_path(self.path)
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
+        prepare_private_sqlite_path(str(path))
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:

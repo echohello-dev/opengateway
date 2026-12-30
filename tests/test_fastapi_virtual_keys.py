@@ -21,7 +21,7 @@ from opengateway.config import get_settings
 from opengateway.main import app
 from opengateway.mojo_bridge.auth import _hash_key
 
-ROOT_KEY = "sk-root-change-me"
+ROOT_KEY = "sk-root-test-secure-key-1234"
 TENANT_KEY = "sk-og-tenant"
 ROOT = {"Authorization": f"Bearer {ROOT_KEY}"}
 TENANT = {"Authorization": f"Bearer {TENANT_KEY}"}
@@ -592,7 +592,7 @@ def test_fastapi_stream_records_usage_from_usage_chunk(monkeypatch: pytest.Monke
     assert store.recorded == [("vk_test", 7)]
 
 
-def test_fastapi_stream_without_usage_chunk_records_nothing(
+def test_fastapi_stream_without_usage_chunk_records_estimated_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tests.test_mojo_bridge import _register_fake_provider
@@ -605,7 +605,9 @@ def test_fastapi_stream_without_usage_chunk_records_nothing(
 
     assert response.status_code == 200
     assert "data: [DONE]" in response.text
-    assert store.recorded == []
+    assert len(store.recorded) == 1
+    assert store.recorded[0][0] == "vk_test"
+    assert store.recorded[0][1] > 0
 
 
 def test_fastapi_stream_records_usage_seen_before_mid_stream_error(
@@ -680,10 +682,10 @@ def test_fastapi_stream_failure_before_first_frame_records_nothing(
     assert store.recorded == []
 
 
-async def test_fastapi_stream_client_disconnect_does_not_record(
+async def test_fastapi_stream_client_disconnect_still_records_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Closing the relay before it finishes must not bill the key."""
+    """Closing the relay before it finishes still settles observed usage."""
     import threading
 
     from opengateway.main import _relay_chat_stream
@@ -719,4 +721,4 @@ async def test_fastapi_stream_client_disconnect_does_not_record(
     assert frame.startswith("data:")
     await relay.aclose()
 
-    assert recorded == []
+    assert recorded == [("vk_test", 9)]

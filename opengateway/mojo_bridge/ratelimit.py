@@ -1,9 +1,11 @@
 """Distributed rate limiting for the Mojo bridge.
 
-Per-virtual-key fixed-window RPM enforcement backed by Redis. The
-Mojo-side ``RateLimit`` middleware (ADR-003 follow-up 3) is a coarse
-process-level admission gate; this limiter is the per-key counterpart:
-it enforces the ``rpm_limit`` on each virtual key's ``AuthResult``.
+Per-virtual-key weighted sliding-window RPM and TPM enforcement backed by
+Redis. The Mojo-side ``RateLimit`` middleware (ADR-003 follow-up 3) is a
+coarse process-level admission gate; this limiter is the per-key
+counterpart: it enforces ``rpm_limit`` and ``tpm_limit`` on each virtual
+key's ``AuthResult``. TPM admission charges a conservative estimate of
+prompt tokens plus requested maximum output tokens.
 
 Design notes:
 
@@ -27,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 logger = logging.getLogger("opengateway.mojo_bridge.ratelimit")
 
@@ -42,9 +44,13 @@ class RateLimiter(Protocol):
         """Return True if the request may proceed under ``rpm_limit``."""
         ...
 
+    def allow_tokens(self, key_id: str, tpm_limit: int, tokens: int) -> bool:
+        """Return True if ``tokens`` fit under ``tpm_limit`` this minute."""
+        ...
+
 
 class RedisRateLimiter:
-    """Weighted sliding-window per-key RPM via Redis."""
+    """Weighted sliding-window per-key RPM and TPM via Redis."""
 
     def __init__(self, redis_url: str) -> None:
         self._redis_url = redis_url
@@ -56,28 +62,66 @@ class RedisRateLimiter:
             logger.warning("redis rate-limit check failed; admitting request", exc_info=True)
             return True
 
+    def allow_tokens(self, key_id: str, tpm_limit: int, tokens: int) -> bool:
+        if tokens <= 0:
+            return True
+        try:
+            return asyncio.run(self._allow_tokens(key_id, tpm_limit, tokens))
+        except Exception:
+            logger.warning("redis tpm check failed; admitting request", exc_info=True)
+            return True
+
     async def _allow(self, key_id: str, rpm_limit: int) -> bool:
         import redis.asyncio as redis
 
         client = redis.from_url(self._redis_url)
         try:
-            now = time.time()
-            window = int(now // 60)
-            elapsed_fraction = (now % 60) / 60.0
-
-            curr_bucket = f"opengateway:ratelimit:{key_id}:{window}"
-            prev_bucket = f"opengateway:ratelimit:{key_id}:{window - 1}"
-
-            prev_raw = await client.get(prev_bucket)
-            prev_count = int(prev_raw) if prev_raw else 0
-            curr_count = await client.incr(curr_bucket)
-            if curr_count == 1:
-                await client.expire(curr_bucket, 120)
-
-            estimated = prev_count * (1.0 - elapsed_fraction) + curr_count
-            return bool(estimated <= rpm_limit)
+            return await _weighted_allow(
+                client,
+                prefix="opengateway:ratelimit",
+                key_id=key_id,
+                limit=rpm_limit,
+                amount=1,
+            )
         finally:
             await client.aclose()
+
+    async def _allow_tokens(self, key_id: str, tpm_limit: int, tokens: int) -> bool:
+        import redis.asyncio as redis
+
+        client = redis.from_url(self._redis_url)
+        try:
+            return await _weighted_allow(
+                client,
+                prefix="opengateway:tpm",
+                key_id=key_id,
+                limit=tpm_limit,
+                amount=int(tokens),
+            )
+        finally:
+            await client.aclose()
+
+
+async def _weighted_allow(
+    client: Any,
+    *,
+    prefix: str,
+    key_id: str,
+    limit: int,
+    amount: int,
+) -> bool:
+    now = time.time()
+    window = int(now // 60)
+    elapsed_fraction = (now % 60) / 60.0
+    curr_bucket = f"{prefix}:{key_id}:{window}"
+    prev_bucket = f"{prefix}:{key_id}:{window - 1}"
+    prev_raw = await client.get(prev_bucket)
+    prev_count = int(prev_raw) if prev_raw else 0
+    curr_count = await client.incrby(curr_bucket, amount)
+    if curr_count == amount:
+        await client.expire(curr_bucket, 120)
+    estimated = prev_count * (1.0 - elapsed_fraction) + curr_count
+    return bool(estimated <= limit)
 
 
 def get_limiter() -> RateLimiter | None:

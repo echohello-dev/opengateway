@@ -117,9 +117,30 @@ use `KEK_MODE=kms` so no file is read.
 Check that the right backup directory was restored (`backup.json`
 records release/image) and that `verify.json` matches; restoring into a
 database that was not empty can merge rows. Recreate the clean
-environment and restore again.
+environment and restore again. If `verify-restore.sh` reports
+expectations `unverified`, the backup lacks both `virtual_keys_count` and
+`budget_used_sum` (or the dump snapshot could not be parsed); take a new
+backup or compare the restored rows manually before treating recovery as
+verified.
 
-**`restore.sh` can't scale/restore Redis**
-Bundled Redis restore expects the release Redis Deployment/PVC and
-waits for readiness. For external Redis, restore via your managed
-service snapshot; the Redis RDB path is documented as provider-specific.
+**Restore verification says the gateway is scaled to 0 or fails readiness**
+`restore.sh` intentionally leaves the gateway scaled to 0. Run
+`scripts/verify-restore.sh --offline` for data-only checks, then scale the
+gateway up and run full `scripts/verify-restore.sh`; only a healthy
+rollout with `/health` ok reports full recovery. Pod lookup errors are
+discovery failures, not skipped checks.
+
+**`restore.sh` can't restore bundled Redis**
+Bundled Redis restore requires a persistent PVC and scales the Redis
+Deployment to 0, waits for terminal pod deletion, restores through a
+temporary Job, then verifies the expected key count before and after a
+restart. Check `kubectl -n <namespace> logs job/og-redis-restore` and
+PVC attachment if the Job fails; Redis remains scaled down on failure.
+`redis-verify.json` (or `REDIS_EXPECTED_KEYS`) is required for verification.
+
+**`restore.sh` refuses external Redis**
+External Redis restore never flushes a shared target. Provision a fresh
+dedicated Redis target and set `REDIS_RESTORE_MODE=import` with
+`REDIS_RESTORE_IMPORT_CMD`, or set `REDIS_RESTORE_MODE=skip` to leave Redis
+untouched and record an incomplete restore. Use a provider-managed
+snapshot restore for existing shared instances.

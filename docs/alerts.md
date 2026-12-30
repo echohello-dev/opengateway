@@ -78,7 +78,8 @@ records. Secrets are never returned after creation: channel responses omit
 | `SMTP_HOST` | unset | SMTP relay host. |
 | `SMTP_PORT` | `587` | SMTP port (`1025` for Mailpit). |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | unset | Optional SMTP auth. |
-| `SMTP_USE_TLS` | `true` | STARTTLS when supported. |
+| `SMTP_USE_TLS` | `true` | Require STARTTLS before login/send; failures abort without downgrading to plaintext. |
+| `SMTP_SSL` | `false` | Use implicit TLS (`SMTP_SSL`, e.g. port 465) instead of STARTTLS. |
 | `SMTP_FROM` | `opengateway@localhost` | Sender address. |
 | `ALERT_EMAIL_TO` | unset | Comma-separated default email recipients (creates an implicit env email channel). |
 | `SLACK_WEBHOOK_URL` | unset | Incoming webhook URL (implicit env Slack channel). |
@@ -88,6 +89,8 @@ records. Secrets are never returned after creation: channel responses omit
 | `ALERT_DELIVERY_BACKOFF_SECONDS` | `1` | Base for exponential backoff, capped at 3600s. |
 | `ALERT_MAX_CONNECTIONS` | `4` | Cap on concurrent SMTP/Slack connections. |
 | `ALERT_TEST_SEND_COOLDOWN_SECONDS` | `30` | Per-actor/per-kind test-send cooldown. |
+| `ALERT_WEBHOOK_ALLOWED_HOSTS` | _(empty)_ | Additional allowlisted webhook hostnames beyond `hooks.slack.com` (HTTPS only). |
+| `ALERT_ALLOW_PRIVATE_WEBHOOKS` | `false` | Explicit local/test override for private/loopback webhook sinks. |
 
 Each channel record has a `recipient_role`, optional `workspace_id` and
 `org_id`. Before delivery, each recipient is evaluated with the visibility
@@ -101,16 +104,32 @@ create/update channels in their own workspace(s), cannot create org-wide
 channels (`workspace_id: null`), and cannot assign `admin`/`owner`/`finance`
 to workspace-scoped channels (default is `workspace_viewer`). Channel
 workspace/org scope is immutable after creation and duplicate caller-chosen
-`channel_id`s are rejected. Channel summaries recursively omit nested
-secret keys (for example `headers.Authorization`, `password`, `token`) and
-report `has_secrets: true`. Stored channel configs are sealed at rest in
-SQLite (see [control-plane.md](control-plane.md) for the storage key note).
+`channel_id`s are rejected. Channel summaries use an allowlist of non-secret
+fields per channel kind and recursively omit nested secret keys (for example
+`headers.Authorization`, `password`, `token`), reporting `has_secrets: true`.
+
+### Webhook destination security
+
+Outbound alert webhooks are validated on channel create/update, test send and
+every delivery attempt. By default the URL must use HTTPS, target
+`hooks.slack.com` (or a host in `ALERT_WEBHOOK_ALLOWED_HOSTS`), and resolve
+only to globally routable addresses. Loopback, private, link-local, metadata
+(`169.254.169.254`), CGNAT, multicast and reserved ranges are refused. The
+validated IP is pinned for the outbound connection to prevent DNS rebinding,
+and redirects are not followed. Workspace-scoped principals cannot test-send
+arbitrary URLs; they must use a stored channel. Channel secrets
+(`webhook_url`, `bot_token`, passwords and token-like fields, including nested
+secret values) are encrypted at rest with the credential KEK (or a key
+derived from `ROOT_KEY` when no KEK is configured).
 
 ### Local test sinks
 
-Use a Mailpit-style SMTP sink on `127.0.0.1:1025` and a webhook stub:
+Local test sinks require the explicit `ALERT_ALLOW_PRIVATE_WEBHOOKS=1`
+override. Use a Mailpit-style SMTP sink on `127.0.0.1:1025` and a webhook
+stub:
 
 ```bash
+ALERT_ALLOW_PRIVATE_WEBHOOKS=1 \
 SMTP_HOST=127.0.0.1 SMTP_PORT=1025 SMTP_USE_TLS=false \
 ALERT_EMAIL_TO=ops@example.com SLACK_WEBHOOK_URL=http://127.0.0.1:9101/hook
 ```

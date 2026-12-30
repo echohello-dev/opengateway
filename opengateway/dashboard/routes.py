@@ -137,16 +137,24 @@ async def accept_invite_dashboard(request: Request) -> JSONResponse:
 def handle_dashboard_request(
     method: str,
     url: str,
-    body: str | None = None,
+    body: str | bytes | None = None,
     authorization: str | None = None,
     x_og_session: str | None = None,
     content_type: str | None = None,
     request_id: str | None = None,
+    accept: str | None = None,
+    x_og_ingest_token: str | None = None,
+    x_goog_api_key: str | None = None,
+    host: str | None = None,
+    x_forwarded_proto: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch dashboard/control-plane HTTP requests through the FastAPI app.
 
-    Used by the thin Mojo route so the static dashboard and its management API
-    share one implementation across both server deployments.
+    Used by the thin Mojo route so the static dashboard, control plane,
+    SCIM, alerts, observability, and docs share one implementation across
+    both server deployments. The Mojo-facing wrapper passes the raw body
+    bytes recovered from flare's ``Request.text()`` so binary bodies are
+    not double-encoded.
     """
     headers: dict[str, str] = {}
     if authorization:
@@ -157,6 +165,17 @@ def handle_dashboard_request(
         headers["content-type"] = content_type
     if request_id:
         headers["x-request-id"] = request_id
+    if accept:
+        headers["accept"] = accept
+    if x_og_ingest_token:
+        headers["x-og-ingest-token"] = x_og_ingest_token
+    if x_goog_api_key:
+        headers["x-goog-api-key"] = x_goog_api_key
+    base_url = "http://opengateway.local"
+    if host:
+        proto = (x_forwarded_proto or "http").split(",", 1)[0].strip() or "http"
+        base_url = f"{proto}://{host.strip()}"
+    content = body if isinstance(body, bytes) else ((body or "").encode("utf-8") if body else b"")
     try:
         import httpx
 
@@ -164,13 +183,11 @@ def handle_dashboard_request(
             from opengateway.main import app
 
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://opengateway.local"
-            ) as client:
+            async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
                 return await client.request(
                     method,
                     url,
-                    content=(body or "").encode("utf-8") if body else b"",
+                    content=content,
                     headers=headers,
                 )
 

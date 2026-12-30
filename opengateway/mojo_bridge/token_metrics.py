@@ -36,6 +36,10 @@ def observe_bridge_tokens(model: str, total_tokens: int) -> None:
     """
     if total_tokens <= 0 or not model:
         return
+    from opengateway.config import get_settings
+
+    if not get_settings().enable_metrics:
+        return
     with _lock:
         _totals[model] = _totals.get(model, 0) + total_tokens
 

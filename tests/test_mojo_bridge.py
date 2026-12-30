@@ -1,6 +1,6 @@
 """Tests for the Python side of the Mojo bridge.
 
-The Mojo layer is exercised by the ``pixi run mojo test`` job in CI.
+The Mojo layer is exercised by ``bash scripts/mojo-test.sh`` in CI.
 These tests cover everything the Mojo handlers delegate into Python:
 auth, request validation, envelope wrapping, and provider dispatch.
 """
@@ -397,14 +397,23 @@ def test_authenticate_unknown_virtual_key_raises(monkeypatch: pytest.MonkeyPatch
         authenticate_authorization("Bearer sk-og-nobody")
 
 
-def test_authenticate_virtual_key_uses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authenticate_virtual_key_looks_up_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutable budget state and revocation must not be cached stale."""
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
-    store = _FakeStore({_hash_key("sk-og-tenant"): _fake_record()})
+    key_hash = _hash_key("sk-og-tenant")
+    store = _FakeStore({key_hash: _fake_record(max_budget=100.0, budget_used=0.0)})
     monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
 
-    authenticate_authorization("Bearer sk-og-tenant")
-    authenticate_authorization("Bearer sk-og-tenant")
-    assert store.calls == 1
+    first = authenticate_authorization("Bearer sk-og-tenant")
+    assert first.budget_used == 0.0
+    store._records[key_hash] = _fake_record(max_budget=100.0, budget_used=100.0)
+    second = authenticate_authorization("Bearer sk-og-tenant")
+    assert second.budget_used == 100.0
+    assert store.calls == 2
+
+    del store._records[key_hash]
+    with pytest.raises(PermissionError):
+        authenticate_authorization("Bearer sk-og-tenant")
 
 
 def test_authenticate_root_key_bypasses_store(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -527,7 +536,9 @@ def test_stream_records_usage_from_usage_chunk(monkeypatch: pytest.MonkeyPatch) 
     assert store.recorded == [("vk_test", 7)]
 
 
-def test_stream_without_usage_chunk_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_without_usage_chunk_records_estimated_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     store = _FakeStore({_hash_key("sk-og-tenant"): _fake_record()})
@@ -541,7 +552,9 @@ def test_stream_without_usage_chunk_records_nothing(monkeypatch: pytest.MonkeyPa
     )
     assert envelope["status"] == 200
     _drain_stream(envelope["handle"])
-    assert store.recorded == []
+    assert len(store.recorded) == 1
+    assert store.recorded[0][0] == "vk_test"
+    assert store.recorded[0][1] > 0
 
 
 def test_budget_enforcement_uses_recorded_spend(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -582,7 +595,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         assert hasattr(bridge, name), f"missing export: {name}"
 
 
-# ── Provider module routing (parallel to router.mojo logic) ─────────────────
+# ── Provider module routing (bridge ↔ catalogue prefix table) ───────────────
 
 
 @pytest.mark.parametrize(
@@ -596,8 +609,8 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         ("bedrock/anthropic.claude-3-sonnet", "opengateway.providers.bedrock"),
     ],
 )
-def test_routing_rules_match_mojo_router(model: str, expected_module: str) -> None:
-    """The Python bridge must agree with opengateway/mojo/router.mojo."""
+def test_routing_rules_match_bridge_prefix_table(model: str, expected_module: str) -> None:
+    """The Python bridge must agree with the catalogue prefix table."""
     actual = _route_model(model)
     assert actual == expected_module, f"model {model!r} should route to {expected_module}"
 
@@ -692,10 +705,7 @@ def test_handle_chat_stream_serves_routed_model_without_prefix(
 
 
 def _route_model(model: str) -> str:
-    """Python mirror of opengateway/mojo/router.mojo::select_provider_module.
-
-    Kept in lock-step with the Mojo source. Update both together.
-    """
+    """Legacy prefix mirror of ``opengateway.catalogue.PREFIX_TO_MODULE``."""
     if model.startswith("gpt-") or model.startswith("openai/"):
         return "opengateway.providers.openai"
     if model.startswith("claude-") or model.startswith("anthropic/"):

@@ -40,8 +40,8 @@ rust = ">=1.83,<2"
 
 [feature.mojo.tasks]
 format = "mojo format opengateway/mojo/"
-test = "mojo test opengateway/mojo/"
-build = "mojo build opengateway/mojo/main.mojo -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo"
+test = "bash scripts/mojo-test.sh"
+build = "mkdir -p dist-mojo && mojo build -I . opengateway/mojo/main.mojo -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo"
 serve = "mojo run opengateway/mojo/main.mojo"
 # Builds flare's rustls QUIC cdylib (libflare_rustls_quic.so / .dylib)
 # into the pixi env's lib dir. Runs flare's own build_rustls.sh, which

@@ -5,7 +5,13 @@ from opengateway.config import get_settings
 from opengateway.main import app
 from opengateway.router import Router
 
-ROOT = {"Authorization": "Bearer sk-root-change-me"}
+ROOT = {"Authorization": "Bearer sk-root-test-secure-key-1234"}
+
+
+@pytest.fixture(autouse=True)
+def _secure_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROOT_KEY", "sk-root-test-secure-key-1234")
+    get_settings.cache_clear()
 
 
 @pytest.fixture

@@ -20,7 +20,8 @@ pixi install -e mojo
 pytest
 
 # Run Mojo tests
-pixi run -e mojo mojo run opengateway/mojo/test_router.mojo
+pixi run -e mojo bash scripts/mojo-test.sh
+# (Mojo 1.0.0b2 has no `mojo test` subcommand; each test file is runnable)
 
 # Lint everything
 ruff check .
@@ -81,8 +82,8 @@ opengateway/
 │   │   └── anthropic.py     # stub, falls back from OpenAI when configured
 │   ├── mojo/                # Mojo server on flare, default deployment
 │   │   ├── main.mojo        # flare HTTP server + middleware stack
-│   │   ├── router.mojo      # Model to provider module routing
-│   │   ├── test_router.mojo
+│   │   ├── routes.mojo      # Route classifier (transport routing)
+│   │   ├── test_routes.mojo # Mojo-side classifier tests
 │   │   └── __init__.mojo
 │   └── mojo_bridge/         # Python side of the Mojo bridge
 │       ├── auth.py
@@ -103,7 +104,7 @@ opengateway/
 ## Pull Request Process
 
 1. Ensure your code passes all tests and linting (`ruff`, `mypy`,
-   `pytest`, `mojo run opengateway/mojo/test_router.mojo`)
+   `pytest`, `bash scripts/mojo-test.sh`)
 2. Update documentation if needed (`docs/`, `README.md`, `adr/`)
 3. Open a pull request with a clear description
 4. Use [Conventional Commits](https://www.conventionalcommits.org/)
@@ -123,3 +124,22 @@ opengateway/
 Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`,
 `build`, `ci`, `chore`, `revert`. Breaking changes add a `!` after
 the type/scope and a `BREAKING CHANGE:` footer.
+
+
+## Mojo build environment notes
+
+- Use `pixi install -e mojo` once. The pinned toolchain is Mojo `1.0.0b2`,
+  which predates the `mojo test` command; run tests with
+  `pixi run -e mojo bash scripts/mojo-test.sh` or
+  `mojo -I . opengateway/mojo/test_routes.mojo`.
+- Build the default production server with
+  `pixi run -e mojo mojo build -I . opengateway/mojo/main.mojo -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo`.
+  A warm `.pixi/envs/mojo` that already has the flare package (and its
+  prebuilt `libsimdjson_wrapper.so`) compiles without rebuilding flare.
+- If a cold `pixi install` fails while compiling flare's Rust/simdjson
+  wrapper with `simdjson.h: std::inserter` missing, the env likely picked
+  an older simdjson header that did not include `<iterator>` before using
+  `std::inserter` (simdjson 4.6.6 includes it) or the wrapper is stale.
+  Re-run `.pixi/envs/mojo/lib/mojo/json/cpu/simdjson_ffi/build.sh`, or
+  add `-include iterator` to the `clang++`/`g++` invocation in that
+  script, then rebuild. Do not check in `.pixi/`; it is gitignored.

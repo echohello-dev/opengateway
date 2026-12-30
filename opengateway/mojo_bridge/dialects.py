@@ -51,6 +51,7 @@ from opengateway.gemini_files import (
     parse_upload,
     store_file,
 )
+from opengateway.mojo_bridge.models import handle_models_request
 from opengateway.traces import TraceContext, new_trace
 
 logger = logging.getLogger("opengateway.mojo_bridge.dialects")
@@ -550,6 +551,15 @@ def handle_gemini_files_request(
         path = parts.path
         query = parse_qsl(parts.query, keep_blank_values=True)
         raw_body = body.encode("utf-8") if isinstance(body, str) else body
+        from opengateway.config import get_settings
+
+        settings = get_settings()
+        upload_limit = max(
+            int(settings.max_json_body_bytes),
+            int(settings.gemini_files_max_file_bytes) * 2 + 1024 * 1024,
+        )
+        if len(raw_body) > upload_limit:
+            raise InvalidRequestError(f"request body exceeds maximum size ({upload_limit} bytes)")
         verb = method.upper()
         if verb == "POST" and path in {"/upload/v1beta/files", "/upload/v1/files"}:
             for name, value in query:
@@ -570,11 +580,8 @@ def handle_gemini_files_request(
             )
             mime_type = str(metadata.get("mimeType") or metadata.get("mime_type") or part_mime)
             display_name = metadata.get("displayName") or metadata.get("display_name") or filename
-            from opengateway.config import get_settings
-
             if content_type is None:
                 content_type = header_map.get("content-type")
-            _ = get_settings()
             resource = store_file(
                 str(auth.key_id),
                 data=data,
@@ -619,6 +626,60 @@ def handle_gemini_files_request(
 # ── Generic dispatcher for Mojo AppShell ────────────────────────────────────
 
 
+def _mojo_latin1_bytes(body_text: str | bytes) -> bytes:
+    """Recover raw HTTP bytes from Mojo's ``Request.text()`` representation.
+
+    flare's ``Request.text()`` maps each body byte ``b`` to the Unicode
+    codepoint ``U+00b`` (not a UTF-8 decode). When that string crosses
+    into Python, ``str.encode("latin-1")`` reconstructs the original byte
+    sequence exactly — preserving both non-ASCII UTF-8 JSON and binary
+    multipart uploads.
+    """
+    if isinstance(body_text, bytes):
+        return body_text
+    if not body_text:
+        return b""
+    try:
+        return body_text.encode("latin-1")
+    except UnicodeEncodeError:
+        return body_text.encode("utf-8")
+
+
+def _error_dialect_for(
+    path: str,
+    *,
+    x_goog_api_key: str | None,
+    headers: Mapping[str, str],
+) -> str:
+    """Mirror ``opengateway.main._error_dialect_for_request``."""
+    if x_goog_api_key or headers.get("x-goog-api-key"):
+        return "gemini"
+    if path.startswith(("/upload/", "/v1/files")):
+        return "gemini"
+    if path.startswith("/v1/models/") and ":" in path:
+        return "gemini"
+    if path.startswith("/v1/messages"):
+        return "anthropic"
+    return "openai"
+
+
+def _method_not_allowed_envelope(
+    allowed: list[str],
+    dialect: str,
+    request_id: str | None,
+) -> dict[str, Any]:
+    error = GatewayError("Method Not Allowed", code="method_not_allowed")
+    envelope = format_gateway_error(error, dialect, request_id)
+    headers = list(envelope.get("headers", []))
+    headers.append(["allow", ", ".join(allowed)])
+    envelope["headers"] = headers
+    return envelope
+
+
+def _not_found_envelope(dialect: str, request_id: str | None) -> dict[str, Any]:
+    return format_gateway_error(GatewayError("Not Found", code="not_found"), dialect, request_id)
+
+
 def handle_http_request(
     method: str,
     url: str,
@@ -641,15 +702,25 @@ def handle_http_request(
     provider_order_header: str | None = None,
     headers: Mapping[str, str] | None = None,
     max_attempts_header: str | None = None,
+    x_goog_upload_file_name: str | None = None,
 ) -> dict[str, Any]:
-    """Route a dialect HTTP request from the Mojo AppShell to the right bridge."""
+    """Route a dialect HTTP request from the Mojo AppShell to the right bridge.
+
+    The method/path matrix mirrors the FastAPI routes in
+    ``opengateway/main.py``: unsupported methods return a coded 405 with
+    an ``Allow`` header, auth runs before body parsing, and dialect-native
+    error shapes are selected by the same path/header rules as FastAPI.
+    """
     parts = urlsplit(url)
     path = parts.path
     verb = method.upper()
     merged_headers: dict[str, str] = dict(headers or {})
     if max_attempts_header is not None:
         merged_headers["x-og-max-attempts"] = max_attempts_header
+    if x_goog_upload_file_name is not None:
+        merged_headers["x-goog-upload-file-name"] = x_goog_upload_file_name
     headers = merged_headers
+    dialect = _error_dialect_for(path, x_goog_api_key=x_goog_api_key, headers=headers)
     common: dict[str, Any] = {
         "fidelity_header": fidelity_header,
         "request_id": request_id,
@@ -662,54 +733,183 @@ def handle_http_request(
         "provider_order_header": provider_order_header,
         "headers": headers,
     }
-    if path == "/v1/responses" or path.startswith("/v1/responses/"):
-        if path == "/v1/responses" and verb == "POST":
+
+    # ── /v1/responses ───────────────────────────────────────────────────
+    if path == "/v1/responses":
+        if verb == "POST":
             return handle_responses_request(body_text, authorization=authorization, **common)
-        return handle_responses_not_found(request_id, headers=headers, authorization=authorization)
-    if path == "/v1/messages" and verb == "POST":
-        return handle_messages_request(
-            body_text,
-            authorization=authorization,
-            x_api_key=x_api_key,
-            anthropic_version=anthropic_version,
-            anthropic_beta=anthropic_beta,
-            **common,
+        return _method_not_allowed_envelope(["POST"], dialect, request_id)
+    if path.startswith("/v1/responses/"):
+        if verb in {"GET", "DELETE", "POST", "PUT", "PATCH"}:
+            return handle_responses_not_found(
+                request_id, headers=headers, authorization=authorization
+            )
+        return _method_not_allowed_envelope(
+            ["DELETE", "GET", "PATCH", "POST", "PUT"], dialect, request_id
         )
-    if path == "/v1/messages/count_tokens" and verb == "POST":
-        return handle_messages_request(
-            body_text,
-            authorization=authorization,
-            x_api_key=x_api_key,
-            anthropic_version=anthropic_version,
-            anthropic_beta=anthropic_beta,
-            count_tokens=True,
-            **common,
+
+    # ── /v1/messages ────────────────────────────────────────────────────
+    if path == "/v1/messages":
+        if verb == "POST":
+            return handle_messages_request(
+                body_text,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                anthropic_version=anthropic_version,
+                anthropic_beta=anthropic_beta,
+                **common,
+            )
+        return _method_not_allowed_envelope(["POST"], dialect, request_id)
+    if path == "/v1/messages/count_tokens":
+        if verb == "POST":
+            return handle_messages_request(
+                body_text,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                anthropic_version=anthropic_version,
+                anthropic_beta=anthropic_beta,
+                count_tokens=True,
+                **common,
+            )
+        if verb in {"GET", "DELETE", "PUT", "PATCH"}:
+            auth_headers = _build_headers(
+                headers,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                anthropic_version=anthropic_version,
+                anthropic_beta=anthropic_beta,
+            )
+            try:
+                authenticate_anthropic(auth_headers)
+            except Exception as exc:
+                return format_gateway_error(exc, "anthropic", request_id)
+            return _not_found_envelope("anthropic", request_id)
+        return _method_not_allowed_envelope(
+            ["DELETE", "GET", "PATCH", "POST", "PUT"], dialect, request_id
         )
-    if path.startswith("/v1/messages"):
-        return format_gateway_error(
-            GatewayError("Not Found", code="not_found"), "anthropic", request_id
+    if path.startswith("/v1/messages/"):
+        if verb in {"GET", "DELETE", "PUT", "PATCH"}:
+            auth_headers = _build_headers(
+                headers,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                anthropic_version=anthropic_version,
+                anthropic_beta=anthropic_beta,
+            )
+            try:
+                authenticate_anthropic(auth_headers)
+            except Exception as exc:
+                return format_gateway_error(exc, "anthropic", request_id)
+            return _not_found_envelope("anthropic", request_id)
+        return _method_not_allowed_envelope(["DELETE", "GET", "PATCH", "PUT"], dialect, request_id)
+
+    # ── /v1/models (discovery + Gemini GenerateContent) ─────────────────
+    if path == "/v1/models":
+        if verb == "GET":
+            return handle_models_request(url, authorization, x_goog_api_key)
+        if verb == "POST":
+            auth_headers = _build_headers(
+                headers, authorization=authorization, x_goog_api_key=x_goog_api_key
+            )
+            try:
+                authenticate_gemini(auth_headers)
+            except Exception as exc:
+                return format_gateway_error(exc, "gemini", request_id)
+            return _not_found_envelope("gemini", request_id)
+        return _method_not_allowed_envelope(["GET"], dialect, request_id)
+    if path.startswith("/v1/models/"):
+        if verb == "GET" and ":" not in path:
+            return handle_models_request(url, authorization, x_goog_api_key)
+        if verb in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            return handle_gemini_request(
+                method,
+                url,
+                body_text,
+                x_goog_api_key=x_goog_api_key,
+                authorization=authorization,
+                **common,
+            )
+        return _method_not_allowed_envelope(
+            ["DELETE", "GET", "PATCH", "POST", "PUT"], dialect, request_id
         )
-    if path.startswith("/v1/models/") and (verb == "POST" or ":" in path):
-        return handle_gemini_request(
-            method,
-            url,
-            body_text,
-            x_goog_api_key=x_goog_api_key,
-            authorization=authorization,
-            **common,
+
+    # ── Gemini Files / uploads ──────────────────────────────────────────
+    if path in {"/upload/v1beta/files", "/upload/v1/files"}:
+        if verb == "POST":
+            return handle_gemini_files_request(
+                method,
+                url,
+                body_text,
+                x_goog_api_key=x_goog_api_key,
+                authorization=authorization,
+                content_type=content_type,
+                request_id=request_id,
+                headers=headers,
+            )
+        if verb in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            auth_headers = _build_headers(
+                headers, authorization=authorization, x_goog_api_key=x_goog_api_key
+            )
+            try:
+                authenticate_gemini(auth_headers)
+            except Exception as exc:
+                return format_gateway_error(exc, "gemini", request_id)
+            return _not_found_envelope("gemini", request_id)
+        return _method_not_allowed_envelope(
+            ["DELETE", "GET", "PATCH", "POST", "PUT"], dialect, request_id
         )
-    if path.startswith("/upload/") or path.startswith("/v1/files"):
-        return handle_gemini_files_request(
-            method,
-            url,
-            body_text,
-            x_goog_api_key=x_goog_api_key,
-            authorization=authorization,
-            content_type=content_type,
-            request_id=request_id,
-            headers=headers,
+    if path.startswith("/upload/"):
+        if verb in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            auth_headers = _build_headers(
+                headers, authorization=authorization, x_goog_api_key=x_goog_api_key
+            )
+            try:
+                authenticate_gemini(auth_headers)
+            except Exception as exc:
+                return format_gateway_error(exc, "gemini", request_id)
+            return _not_found_envelope("gemini", request_id)
+        return _method_not_allowed_envelope(
+            ["DELETE", "GET", "PATCH", "POST", "PUT"], dialect, request_id
         )
-    return format_gateway_error(GatewayError("Not Found", code="not_found"), "openai", request_id)
+    if path == "/v1/files":
+        if verb == "GET":
+            return handle_gemini_files_request(
+                method,
+                url,
+                body_text,
+                x_goog_api_key=x_goog_api_key,
+                authorization=authorization,
+                content_type=content_type,
+                request_id=request_id,
+                headers=headers,
+            )
+        return _method_not_allowed_envelope(["GET"], "gemini", request_id)
+    if path.startswith("/v1/files/"):
+        if verb in {"GET", "DELETE"}:
+            return handle_gemini_files_request(
+                method,
+                url,
+                body_text,
+                x_goog_api_key=x_goog_api_key,
+                authorization=authorization,
+                content_type=content_type,
+                request_id=request_id,
+                headers=headers,
+            )
+        if verb in {"POST", "PUT", "PATCH"}:
+            auth_headers = _build_headers(
+                headers, authorization=authorization, x_goog_api_key=x_goog_api_key
+            )
+            try:
+                authenticate_gemini(auth_headers)
+            except Exception as exc:
+                return format_gateway_error(exc, "gemini", request_id)
+            return _not_found_envelope("gemini", request_id)
+        return _method_not_allowed_envelope(
+            ["DELETE", "GET", "PATCH", "POST", "PUT"], "gemini", request_id
+        )
+
+    return _not_found_envelope(dialect, request_id)
 
 
 def handle_http_request_mojo(
@@ -732,12 +932,18 @@ def handle_http_request_mojo(
     provider_header: str | None = None,
     provider_order_header: str | None = None,
     max_attempts_header: str | None = None,
+    x_goog_upload_file_name: str | None = None,
 ) -> dict[str, Any]:
-    """Positional-argument wrapper for the Mojo AppShell interop."""
+    """Positional-argument wrapper for the Mojo AppShell interop.
+
+    ``body_text`` is the latin-1-preserving string produced by flare's
+    ``Request.text()``; convert it back to raw bytes before dispatch so
+    UTF-8 JSON and binary uploads are lossless.
+    """
     return handle_http_request(
         method,
         url,
-        body_text,
+        _mojo_latin1_bytes(body_text),
         authorization=authorization,
         x_api_key=x_api_key,
         x_goog_api_key=x_goog_api_key,
@@ -754,6 +960,7 @@ def handle_http_request_mojo(
         provider_header=provider_header,
         provider_order_header=provider_order_header,
         max_attempts_header=max_attempts_header,
+        x_goog_upload_file_name=x_goog_upload_file_name,
     )
 
 

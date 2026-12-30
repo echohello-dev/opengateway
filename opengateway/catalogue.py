@@ -42,7 +42,8 @@ TRUST_REVIEWED = "reviewed"
 TRUST_UNREVIEWED = "unreviewed"
 
 # Legacy prefix-based fallback. Mirrors ``opengateway/mojo/main.mojo`` and
-# ``opengateway/mojo/test_router.mojo``. Keep in sync with those files.
+# ``opengateway/mojo_bridge/routing.py`` (which Mojo calls) and the
+# drift guard in ``tests/test_mojo_bridge.py``.
 PREFIX_TO_MODULE = {
     "gpt-": "opengateway.providers.openai",
     "openai/": "opengateway.providers.openai",

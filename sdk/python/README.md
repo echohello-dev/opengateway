@@ -152,6 +152,7 @@ router = Router(
         base_delay_s=0.25,    # 250ms base
         max_delay_s=8.0,      # 8s cap
         jitter=0.25,          # +/-25% jitter
+        max_elapsed_s=30.0,   # overall retry deadline
     ),
 )
 
@@ -162,7 +163,9 @@ except GatewayError as exc:
 ```
 
 Retries only happen for retryable failures (`x-should-retry: true` or
-the ADR-005 table). `retry-after` / `retry-after-ms` are honoured.
+the ADR-005 table). `retry-after` / `retry-after-ms` are honoured unless
+the wait would exceed `max_elapsed_s`; in that case no retry occurs and
+the retryable error is surfaced with its timing metadata intact.
 Non-retryable errors such as `budget_exceeded` and `price_unavailable`
 are never retried. Provider errors expose `status`, `code`, `type`,
 `param`, `request_id`, `limit` and `provider_details`.

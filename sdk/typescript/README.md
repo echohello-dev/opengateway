@@ -128,6 +128,7 @@ const router = new Router("openai/gpt-4o-mini", {
     baseDelayMs: 250,
     maxDelayMs: 8000,
     jitter: 0.25, // +/-25%
+    maxElapsedMs: 30000, // overall retry deadline
   },
 });
 
@@ -141,7 +142,9 @@ try {
 ```
 
 Retries only happen for retryable failures (`x-should-retry: true` or the
-ADR-005 table). `retry-after` / `retry-after-ms` are honoured.
+ADR-005 table). `retry-after` / `retry-after-ms` are honoured unless the
+wait would exceed `maxElapsedMs`; in that case no retry occurs and the
+retryable error is surfaced with its timing metadata intact.
 Non-retryable errors such as `budget_exceeded` and `price_unavailable` are
 never retried. Streams get one attempt per route.
 

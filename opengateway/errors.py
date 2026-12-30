@@ -440,6 +440,12 @@ class RateLimitedError(GatewayError, PermissionError):
     code = "rate_limited"
 
 
+class LimitsUnavailableError(GatewayError):
+    """Budget/limit store is unreachable and the gateway fails closed."""
+
+    code = "limits_unavailable"
+
+
 class InvalidRequestError(GatewayError, ValueError):
     code = "invalid_request"
 

@@ -176,6 +176,7 @@ max_attempts: 3 (attempts per route, including the first)
 base_delay: 250ms
 max_delay: 8s
 jitter: 25% (±)
+max_elapsed: 30s (overall retry deadline per request)
 ```
 
 - Only retryable failures retry: the ADR-005 table (`rate_limited`,
@@ -187,6 +188,12 @@ jitter: 25% (±)
   jitter in `[0.75, 1.25]`, capped at 8s.
 - `retry-after-ms` / `retry-after` is honoured verbatim (no jitter), taking
   precedence over computed backoff.
+- The overall retry deadline (`max_elapsed_s` / `maxElapsedMs` /
+  `max_elapsed_ms`, default 30s) is checked before sleeping. If the
+  requested wait exceeds the remaining budget, the SDK does not sleep or
+  retry again; it surfaces the retryable error with its
+  `retry_after`/timing metadata preserved. Router retry timing can be
+  driven by an injectable clock and sleeper for deterministic tests.
 - Non-retryable errors (`budget_exceeded`, `price_unavailable`,
   `invalid_request`, `model_not_found`, `unsupported`, configuration errors,
   ...) never retry; the core router moves to the next route.

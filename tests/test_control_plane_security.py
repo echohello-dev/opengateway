@@ -165,7 +165,11 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
     denied_none = client.post(
         "/admin/v1/alert-channels",
         headers=ws_admin,
-        json={"name": "org", "kind": "slack", "webhook_url": "https://example.invalid/hook"},
+        json={
+            "name": "org",
+            "kind": "slack",
+            "webhook_url": "https://hooks.slack.com/services/T/B/X",
+        },
     )
     assert denied_none.status_code == 403
     denied_foreign = client.post(
@@ -175,7 +179,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "name": "foreign",
             "kind": "slack",
             "workspace_id": ws_b["id"],
-            "webhook_url": "https://example.invalid/hook",
+            "webhook_url": "https://hooks.slack.com/services/T/B/X",
         },
     )
     assert denied_foreign.status_code == 403
@@ -187,7 +191,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "kind": "slack",
             "workspace_id": ws_a["id"],
             "recipient_role": "admin",
-            "webhook_url": "https://example.invalid/hook",
+            "webhook_url": "https://hooks.slack.com/services/T/B/X",
         },
     )
     assert denied_role.status_code in {400, 403}
@@ -199,7 +203,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "name": "team-slack",
             "kind": "slack",
             "workspace_id": ws_a["id"],
-            "webhook_url": "https://example.invalid/hook",
+            "webhook_url": "https://hooks.slack.com/services/T/B/X",
         },
     )
     assert created.status_code == 201, created.text
@@ -233,7 +237,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "id": "ch_custom_dup",
             "name": "first",
             "kind": "slack",
-            "webhook_url": "https://example.invalid/hook",
+            "webhook_url": "https://hooks.slack.com/services/T/B/X",
         },
     )
     assert custom.status_code == 201
@@ -244,7 +248,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "id": "ch_custom_dup",
             "name": "second",
             "kind": "slack",
-            "webhook_url": "https://example.invalid/hook",
+            "webhook_url": "https://hooks.slack.com/services/T/B/X",
         },
     )
     assert duplicate.status_code == 400
@@ -257,7 +261,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "name": "nested",
             "kind": "slack",
             "config": {
-                "webhook_url": "https://example.invalid/hook",
+                "webhook_url": "https://hooks.slack.com/services/T/B/X",
                 "headers": {"Authorization": "Bearer top-secret-token-value"},
                 "nested": {"list": [{"password": "hunter2-nested"}]},
             },
@@ -275,7 +279,7 @@ def test_alert_channel_scope_roles_and_delivery_retry_boundaries(client: TestCli
             "id": "ch_ws_admin_raw",
             "name": "raw-admin",
             "kind": "slack",
-            "config": {"webhook_url": "https://example.invalid/hook"},
+            "config": {"webhook_url": "https://hooks.slack.com/services/T/B/X"},
             "recipient_role": "admin",
             "workspace_id": ws_a["id"],
             "org_id": "org_default",

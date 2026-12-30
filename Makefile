@@ -38,9 +38,10 @@ mojo-install:
 	curl -fsSL https://pixi.sh/install.sh | sh
 
 mojo-test:
-	pixi run -e mojo mojo -I . opengateway/mojo/test_router.mojo
+	pixi run -e mojo bash scripts/mojo-test.sh
 
 mojo-build:
+	mkdir -p dist-mojo
 	pixi run -e mojo mojo build -I . opengateway/mojo/main.mojo -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo
 
 mojo-serve:

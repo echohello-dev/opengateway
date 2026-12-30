@@ -137,6 +137,7 @@ let options = RouterOptions {
         base_delay_ms: 250.0,  // 250ms base
         max_delay_ms: 8000.0,  // 8s cap
         jitter: 0.25,          // +/-25%
+        max_elapsed_ms: 30000.0, // overall retry deadline
     }),
     ..RouterOptions::gateway("http://localhost:8080", "sk-...")
 };
@@ -152,7 +153,9 @@ match router.chat("hi") {
 
 Retries only happen for retryable failures (`x-should-retry: true` or the
 ADR-005 table), respect `retry-after` / `retry-after-ms`, and never retry
-`budget_exceeded` / `price_unavailable`. Streams get one attempt per route.
+`budget_exceeded` / `price_unavailable`. Waits beyond `max_elapsed_ms` are
+not attempted; the retryable error keeps its timing metadata. Streams get
+one attempt per route.
 
 ## Lower-level core router
 

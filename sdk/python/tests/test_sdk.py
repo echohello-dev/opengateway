@@ -1006,6 +1006,59 @@ def test_core_router_retries_ordered_routes_and_all_routes_failed() -> None:
     assert len(failing_b.calls) == 3
 
 
+def test_retry_deadline_bounds_server_directed_waits() -> None:
+    policy = RetryPolicy(max_attempts=2, max_elapsed_s=2.0)
+    assert RetryPolicy().max_elapsed_s == 30.0
+    with pytest.raises(ValueError):
+        RetryPolicy(max_elapsed_s=-1)
+
+    for delay, should_retry in [(1.5, True), (2.0, True), (2.5, False)]:
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def clock(_now: list[float] = now) -> float:
+            return _now[0]
+
+        def sleep(
+            seconds: float,
+            _sleeps: list[float] = sleeps,
+            _now: list[float] = now,
+        ) -> None:
+            _sleeps.append(seconds)
+            _now[0] += seconds
+
+        error = GatewayError(
+            "maintenance",
+            status=429,
+            code="rate_limited",
+            retryable=True,
+            retry_after_seconds=delay,
+        )
+        client = FakeClient("a", failures=[error])
+        core = CoreRouter(
+            [Route(client=client, model="m1", name="primary")],
+            retry_policy=policy,
+            sleep=sleep,
+            clock=clock,
+            rand=lambda: 0.5,
+        )
+        if should_retry:
+            completion = core.complete(Request.from_prompt("hi"))
+            assert completion.text == "ok:m1"
+            assert len(client.calls) == 2
+            assert sleeps == [delay]
+        else:
+            with pytest.raises(AllRoutesFailedError) as exc_info:
+                core.complete(Request.from_prompt("hi"))
+            assert len(client.calls) == 1
+            assert sleeps == []
+            last = exc_info.value.last_error
+            assert last is not None
+            assert last.code == "rate_limited"
+            assert last.retryable is True
+            assert last.retry_after_seconds == pytest.approx(delay)
+
+
 def test_observers_and_sinks_only_receive_metadata(tmp_path: Path) -> None:
     memory = MemorySink()
     jsonl_path = tmp_path / "events.jsonl"
