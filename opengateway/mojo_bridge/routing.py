@@ -279,22 +279,70 @@ async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIE
     return _to_openai_response(response)
 
 
+def _provider_label(provider_module: str) -> str:
+    prefix = "opengateway.providers."
+    return provider_module[len(prefix) :] if provider_module.startswith(prefix) else provider_module
+
+
+def _note_attempt(
+    attempts: list[dict[str, Any]] | None,
+    *,
+    provider: str,
+    model: Any,
+    outcome: str,
+    started: float,
+    error: BaseException | None = None,
+) -> None:
+    """Append one provider attempt to a trace recorder's list."""
+    if attempts is None:
+        return
+    import time
+
+    entry: dict[str, Any] = {
+        "provider": _provider_label(provider),
+        "model": model if isinstance(model, str) else None,
+        "outcome": outcome,
+        "duration_ms": round((time.perf_counter() - started) * 1000.0, 3),
+    }
+    if error is not None:
+        entry["error_code"] = (
+            error.code
+            if hasattr(error, "code") and isinstance(error.code, str)
+            else "upstream_error"
+        )
+        entry["error"] = (f"{type(error).__name__}: {error}")[:300]
+    attempts.append(entry)
+
+
 async def chat_with_fallback(
     body: dict[str, Any],
     *,
     primary_module: str,
     fallback_module: str | None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> tuple[_OpenAIEnvelope, str]:
     """Run the primary provider, falling back to ``fallback_module`` once
     on a retryable failure.
 
     Returns ``(openai_envelope, used_module)``. ``used_module`` lets the
-    caller log which path actually served the request.
+    caller log which path actually served the request. When ``attempts``
+    is supplied, each provider attempt is appended for the trace store.
     """
+    import time
+
+    model = body.get("model")
+    primary_started = time.perf_counter()
     try:
         result = await _provider_chat(primary_module, body)
-        return result, primary_module
     except _RetryableError as primary_exc:
+        _note_attempt(
+            attempts,
+            provider=primary_module,
+            model=model,
+            outcome="error",
+            started=primary_started,
+            error=primary_exc.original,
+        )
         if fallback_module is None or fallback_module == primary_module:
             exc = _provider_failure(primary_module, primary_exc.original)
             raise exc from primary_exc.original
@@ -303,17 +351,69 @@ async def chat_with_fallback(
             extra={"primary": primary_module, "fallback": fallback_module},
             exc_info=primary_exc.original,
         )
+        fallback_started = time.perf_counter()
         try:
             result = await _provider_chat(fallback_module, body)
-            return result, fallback_module
         except ProviderNotConfiguredError as missing_key:
+            _note_attempt(
+                attempts,
+                provider=fallback_module,
+                model=model,
+                outcome="error",
+                started=fallback_started,
+                error=missing_key,
+            )
             # The primary already failed. A fallback with no key is still
             # an upstream failure, not a missing-key configuration error.
             failure = _provider_failure(fallback_module, missing_key)
             raise failure from primary_exc.original
         except _RetryableError as fallback_exc:
+            _note_attempt(
+                attempts,
+                provider=fallback_module,
+                model=model,
+                outcome="error",
+                started=fallback_started,
+                error=fallback_exc.original,
+            )
             failure = _provider_failure(fallback_module, fallback_exc.original)
             raise failure from primary_exc.original
+        except Exception as fallback_exc:
+            _note_attempt(
+                attempts,
+                provider=fallback_module,
+                model=model,
+                outcome="error",
+                started=fallback_started,
+                error=fallback_exc,
+            )
+            raise
+        _note_attempt(
+            attempts,
+            provider=fallback_module,
+            model=model,
+            outcome="success",
+            started=fallback_started,
+        )
+        return result, fallback_module
+    except Exception as primary_exc:
+        _note_attempt(
+            attempts,
+            provider=primary_module,
+            model=model,
+            outcome="error",
+            started=primary_started,
+            error=primary_exc,
+        )
+        raise
+    _note_attempt(
+        attempts,
+        provider=primary_module,
+        model=model,
+        outcome="success",
+        started=primary_started,
+    )
+    return result, primary_module
 
 
 def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
@@ -343,6 +443,7 @@ async def chat_stream_with_fallback(
     primary_module: str,
     fallback_module: str | None,
     cancel: Any,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE frames from the primary provider, transparently
     retrying on the fallback *before the first frame is emitted*.
@@ -353,11 +454,17 @@ async def chat_stream_with_fallback(
     shape. The caller logs the failure and emits the dialect-native
     in-stream error event (``data: {"error": ...}`` then ``[DONE]``).
     """
+    import time
+
     from opengateway.mojo_bridge.chat import (
         _to_chat_request,
     )
 
+    model = body.get("model")
+
     # ── Primary attempt ─────────────────────────────────────────────────
+    primary_started_at = time.perf_counter()
+    primary_attempt_noted = False
     primary = _instantiate_provider(primary_module, body)
     primary_failed: BaseException | None = None
     primary_started = False
@@ -367,17 +474,62 @@ async def chat_stream_with_fallback(
         primary_iter = primary.chat_stream(request)
         first = await _anext_or_none(primary_iter)
         if first is None:
+            _note_attempt(
+                attempts,
+                provider=primary_module,
+                model=model,
+                outcome="success",
+                started=primary_started_at,
+            )
+            primary_attempt_noted = True
             return
         primary_started = True
         yield first
         if cancel.is_set():
+            if not primary_attempt_noted:
+                _note_attempt(
+                    attempts,
+                    provider=primary_module,
+                    model=model,
+                    outcome="success",
+                    started=primary_started_at,
+                )
+                primary_attempt_noted = True
             return
         async for chunk in primary_iter:
             if cancel.is_set():
+                if not primary_attempt_noted:
+                    _note_attempt(
+                        attempts,
+                        provider=primary_module,
+                        model=model,
+                        outcome="success",
+                        started=primary_started_at,
+                    )
+                    primary_attempt_noted = True
                 return
             yield chunk
+        if not primary_attempt_noted:
+            _note_attempt(
+                attempts,
+                provider=primary_module,
+                model=model,
+                outcome="success",
+                started=primary_started_at,
+            )
+            primary_attempt_noted = True
         return
     except Exception as exc:
+        if not primary_attempt_noted:
+            _note_attempt(
+                attempts,
+                provider=primary_module,
+                model=model,
+                outcome="error",
+                started=primary_started_at,
+                error=exc,
+            )
+            primary_attempt_noted = True
         if primary_started or not is_retryable_error(exc):
             raise StreamFallbackError(exc, on_fallback=False) from exc
         primary_failed = exc
@@ -401,26 +553,81 @@ async def chat_stream_with_fallback(
         "retried streaming on fallback",
         extra={"primary": primary_module, "fallback": fallback_module},
     )
+    fallback_started_at = time.perf_counter()
     try:
         fallback = _instantiate_provider(fallback_module, body)
     except Exception as exc:
+        _note_attempt(
+            attempts,
+            provider=fallback_module,
+            model=model,
+            outcome="error",
+            started=fallback_started_at,
+            error=exc,
+        )
         raise StreamFallbackError(exc, on_fallback=True) from primary_failed
 
+    fallback_attempt_noted = False
     fallback_iter: AsyncGenerator[str, None] | None = None
     try:
         request = _to_chat_request(body, stream=True)
         fallback_iter = fallback.chat_stream(request)
         first = await _anext_or_none(fallback_iter)
         if first is None:
+            _note_attempt(
+                attempts,
+                provider=fallback_module,
+                model=model,
+                outcome="success",
+                started=fallback_started_at,
+            )
+            fallback_attempt_noted = True
             return
         yield first
         if cancel.is_set():
+            if not fallback_attempt_noted:
+                _note_attempt(
+                    attempts,
+                    provider=fallback_module,
+                    model=model,
+                    outcome="success",
+                    started=fallback_started_at,
+                )
+                fallback_attempt_noted = True
             return
         async for chunk in fallback_iter:
             if cancel.is_set():
+                if not fallback_attempt_noted:
+                    _note_attempt(
+                        attempts,
+                        provider=fallback_module,
+                        model=model,
+                        outcome="success",
+                        started=fallback_started_at,
+                    )
+                    fallback_attempt_noted = True
                 return
             yield chunk
+        if not fallback_attempt_noted:
+            _note_attempt(
+                attempts,
+                provider=fallback_module,
+                model=model,
+                outcome="success",
+                started=fallback_started_at,
+            )
+            fallback_attempt_noted = True
     except Exception as exc:
+        if not fallback_attempt_noted:
+            _note_attempt(
+                attempts,
+                provider=fallback_module,
+                model=model,
+                outcome="error",
+                started=fallback_started_at,
+                error=exc,
+            )
+            fallback_attempt_noted = True
         raise StreamFallbackError(exc, on_fallback=True) from primary_failed
     finally:
         if fallback_iter is not None:

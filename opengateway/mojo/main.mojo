@@ -327,7 +327,16 @@ def chat_completions(req: Request) raises -> Response:
     """
     var auth_header = req.headers.get("authorization")
     var bridge = _import_bridge()
-    var envelope = bridge.handle_chat_completions(req.text(), auth_header)
+    var envelope = bridge.handle_chat_completions(
+        req.text(),
+        auth_header,
+        req.headers.get("x-request-id"),
+        req.headers.get("x-og-trace"),
+        req.headers.get("x-og-trace-text"),
+        req.headers.get("x-og-session-id"),
+        req.headers.get("x-og-project"),
+        req.headers.get("x-og-tags"),
+    )
     var status = Int(py=envelope["status"])
 
     if status == 200 and _has_key(envelope, "handle"):

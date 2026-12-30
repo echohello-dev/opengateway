@@ -19,6 +19,14 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
+| `TRACE_ENABLED` | _(unset, enabled)_ | Request trace recording. Set `true`/`false` to pin; when unset metadata recording defaults on and the admin runtime toggle is allowed. |
+| `TRACE_CAPTURE_TEXT` | `false` | Allow prompt/response/tool text capture when a request also sends `x-og-trace-text: true`. |
+| `TRACE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
+| `TRACE_DB_PATH` | `.opengateway/traces.sqlite3` | Embedded SQLite trace database path. |
+| `TRACE_RETENTION_DAYS` | `30` | Trace retention max age. |
+| `TRACE_RETENTION_BYTES` | `536870912` | Trace retention max total payload bytes (512 MiB). |
+| `TRACE_RETENTION_MAX_COUNT` | _(unset)_ | Optional trace retention max record count. |
+| `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
@@ -101,6 +109,10 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
+
+## Request traces
+
+Metadata traces are recorded by default for authenticated chat requests. Prompt, response and tool text is captured only when `TRACE_CAPTURE_TEXT=true` and the request sends `x-og-trace-text: true`. Requests can opt out entirely with `x-og-trace: false`. Session, project and tags use `x-og-session-id`, `x-og-project` and `x-og-tags`. Traces use embedded SQLite by default, or shared Postgres when `DATABASE_URL` is set, and retention deletes oldest beyond age/bytes/count limits. See [docs/observability.md](observability.md) for the full capture contract, admin observability endpoints, privacy review and backup guidance. Trace storage failures mark observability state `degraded` and never fail model requests.
 
 ## Request id
 

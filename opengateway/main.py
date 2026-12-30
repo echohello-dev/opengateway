@@ -46,6 +46,17 @@ from opengateway.mojo_bridge.stream import _extract_total_tokens
 from opengateway.request_id import RequestIdMiddleware
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
+from opengateway.traces import (
+    TraceContext,
+    get_trace,
+    list_traces,
+    new_trace,
+    observability_status,
+    provider_name,
+    request_id_from_state,
+    session_traces,
+    set_runtime_recording,
+)
 
 logger = structlog.get_logger()
 
@@ -88,6 +99,9 @@ async def _relay_chat_stream(
     model: str,
     cancel: threading.Event,
     on_mid_stream_error: Callable[[StreamFallbackError], None],
+    trace: TraceContext | None = None,
+    route: Any = None,
+    primary_module: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Forward upstream chunks as SSE and record usage when the stream finishes.
 
@@ -96,6 +110,7 @@ async def _relay_chat_stream(
     """
     total_tokens = 0
     client_gone = False
+    stream_failed = False
 
     def note(chunk: str | None) -> None:
         nonlocal total_tokens
@@ -104,6 +119,8 @@ async def _relay_chat_stream(
         found = _extract_total_tokens(chunk)
         if found:
             total_tokens = found
+        if trace is not None:
+            trace.capture_stream_chunk(chunk)
 
     try:
         try:
@@ -114,7 +131,17 @@ async def _relay_chat_stream(
                     note(chunk)
                     yield format_data_event(chunk)
         except StreamFallbackError as exc:
+            stream_failed = True
             on_mid_stream_error(exc)
+            if trace is not None:
+                trace.finish_error(
+                    status_code=200,
+                    error_code="upstream_error",
+                    error_message="upstream provider error",
+                    route=route,
+                    provider=_stream_provider(trace),
+                    primary_provider=provider_name(primary_module),
+                )
             # Headers are already sent: report the failure in-stream, in
             # the Chat Completions shape, after any text already relayed.
             yield upstream_stream_error_frame()
@@ -127,8 +154,31 @@ async def _relay_chat_stream(
         if not client_gone:
             record_usage_for(key_id, total_tokens)
             observe_tokens(model, total_tokens)
+        if trace is not None:
+            if client_gone:
+                trace.finish_cancelled()
+            elif not stream_failed:
+                trace.finish_success(
+                    route=route,
+                    provider=_stream_provider(trace),
+                    primary_provider=provider_name(primary_module),
+                    usage={"total_tokens": total_tokens},
+                    stream=True,
+                )
+            trace.submit()
         cancel.set()
         await stream.aclose()
+
+
+def _stream_provider(trace: TraceContext) -> str | None:
+    for attempt in reversed(trace.attempts):
+        if attempt.get("outcome") == "success":
+            value = attempt.get("provider")
+            return str(value) if value else None
+    if trace.attempts:
+        value = trace.attempts[-1].get("provider")
+        return str(value) if value else None
+    return None
 
 
 # --- App ---
@@ -200,59 +250,122 @@ async def metrics() -> Response:
     return Response(content=payload, headers={"Content-Type": content_type})
 
 
+def _trace_for_request(request: Request, virtual_key: VirtualKey) -> TraceContext:
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    workspace = virtual_key.org_id or virtual_key.team_id
+    return new_trace(
+        request_id=request_id_from_state(request),
+        headers=headers,
+        key_id=virtual_key.key_id,
+        authorization=request.headers.get("authorization"),
+        workspace=workspace,
+    )
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
     router: Router = Depends(get_router),
 ) -> Response:
-    payload = await _read_json_object(request)
-    _validate_request(payload)
+    trace = _trace_for_request(request, virtual_key)
+    route: Any = None
+    primary_module: str | None = None
     try:
-        body = ChatCompletionRequest.model_validate(payload)
-    except ValidationError as exc:
-        raise InvalidRequestError("invalid request body") from exc
-
-    if not virtual_key.has_model_access(body.model):
-        raise PermissionDeniedError(f"model not allowed for this key: {body.model}")
-
-    if not virtual_key.is_within_budget():
-        raise BudgetExceededError("budget exceeded")
-
-    # Same estimate and per-key RPM check as the Mojo bridge, and before
-    # provider resolution, so a capped (402) or rate-limited (429) key is
-    # refused rather than 503 when the upstream key is unset.
-    route, _resolved_module = resolve_route(body.model)
-    _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
-    _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
-
-    try:
-        modules = router.resolve_modules(body.model)
-    except ProviderNotConfiguredError as exc:
-        raise to_gateway_error(exc) from exc
-    if modules is None:
-        raise ModelNotFoundError(f"Unknown model: {body.model}")
-
-    primary_module, fallback_module = modules
-    request_body = body.model_dump()
-
-    if body.stream:
-        cancel = threading.Event()
-        stream = chat_stream_with_fallback(
-            request_body,
-            primary_module=primary_module,
-            fallback_module=fallback_module,
-            cancel=cancel,
-        )
+        payload = await _read_json_object(request)
+        trace.take_request(payload)
+        _validate_request(payload)
         try:
-            first_chunk = await _anext_or_none(stream)
-        except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
-            await stream.aclose()
+            body = ChatCompletionRequest.model_validate(payload)
+        except ValidationError as exc:
+            raise InvalidRequestError("invalid request body") from exc
+
+        if not virtual_key.has_model_access(body.model):
+            raise PermissionDeniedError(f"model not allowed for this key: {body.model}")
+
+        if not virtual_key.is_within_budget():
+            raise BudgetExceededError("budget exceeded")
+
+        # Same estimate and per-key RPM check as the Mojo bridge, and before
+        # provider resolution, so a capped (402) or rate-limited (429) key is
+        # refused rather than 503 when the upstream key is unset.
+        route, _resolved_module = resolve_route(body.model)
+        _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
+        _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
+
+        try:
+            modules = router.resolve_modules(body.model)
+        except ProviderNotConfiguredError as exc:
             raise to_gateway_error(exc) from exc
-        except (StreamFallbackError, RuntimeError) as exc:
-            await stream.aclose()
+        if modules is None:
+            raise ModelNotFoundError(f"Unknown model: {body.model}")
+
+        primary_module, fallback_module = modules
+        request_body = body.model_dump()
+
+        if body.stream:
+            cancel = threading.Event()
+            stream = chat_stream_with_fallback(
+                request_body,
+                primary_module=primary_module,
+                fallback_module=fallback_module,
+                cancel=cancel,
+                attempts=trace.attempts,
+            )
+            try:
+                first_chunk = await _anext_or_none(stream)
+            except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
+                await stream.aclose()
+                raise to_gateway_error(exc) from exc
+            except (StreamFallbackError, RuntimeError) as exc:
+                await stream.aclose()
+                logger.warning(
+                    "upstream_stream_failed_before_first_frame",
+                    model=body.model,
+                    primary=primary_module,
+                    fallback=fallback_module,
+                    error=str(exc),
+                )
+                raise _upstream_error() from exc
+
+            def _log_mid_stream(exc: StreamFallbackError) -> None:
+                logger.warning(
+                    "upstream_stream_failed_mid_stream",
+                    model=body.model,
+                    primary=primary_module,
+                    fallback=fallback_module,
+                    on_fallback=exc.on_fallback,
+                    error=str(exc.original),
+                )
+
+            return StreamingResponse(
+                _relay_chat_stream(
+                    stream,
+                    first_chunk,
+                    key_id=virtual_key.key_id,
+                    model=body.model,
+                    cancel=cancel,
+                    on_mid_stream_error=_log_mid_stream,
+                    trace=trace,
+                    route=route,
+                    primary_module=primary_module,
+                ),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        try:
+            envelope, used_module = await chat_with_fallback(
+                request_body,
+                primary_module=primary_module,
+                fallback_module=fallback_module,
+                attempts=trace.attempts,
+            )
+        except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
+            raise to_gateway_error(exc) from exc
+        except RuntimeError as exc:
             logger.warning(
-                "upstream_stream_failed_before_first_frame",
+                "upstream_chat_failed",
                 model=body.model,
                 primary=primary_module,
                 fallback=fallback_module,
@@ -260,59 +373,102 @@ async def chat_completions(
             )
             raise _upstream_error() from exc
 
-        def _log_mid_stream(exc: StreamFallbackError) -> None:
-            logger.warning(
-                "upstream_stream_failed_mid_stream",
+        if used_module != primary_module:
+            logger.info(
+                "chat_served_by_fallback",
                 model=body.model,
                 primary=primary_module,
-                fallback=fallback_module,
-                on_fallback=exc.on_fallback,
-                error=str(exc.original),
+                fallback=used_module,
             )
+        usage = envelope.get("usage") or {}
+        total_tokens = int(usage.get("total_tokens") or 0)
+        record_usage_for(virtual_key.key_id, total_tokens)
+        observe_tokens(body.model, total_tokens)
+        trace.finish_success(
+            result=envelope,
+            route=route,
+            provider=provider_name(used_module),
+            primary_provider=provider_name(primary_module),
+            usage=usage if isinstance(usage, dict) else None,
+        )
+        trace.submit()
+        return JSONResponse(content=envelope)
+    except Exception as exc:
+        trace.finish_error(exc, route=route, primary_provider=provider_name(primary_module))
+        trace.submit()
+        raise
 
-        return StreamingResponse(
-            _relay_chat_stream(
-                stream,
-                first_chunk,
-                key_id=virtual_key.key_id,
-                model=body.model,
-                cancel=cancel,
-                on_mid_stream_error=_log_mid_stream,
-            ),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
 
-    try:
-        envelope, used_module = await chat_with_fallback(
-            request_body,
-            primary_module=primary_module,
-            fallback_module=fallback_module,
-        )
-    except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
-        raise to_gateway_error(exc) from exc
-    except RuntimeError as exc:
-        logger.warning(
-            "upstream_chat_failed",
-            model=body.model,
-            primary=primary_module,
-            fallback=fallback_module,
-            error=str(exc),
-        )
-        raise _upstream_error() from exc
+class TraceRecordingToggle(BaseModel):
+    enabled: bool
 
-    if used_module != primary_module:
-        logger.info(
-            "chat_served_by_fallback",
-            model=body.model,
-            primary=primary_module,
-            fallback=used_module,
+
+async def get_admin_key(
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> VirtualKey:
+    if not virtual_key.is_admin:
+        raise PermissionDeniedError("admin key required")
+    return virtual_key
+
+
+@app.get("/observability/status")
+async def observability_status_endpoint() -> dict[str, Any]:
+    return observability_status()
+
+
+@app.get("/observability/traces")
+async def observability_traces(
+    limit: int = 50,
+    session_id: str | None = None,
+    project: str | None = None,
+    model: str | None = None,
+    outcome: str | None = None,
+    status_code: int | None = None,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    traces = list_traces(
+        limit=limit,
+        session_id=session_id,
+        project=project,
+        model=model,
+        outcome=outcome,
+        status_code=status_code,
+    )
+    return {"traces": traces, "count": len(traces)}
+
+
+@app.get("/observability/traces/{request_id}")
+async def observability_trace(
+    request_id: str,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    record = get_trace(request_id)
+    if record is None:
+        raise GatewayError("trace not found", code="not_found")
+    return record
+
+
+@app.get("/observability/sessions/{session_id}")
+async def observability_session(
+    session_id: str,
+    limit: int = 200,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    traces = session_traces(session_id, limit=limit)
+    return {"session_id": session_id, "traces": traces, "count": len(traces)}
+
+
+@app.post("/observability/trace-recording")
+async def observability_trace_recording(
+    payload: TraceRecordingToggle,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    if not set_runtime_recording(payload.enabled):
+        raise GatewayError(
+            "trace recording is pinned by TRACE_ENABLED",
+            code="setting_pinned",
         )
-    usage = envelope.get("usage") or {}
-    total_tokens = int(usage.get("total_tokens") or 0)
-    record_usage_for(virtual_key.key_id, total_tokens)
-    observe_tokens(body.model, total_tokens)
-    return JSONResponse(content=envelope)
+    return observability_status()
 
 
 def _upstream_error() -> GatewayError:

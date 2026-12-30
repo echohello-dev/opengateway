@@ -64,6 +64,7 @@ dialects.
 | `not_found` | 404 | no | `invalid_request_error` | No such endpoint. |
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |
 | `review_required` | 409 | no | `invalid_request_error` | *Reserved.* An operator has to review the request before it runs. |
+| `setting_pinned` | 409 | no | `invalid_request_error` | A runtime toggle (for example trace recording) tried to change a setting pinned by the environment. |
 | `unsupported` | 422 | no | `invalid_request_error` | *Reserved.* The route does not support a requested field (strict fidelity). |
 | `provider_not_served` | 422 | no | `invalid_request_error` | *Reserved.* The requested provider does not serve this model. |
 | `rate_limited` | 429 | yes | `rate_limit_error` | Per-key RPM, or the server's admission limiter on the Mojo binary. |

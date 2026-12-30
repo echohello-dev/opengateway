@@ -55,6 +55,7 @@ from opengateway.mojo_bridge.chat import _validate_request, chat_completion, hea
 from opengateway.mojo_bridge.routing import resolve_provider_module
 from opengateway.mojo_bridge.stream import start_streaming_chat
 from opengateway.mojo_bridge.token_metrics import render_token_metrics
+from opengateway.traces import TraceContext, new_trace, provider_name
 
 __all__ = [
     "handle_chat_completions",
@@ -70,7 +71,38 @@ __all__ = [
 logger = logging.getLogger("opengateway.mojo_bridge")
 
 
-def handle_chat_completions(body_text: str, authorization: str | None) -> dict[str, Any]:
+def _headers_from_mojo(
+    request_id: str | None,
+    trace_header: str | None,
+    trace_text_header: str | None,
+    session_header: str | None,
+    project_header: str | None,
+    tags_header: str | None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for name, value in (
+        ("x-request-id", request_id),
+        ("x-og-trace", trace_header),
+        ("x-og-trace-text", trace_text_header),
+        ("x-og-session-id", session_header),
+        ("x-og-project", project_header),
+        ("x-og-tags", tags_header),
+    ):
+        if value:
+            headers[name] = value
+    return headers
+
+
+def handle_chat_completions(
+    body_text: str,
+    authorization: str | None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+) -> dict[str, Any]:
     """Serve one ``POST /v1/chat/completions`` for the Mojo server.
 
     Order matches the FastAPI server: authenticate, then parse the body,
@@ -78,19 +110,42 @@ def handle_chat_completions(body_text: str, authorization: str | None) -> dict[s
     always ``401 invalid_api_key``, whatever the body contains.
     """
     try:
-        authenticate_authorization(authorization)
+        auth = authenticate_authorization(authorization)
+    except Exception as exc:
+        return _map_exception(exc)
+
+    import time
+
+    headers = _headers_from_mojo(
+        request_id,
+        trace_header,
+        trace_text_header,
+        session_header,
+        project_header,
+        tags_header,
+    )
+    trace = new_trace(
+        request_id=request_id or f"req-{time.perf_counter_ns()}",
+        headers=headers,
+        key_id=auth.key_id,
+        authorization=authorization,
+    )
+    try:
         payload = _parse_json_object(body_text)
+        trace.take_request(payload)
         _validate_request(payload)
         model = str(payload["model"])
         provider_module = resolve_provider_module(model)
         if not provider_module:
             raise ModelNotFoundError(f"Unknown model: {model}")
     except Exception as exc:
+        trace.finish_error(exc)
+        trace.submit()
         return _map_exception(exc)
     # Same truthiness the Mojo handler used before this moved here.
     if str(payload.get("stream")) in ("True", "true"):
-        return handle_chat_stream(payload, authorization, provider_module)
-    return handle_chat(payload, authorization, provider_module)
+        return handle_chat_stream(payload, authorization, provider_module, _trace=trace)
+    return handle_chat(payload, authorization, provider_module, _trace=trace)
 
 
 def _parse_json_object(body_text: str) -> dict[str, Any]:
@@ -109,6 +164,8 @@ def handle_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously, returning an envelope.
 
@@ -120,10 +177,28 @@ def handle_chat(
     error envelope with a stable ``code`` and ``headers`` carries the
     retry guidance for that code.
     """
+    trace = _trace
     try:
-        result = chat_completion(body, authorization, provider_module)
+        if trace is None:
+            import time
+
+            auth = authenticate_authorization(authorization)
+            trace = new_trace(
+                request_id=f"req-{time.perf_counter_ns()}",
+                headers={},
+                key_id=auth.key_id,
+                authorization=authorization,
+            )
+        trace.take_request(body)
+        result = chat_completion(body, authorization, provider_module, _trace=trace)
         return {"status": 200, "body": _json_dumps(result), "headers": []}
     except Exception as exc:
+        if trace is not None:
+            trace.finish_error(
+                exc,
+                primary_provider=provider_name(provider_module),
+            )
+            trace.submit()
         return _map_exception(exc)
 
 
@@ -131,6 +206,8 @@ def handle_chat_stream(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the SSE pump thread.
 
@@ -142,8 +219,11 @@ def handle_chat_stream(
     (non-SSE) error.
     """
     try:
-        return start_streaming_chat(body, authorization, provider_module)
+        return start_streaming_chat(body, authorization, provider_module, _trace=_trace)
     except Exception as exc:
+        if _trace is not None:
+            _trace.finish_error(exc)
+            _trace.submit()
         return _map_exception(exc)
 
 

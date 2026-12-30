@@ -162,6 +162,15 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "Request needs operator review before it can run. Reserved.",
         ),
         _spec(
+            "setting_pinned",
+            409,
+            False,
+            "invalid_request_error",
+            "invalid_request_error",
+            "FAILED_PRECONDITION",
+            "A runtime toggle cannot change a setting pinned by the environment.",
+        ),
+        _spec(
             "unsupported",
             422,
             False,

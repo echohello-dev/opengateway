@@ -26,6 +26,7 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.providers.base import ChatRequest
+from opengateway.traces import TraceContext, provider_name
 
 logger = logging.getLogger("opengateway.mojo_bridge.chat")
 
@@ -38,6 +39,8 @@ def chat_completion(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously.
 
@@ -66,10 +69,12 @@ def chat_completion(
     fallback_module = (
         _module_name_for(route.fallback) if route is not None and route.fallback else None
     )
+    attempts = _trace.attempts if _trace is not None else None
     result, used_module = _run_with_fallback(
         body,
         primary_module=resolved_primary,
         fallback_module=fallback_module,
+        attempts=attempts,
     )
     if used_module != resolved_primary and route is not None:
         logger.info(
@@ -80,6 +85,15 @@ def chat_completion(
     total_tokens = int(usage.get("total_tokens", 0) or 0)
     record_usage_for(auth.key_id, total_tokens)
     observe_bridge_tokens(str(body["model"]), total_tokens)
+    if _trace is not None:
+        _trace.finish_success(
+            result=result,
+            route=route,
+            provider=provider_name(used_module),
+            primary_provider=provider_name(resolved_primary),
+            usage=usage if isinstance(usage, dict) else None,
+        )
+        _trace.submit()
     return result
 
 
@@ -88,6 +102,7 @@ def _run_with_fallback(
     *,
     primary_module: str,
     fallback_module: str | None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Drive the async fallback helper from a sync entry point.
 
@@ -97,7 +112,12 @@ def _run_with_fallback(
     import asyncio
 
     return asyncio.run(
-        chat_with_fallback(body, primary_module=primary_module, fallback_module=fallback_module)
+        chat_with_fallback(
+            body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+            attempts=attempts,
+        )
     )
 
 

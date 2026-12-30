@@ -86,6 +86,20 @@ class Settings(BaseSettings):
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
 
+    # Request traces (ADR-010 / issue #141).
+    # ``trace_enabled`` is tri-state: unset (None) records metadata by
+    # default and allows the runtime/dashboard toggle; an explicit
+    # ``TRACE_ENABLED=true|false`` pins recording and the toggle is
+    # refused.
+    trace_enabled: bool | None = Field(default=None)
+    trace_capture_text: bool = Field(default=False)
+    trace_store: str = Field(default="auto")
+    trace_db_path: str = Field(default=".opengateway/traces.sqlite3")
+    trace_retention_days: float = Field(default=30.0)
+    trace_retention_bytes: int = Field(default=512 * 1024 * 1024)
+    trace_retention_max_count: int | None = Field(default=None)
+    trace_sweep_interval_seconds: float = Field(default=0.0)
+
     @field_validator("routes", mode="before")
     @classmethod
     def _parse_routes(cls, value: object) -> object:
