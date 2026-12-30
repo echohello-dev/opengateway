@@ -321,6 +321,20 @@ class Settings(BaseSettings):
         default=256,
         validation_alias=AliasChoices("BUDGET_SCOPE_CONCURRENCY", "budget_scope_concurrency"),
     )
+    budget_reservation_ttl_seconds: float = Field(
+        default=900.0,
+        validation_alias=AliasChoices(
+            "BUDGET_RESERVATION_TTL_SECONDS", "budget_reservation_ttl_seconds"
+        ),
+    )
+    budget_spool_path: str = Field(
+        default=".opengateway/spend-spool.jsonl",
+        validation_alias=AliasChoices("BUDGET_SPOOL_PATH", "budget_spool_path"),
+    )
+    max_request_output_tokens: int = Field(
+        default=65536,
+        validation_alias=AliasChoices("MAX_REQUEST_OUTPUT_TOKENS", "max_request_output_tokens"),
+    )
     alert_thresholds: list[float] = Field(
         default_factory=lambda: [50.0, 80.0, 100.0],
         validation_alias=AliasChoices(

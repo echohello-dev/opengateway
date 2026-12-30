@@ -65,6 +65,9 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
 | `BUDGET_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `BUDGET_DB_PATH` | `.opengateway/budgets.sqlite3` | Embedded SQLite budget/spend/alert database path. |
+| `BUDGET_RESERVATION_TTL_SECONDS` | `900` | TTL for crash-orphaned pre-dispatch budget reservations. |
+| `BUDGET_SPOOL_PATH` | `.opengateway/spend-spool.jsonl` | Durable local spool for spend settlements during ledger outages. |
+| `MAX_REQUEST_OUTPUT_TOKENS` | `65536` | Maximum requested output tokens per request (`0` disables the cap). |
 | `BUDGET_KEY_CONCURRENCY` | `32` | Concurrent request cap per key while a budget applies. |
 | `BUDGET_SCOPE_CONCURRENCY` | `256` | Concurrent request cap per other applicable budget scope. |
 | `ALERT_THRESHOLDS` | `50,80,100` | Default spend threshold percentages for budgets without explicit thresholds. |
@@ -226,11 +229,15 @@ When `budget_used + estimate > max_cost_usd`, the request is rejected with `402 
 
 ## Token spend recording
 
-After a successful chat completion, both servers add `usage.total_tokens` to that virtual key's `budget_used`. A stream counts the latest usage object in the forwarded chunks. The bridge asks the upstream for one by setting `stream_options.include_usage`. Nothing is recorded when that object is missing, the total is zero, the caller is the root key, or the client disconnects before the stream finishes. A failure to write the total is logged and does not change the HTTP response. The FastAPI dev server calls the same helper as the Mojo bridge, including when `stream` is true.
+After a successful chat completion, both servers add `usage.total_tokens` to that virtual key's `budget_used`. A stream counts the latest usage object in the forwarded chunks; the bridge asks the upstream for one by setting `stream_options.include_usage`. If a stream ends without a usage object or the client disconnects before the terminal usage chunk, the gateway still settles tokens from the last observed usage or estimates prompt tokens plus streamed output deltas, and records spend marked `estimated` and/or `cancelled` in ledger metadata. A client disconnect keeps the trace outcome `cancelled` while cost still settles. If the spend ledger is unavailable, pre-dispatch budget checks fail closed (`503 limits_unavailable`), and post-response settlements are durably spooled and retried idempotently. Nothing is recorded for the root key or for a pre-first-frame upstream failure. The FastAPI dev server calls the same helpers as the Mojo bridge and dialect pipeline, including when `stream` is true.
 
 ## Per-key request rate
 
-`rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
+`rpm_limit` and `tpm_limit` on a virtual key are per-minute caps enforced with Redis weighted sliding windows. RPM counts requests; TPM charges a conservative admission estimate of prompt tokens plus requested maximum output tokens (or the route/default output ceiling). The bridge checks them after the token budget and USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window; TPM denials also carry `x-og-limit-scope: key`, `x-og-limit-kind: tpm` and `error.limit: {"scope":"key","window":"tpm"}`. Both checks are no-ops when the key has no limit or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server and dialect pipeline call the same helpers, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no limits.
+
+## Legacy virtual-key auth
+
+Legacy `virtual_keys` rows are looked up live on every request rather than cached in-process. Spend updates, budget exhaustion, model restrictions and revocations therefore take effect immediately instead of after a staleness window. Control-plane inference keys are also checked live (including workspace pause and role/owner status).
 
 ## Provider fallback and failure classes
 

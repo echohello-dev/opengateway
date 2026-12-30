@@ -44,6 +44,7 @@ from opengateway.budgets import (
     list_budgets,
     now_iso,
     record_spend,
+    release_reservation,
     reprice_unknown_spend,
     spend_report,
     update_budget,
@@ -114,6 +115,7 @@ from opengateway.ingest import ingest_otlp_payload
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_rate_limit,
+    _enforce_tpm_limit,
     _validate_request,
 )
 from opengateway.mojo_bridge.db import record_usage_for
@@ -357,17 +359,24 @@ async def _relay_chat_stream(
     accepted_at: str | None = None,
     resolved: Any = None,
     lease: ConcurrencyLease | None = None,
+    reservation_id: str | None = None,
+    request_body: dict[str, Any] | None = None,
 ) -> AsyncGenerator[str, None]:
-    """Forward upstream chunks as SSE and record usage when the stream finishes.
+    """Forward upstream chunks as SSE and always settle consumed usage.
 
-    A client disconnect (``GeneratorExit`` or task cancellation) skips
-    the usage write, matching the Mojo bridge pump.
+    Client disconnect (``GeneratorExit`` or task cancellation) keeps the
+    trace outcome ``cancelled`` but still records token/dollar accounting:
+    the last observed usage if any, otherwise a conservative estimate from
+    prompt size and streamed deltas.
     """
+    from opengateway.usage import extract_completion_delta, settle_stream_usage
+
     total_tokens = 0
     usage: dict[str, int] = {}
     client_gone = False
     stream_failed = False
     content_parts: list[str] = []
+    completion_parts: list[str] = []
 
     def note(chunk: str | None) -> None:
         nonlocal total_tokens, usage
@@ -379,6 +388,9 @@ async def _relay_chat_stream(
         parsed = _extract_stream_usage(chunk)
         if parsed:
             usage = parsed
+        piece = extract_completion_delta(chunk)
+        if piece:
+            completion_parts.append(piece)
         if trace is not None:
             trace.capture_stream_chunk(chunk)
 
@@ -431,29 +443,45 @@ async def _relay_chat_stream(
             return
         yield "data: [DONE]\n\n"
     finally:
-        if not client_gone:
-            record_usage_for(key_id, total_tokens)
-            observe_tokens(model, total_tokens)
-            if budget_ctx is not None and total_tokens > 0:
-                record_spend(
-                    budget_ctx,
-                    model,
-                    usage or {"total_tokens": total_tokens},
-                    route=route,
-                    resolved=resolved,
-                    accepted_at=accepted_at,
-                )
+        observed = dict(usage)
+        if total_tokens and not observed:
+            observed["total_tokens"] = total_tokens
+        settled_usage, metadata = settle_stream_usage(
+            request_body or {},
+            "".join(completion_parts),
+            observed,
+            cancelled=client_gone,
+            failed=stream_failed and not client_gone,
+        )
+        settled_total = int(settled_usage.get("total_tokens") or 0)
+        record_usage_for(key_id, settled_total)
+        observe_tokens(model, settled_total)
+        if budget_ctx is not None and settled_total > 0:
+            record_spend(
+                budget_ctx,
+                model,
+                settled_usage,
+                route=route,
+                resolved=resolved,
+                accepted_at=accepted_at,
+                metadata=metadata,
+                reservation_id=reservation_id,
+            )
+            reservation_id = None
+        if reservation_id:
+            release_reservation(reservation_id)
+            reservation_id = None
         if lease is not None:
             lease.release()
         if trace is not None:
             if client_gone:
-                trace.finish_cancelled()
+                trace.finish_cancelled(usage=settled_usage)
             elif not stream_failed:
                 trace.finish_success(
                     route=route,
                     provider=_stream_provider(trace),
                     primary_provider=provider_name(primary_module),
-                    usage={"total_tokens": total_tokens},
+                    usage=settled_usage,
                     stream=True,
                 )
             trace.submit()
@@ -697,6 +725,7 @@ async def chat_completions(
     route: Any = None
     primary_module: str | None = None
     lease: ConcurrencyLease | None = None
+    reservation_id: str | None = None
     try:
         payload = await _read_json_object(request)
         trace.take_request(payload)
@@ -751,8 +780,15 @@ async def chat_completions(
             route=route,
             resolved=resolved,
         )
+        reservation_id = evaluation.reservation_id
         lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
         _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
+        _enforce_tpm_limit(
+            virtual_key.key_id,
+            virtual_key.tpm_limit,
+            requested_body,
+            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+        )
 
         targets = resolved.targets
         primary_module = targets[0].module
@@ -819,6 +855,8 @@ async def chat_completions(
 
             relay_lease = lease
             lease = None
+            relay_reservation = reservation_id
+            reservation_id = None
             return StreamingResponse(
                 _relay_chat_stream(
                     stream,
@@ -835,6 +873,8 @@ async def chat_completions(
                     accepted_at=accepted_at,
                     resolved=resolved,
                     lease=relay_lease,
+                    reservation_id=relay_reservation,
+                    request_body=request_body,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -884,7 +924,9 @@ async def chat_completions(
             resolved=resolved,
             used_module=used_module,
             accepted_at=accepted_at,
+            reservation_id=reservation_id,
         )
+        reservation_id = None
         observe_tokens(body.model, total_tokens)
         failure = check_response_structured_output(structured_output, envelope)
         if failure is not None:
@@ -903,6 +945,9 @@ async def chat_completions(
         trace.submit()
         raise
     finally:
+        if reservation_id:
+            release_reservation(reservation_id)
+            reservation_id = None
         if lease is not None:
             lease.release()
             lease = None

@@ -9,7 +9,8 @@ Lookup order:
 1. Root key match (constant-time-ish hash compare) — always available,
    no I/O.
 2. Virtual key store (Postgres, when ``database_url`` is configured) —
-   looked up by key hash, cached in-process for ``_CACHE_TTL_S``.
+   looked up live by key hash so budget consumption, revocation and model
+   changes take effect immediately.
 3. Anything else raises ``InvalidApiKeyError`` (a ``PermissionError``,
    code ``invalid_api_key``, HTTP 401).
 """
@@ -17,14 +18,11 @@ Lookup order:
 from __future__ import annotations
 
 import hashlib
-import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from opengateway.config import get_settings
 from opengateway.errors import InvalidApiKeyError
-
-_CACHE_TTL_S = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,9 +48,10 @@ class AuthResult:
     role: str | None = None
 
 
-# key_hash -> (AuthResult, expires_at). In-process only; revocation
-# may take up to _CACHE_TTL_S to propagate. Bounded by distinct-key
-# cardinality, which is operator-controlled.
+# Kept as an empty compatibility surface for tests/tools that clear it.
+# Legacy virtual-key auth is intentionally looked up live: caching mutable
+# budget counters or revocation status for even a few seconds lets a key
+# overspend or continue after revocation.
 _cache: dict[str, tuple[AuthResult, float]] = {}
 
 
@@ -124,10 +123,6 @@ def auth_result_to_dict(auth: AuthResult) -> dict[str, Any]:
 
 
 def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
-    cached = _cache.get(key_hash)
-    if cached is not None and cached[1] > time.monotonic():
-        return cached[0]
-
     from opengateway.mojo_bridge.db import get_store
 
     store = get_store()
@@ -137,7 +132,7 @@ def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
     if record is None:
         return None
 
-    result = AuthResult(
+    return AuthResult(
         key_id=record.key_id,
         name=record.name,
         is_admin=record.is_admin,
@@ -154,8 +149,6 @@ def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
         groups=getattr(record, "groups", None),
         role=getattr(record, "role", None),
     )
-    _cache[key_hash] = (result, time.monotonic() + _CACHE_TTL_S)
-    return result
 
 
 def _extract_bearer(authorization: str | None) -> str | None:

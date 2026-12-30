@@ -83,7 +83,7 @@ dialects.
 | `invalid_upstream_response` | 502 | yes | `upstream_error` | *Reserved.* The upstream answered with something the gateway could not translate. |
 | `structured_output_failed` | 502 | no | `upstream_error` | The response for a requested `response_format` (`json_object` / `json_schema`) was not valid JSON or failed schema enforcement. Carries `x-og-structured-output: failed`. |
 | `provider_unavailable` | 503 | yes | `upstream_error` | Every provider for the model is disabled/unavailable. |
-| `limits_unavailable` | 503 | yes | `rate_limit_error` | *Reserved.* The limit store is unreachable and the key fails closed. |
+| `limits_unavailable` | 503 | yes | `rate_limit_error` | The budget/limit store is unreachable during a pre-dispatch check; the gateway fails closed. |
 | `continuation_unavailable` | 503 | yes | `upstream_error` | *Reserved.* The stored conversation state needed to continue is unavailable. |
 | `provider_not_configured` | 503 | no | `configuration_error` | The route matched, but that provider has no API key. Message: `no API key configured for provider <module>`. |
 | `provider_adapter_missing` | 503 | no | `configuration_error` | The route matched, but the adapter module is not installed. Message: `provider adapter not installed: <module>`. |

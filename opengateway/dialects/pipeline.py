@@ -24,6 +24,8 @@ from opengateway.budgets import (
     evaluate_request,
     now_iso,
     record_spend,
+    release_reservation,
+    validate_output_token_cap,
 )
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
@@ -61,7 +63,7 @@ from opengateway.fidelity import (
     structured_output_requirement,
 )
 from opengateway.metrics import observe_tokens
-from opengateway.mojo_bridge.chat import _enforce_rate_limit
+from opengateway.mojo_bridge.chat import _enforce_rate_limit, _enforce_tpm_limit
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
@@ -94,6 +96,7 @@ class PreparedDialect:
     budget_ctx: LimitContext | None = None
     accepted_at: str | None = None
     lease: ConcurrencyLease | None = None
+    reservation_id: str | None = None
 
 
 @dataclass
@@ -165,6 +168,8 @@ def prepare_dialect_request(
     previous_messages: list[dict[str, Any]] = []
     if request.dialect == "responses":
         previous_messages = _apply_responses_context(request, auth)
+    if not request.count_tokens:
+        validate_output_token_cap(request.chat_body)
 
     resolved: ResolvedModel | None = None
     resolution_error: ModelNotFoundError | None = None
@@ -197,6 +202,7 @@ def prepare_dialect_request(
     accepted_at: str | None = None
     evaluation_headers: dict[str, str] = {}
     applicable_budgets: tuple[Any, ...] = ()
+    reservation_id: str | None = None
     if not request.count_tokens:
         budget_ctx = LimitContext.from_auth(auth, request.model)
         accepted_at = now_iso()
@@ -207,48 +213,63 @@ def prepare_dialect_request(
             route=route,
             resolved=resolved,
         )
+        reservation_id = evaluation.reservation_id
         evaluation_headers = dict(evaluation.headers)
         applicable_budgets = evaluation.applicable_budgets
-    _enforce_rate_limit(str(auth.key_id), getattr(auth, "rpm_limit", None))
-
-    targets = resolved.targets
-    if not targets:
-        raise GatewayError(
-            f"all providers are off for model {request.model}",
-            code="provider_unavailable",
-        )
-    primary_module = targets[0].module
-    fallback_module = targets[1].module if len(targets) > 1 else None
-
-    beta = request.metadata.get("anthropic_beta")
-    if isinstance(beta, list) and beta:
-        request.chat_body["_og_provider_headers"] = {
-            "anthropic-beta": ",".join(str(x) for x in beta)
-        }
-
-    selected_model = getattr(resolved, "selected_model", None) or request.model
-    capabilities = capabilities_for(selected_model, primary_module, dialect=request.dialect)
-    negotiation = negotiate_request(
-        request.chat_body,
-        capabilities,
-        policy,
-        field_map=request.field_map,
-    )
-    effective = negotiation.body
-    structured = structured_output_requirement(effective)
-
-    if not request.count_tokens:
-        try:
-            if _provider_requires_credential(primary_module) and not preflight_provider_credential(
-                primary_module, workspace_id=workspace_id
-            ):
-                raise ProviderNotConfiguredError(primary_module)
-        except ProviderNotConfiguredError as exc:
-            raise to_gateway_error(exc) from exc
-
     lease: ConcurrencyLease | None = None
-    if budget_ctx is not None:
-        lease = acquire_concurrency(budget_ctx, applicable_budgets)
+    try:
+        _enforce_rate_limit(str(auth.key_id), getattr(auth, "rpm_limit", None))
+        if not request.count_tokens:
+            _enforce_tpm_limit(
+                str(auth.key_id),
+                getattr(auth, "tpm_limit", None),
+                request.chat_body,
+                max_output_tokens=(getattr(route, "max_output_tokens", None) if route else None),
+            )
+
+        targets = resolved.targets
+        if not targets:
+            raise GatewayError(
+                f"all providers are off for model {request.model}",
+                code="provider_unavailable",
+            )
+        primary_module = targets[0].module
+        fallback_module = targets[1].module if len(targets) > 1 else None
+
+        beta = request.metadata.get("anthropic_beta")
+        if isinstance(beta, list) and beta:
+            request.chat_body["_og_provider_headers"] = {
+                "anthropic-beta": ",".join(str(x) for x in beta)
+            }
+
+        selected_model = getattr(resolved, "selected_model", None) or request.model
+        capabilities = capabilities_for(selected_model, primary_module, dialect=request.dialect)
+        negotiation = negotiate_request(
+            request.chat_body,
+            capabilities,
+            policy,
+            field_map=request.field_map,
+        )
+        effective = negotiation.body
+        structured = structured_output_requirement(effective)
+
+        if not request.count_tokens:
+            try:
+                if _provider_requires_credential(
+                    primary_module
+                ) and not preflight_provider_credential(primary_module, workspace_id=workspace_id):
+                    raise ProviderNotConfiguredError(primary_module)
+            except ProviderNotConfiguredError as exc:
+                raise to_gateway_error(exc) from exc
+
+        if budget_ctx is not None:
+            lease = acquire_concurrency(budget_ctx, applicable_budgets)
+    except BaseException:
+        if reservation_id:
+            release_reservation(reservation_id)
+        if lease is not None:
+            lease.release()
+        raise
     response_headers = dict(evaluation_headers)
     response_headers.update(negotiation.headers())
     if resolved.entry is not None and resolved.entry.trust == "unreviewed":
@@ -272,6 +293,7 @@ def prepare_dialect_request(
         budget_ctx=budget_ctx,
         accepted_at=accepted_at,
         lease=lease,
+        reservation_id=reservation_id,
     )
 
 
@@ -284,6 +306,10 @@ def _release_prepared_lease(prepared: PreparedDialect) -> None:
     prepared.lease = None
     if lease is not None:
         lease.release()
+    reservation_id = prepared.reservation_id
+    prepared.reservation_id = None
+    if reservation_id:
+        release_reservation(reservation_id)
 
 
 async def execute_unary(prepared: PreparedDialect, trace: TraceContext) -> dict[str, Any]:
@@ -316,7 +342,9 @@ async def execute_unary(prepared: PreparedDialect, trace: TraceContext) -> dict[
                 resolved=prepared.resolved,
                 used_module=used_module,
                 accepted_at=prepared.accepted_at,
+                reservation_id=prepared.reservation_id,
             )
+            prepared.reservation_id = None
         observe_tokens(prepared.request.model, total_tokens)
         failure = check_response_structured_output(prepared.structured_output, envelope)
         if failure is not None:
@@ -365,6 +393,15 @@ def _create_stream(
     )
 
 
+async def _abandon_stream(stream: AsyncGenerator[str, None], prepared: PreparedDialect) -> None:
+    try:
+        await stream.aclose()
+    except BaseException:
+        pass
+    finally:
+        _release_prepared_lease(prepared)
+
+
 async def open_dialect_stream(prepared: PreparedDialect, trace: TraceContext) -> OpenStream:
     """Start a stream and pull the first frame so pre-stream errors stay JSON."""
     cancel = threading.Event()
@@ -372,17 +409,14 @@ async def open_dialect_stream(prepared: PreparedDialect, trace: TraceContext) ->
     try:
         first_chunk = await _anext_or_none(stream)
     except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
-        await stream.aclose()
-        _release_prepared_lease(prepared)
+        await _abandon_stream(stream, prepared)
         raise to_gateway_error(exc) from exc
-    except StreamFallbackError as exc:
-        await stream.aclose()
-        _release_prepared_lease(prepared)
+    except (StreamFallbackError, RuntimeError) as exc:
+        await _abandon_stream(stream, prepared)
         raise _upstream_error() from exc
-    except RuntimeError as exc:
-        await stream.aclose()
-        _release_prepared_lease(prepared)
-        raise _upstream_error() from exc
+    except BaseException:
+        await _abandon_stream(stream, prepared)
+        raise
     return OpenStream(stream=stream, first_chunk=first_chunk, cancel=cancel)
 
 
@@ -419,8 +453,7 @@ async def dialect_stream_frames(
             )
             trace.submit()
             yield translator.error(error)
-            await stream.aclose()
-            _release_prepared_lease(prepared)
+            await _abandon_stream(stream, prepared)
             return
         except (StreamFallbackError, RuntimeError):
             error = _upstream_error()
@@ -432,13 +465,23 @@ async def dialect_stream_frames(
             )
             trace.submit()
             yield translator.error(error)
-            await stream.aclose()
-            _release_prepared_lease(prepared)
+            await _abandon_stream(stream, prepared)
             return
+
+    from opengateway.usage import (
+        extract_completion_delta,
+        has_observed_usage,
+        settle_stream_usage,
+    )
+
+    completion_parts: list[str] = []
 
     def process(chunk: str) -> list[str]:
         if trace is not None:
             trace.capture_stream_chunk(chunk)
+        piece = extract_completion_delta(chunk)
+        if piece:
+            completion_parts.append(piece)
         frames: list[str] = translator.feed(chunk)
         return frames
 
@@ -494,36 +537,59 @@ async def dialect_stream_frames(
             )
             save_responses_history(prepared, history)
     finally:
-        if not client_gone:
-            usage = translator.usage() if hasattr(translator, "usage") else {}
-            total_tokens = int(usage.get("total_tokens") or 0) if isinstance(usage, dict) else 0
+        observed: Any = translator.usage() if hasattr(translator, "usage") else {}
+        if not isinstance(observed, dict):
+            observed = {}
+        completion_text = "".join(completion_parts)
+        failed_only = stream_failed and not client_gone
+        skip_empty_failure = (
+            failed_only and not completion_text and not has_observed_usage(observed)
+        )
+        settled_usage: dict[str, int] = {"total_tokens": 0}
+        if not skip_empty_failure:
+            settled_usage, metadata = settle_stream_usage(
+                prepared.negotiation.body,
+                completion_text,
+                observed,
+                cancelled=client_gone,
+                failed=failed_only,
+            )
+            total_tokens = int(settled_usage.get("total_tokens") or 0)
             record_usage_for(str(prepared.auth.key_id), total_tokens)
             if prepared.budget_ctx is not None and total_tokens > 0:
                 record_spend(
                     prepared.budget_ctx,
                     prepared.request.model,
-                    usage if isinstance(usage, dict) else {"total_tokens": total_tokens},
+                    settled_usage,
                     route=prepared.route,
                     resolved=prepared.resolved,
                     accepted_at=prepared.accepted_at,
+                    metadata=metadata,
+                    reservation_id=prepared.reservation_id,
                 )
+                prepared.reservation_id = None
             observe_tokens(prepared.request.model, total_tokens)
         if trace is not None:
             if client_gone:
-                trace.finish_cancelled()
+                trace.finish_cancelled(
+                    usage=settled_usage,
+                    route=prepared.route,
+                    provider=None,
+                )
             elif not stream_failed:
-                usage = translator.usage() if hasattr(translator, "usage") else {}
                 trace.finish_success(
                     route=prepared.route,
                     provider=None,
                     primary_provider=provider_name(prepared.primary_module),
-                    usage=usage if isinstance(usage, dict) else {"total_tokens": 0},
+                    usage=settled_usage,
                     stream=True,
                 )
             trace.submit()
         cancel.set()
-        await stream.aclose()
-        _release_prepared_lease(prepared)
+        try:
+            await stream.aclose()
+        finally:
+            _release_prepared_lease(prepared)
 
 
 def save_responses_history(prepared: PreparedDialect, assistant_message: Any) -> None:
