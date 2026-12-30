@@ -454,6 +454,7 @@ def test_mojo_bridge_records_trace_headers(monkeypatch: pytest.MonkeyPatch) -> N
     envelope = handle_chat_completions(
         json.dumps(body),
         f"Bearer {ROOT_KEY}",
+        None,
         "bridge-trace-1",
         None,
         "true",
@@ -480,6 +481,7 @@ def test_mojo_bridge_opt_out_and_env_kill_switch(monkeypatch: pytest.MonkeyPatch
     envelope = handle_chat_completions(
         json.dumps(body),
         f"Bearer {ROOT_KEY}",
+        None,
         "bridge-optout-1",
         "false",
     )
@@ -504,6 +506,7 @@ def test_mojo_bridge_text_capture(monkeypatch: pytest.MonkeyPatch) -> None:
     envelope = handle_chat_completions(
         json.dumps(body),
         f"Bearer {ROOT_KEY}",
+        None,
         "bridge-text-1",
         None,
         "true",

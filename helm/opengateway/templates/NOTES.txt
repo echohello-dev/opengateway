@@ -1,0 +1,36 @@
+OpenGateway {{ .Chart.AppVersion }} installed as release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+Public URL: {{ .Values.gateway.publicUrl }}
+{{- if .Values.gateway.allowInsecureHttp }}
+WARNING: gateway.allowInsecureHttp is enabled. Use HTTPS in production.
+{{- end }}
+
+Deployment mode: {{ .Values.deploymentMode }}
+Migrations mode:  {{ .Values.migrations.mode }}
+Credential KEK:   {{ .Values.credentialKek.mode }}
+{{- if eq .Values.credentialKek.mode "kms" }}
+  KMS key: {{ .Values.credentialKek.kms.keyId }} ({{ .Values.credentialKek.kms.region }})
+{{- else if .Values.credentialKek.file.existingClaim }}
+  Existing claim: {{ .Values.credentialKek.file.existingClaim }}
+{{- else }}
+  PVC: {{ include "opengateway.kekPvcName" . }} ({{ join ", " .Values.credentialKek.file.accessModes }})
+  Put the KEK file at {{ include "opengateway.kekFilePath" . }} before relying on encrypted credentials.
+{{- end }}
+
+Next steps:
+{{- if and (eq (include "opengateway.databaseEnabled" .) "true") (eq .Values.migrations.mode "manual") }}
+1. Apply migrations before enabling traffic (required on first install and multi-replica upgrades):
+     Run the documented manual migration Job (image: {{ include "opengateway.image" . }}):
+       command: ["python", "-m", "opengateway.migrate", "migrate"]
+     with the same DATABASE_URL as the release. See docs/operations/migrations.md.
+     Gateway pods run the read-only schema `check` initContainer before starting.
+{{- else if eq .Values.migrations.mode "hook" }}
+1. Migrations ran as a pre-install/pre-upgrade Helm hook Job.
+{{- end }}
+2. Check rollout:
+     kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "opengateway.fullname" . }}
+3. Run the Helm test:
+     helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+4. Port-forward for local smoke testing:
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "opengateway.fullname" . }} 8080:{{ .Values.service.port }}
+5. Read docs/operations/ before production (secrets, backups, HTTPS/reverse proxy, hardening).

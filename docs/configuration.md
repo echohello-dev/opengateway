@@ -12,9 +12,9 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
 | `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
-| `HOST` | `0.0.0.0` | Bind address. |
-| `PORT` | `8080` | Bind port. |
-| `WORKERS` | `1` | uvicorn workers (Python only). |
+| `HOST` | `127.0.0.1` (Mojo) / `0.0.0.0` (FastAPI) | Bind address. The Mojo binary/container default is loopback-only; the container image sets `HOST=0.0.0.0` and the Helm chart sets `gateway.host=0.0.0.0` inside the pod. |
+| `PORT` | `8080` | Bind port (both servers). |
+| `WORKERS` | `1` | Worker count (Mojo reactor workers; uvicorn workers on FastAPI). |
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
@@ -46,7 +46,9 @@ Every failure has one JSON object with a stable `error.code`. The body is never 
 | 403 | `permission_denied` | The model is outside the key's allow-list. |
 | 404 | `model_not_found` | No route or provider serves the model. |
 | 429 | `rate_limited` | Per-key RPM. Carries `retry-after` and `retry-after-ms`. |
+| 422 | `unsupported` | Strict fidelity refused a field the route cannot honour, or a non-degradable field (streaming/images/files/context) was unsupported. `error.param` names the field. |
 | 502 | `upstream_error` | The provider call failed. |
+| 502 | `structured_output_failed` | A requested `response_format` was not valid JSON or failed schema enforcement. Carries `x-og-structured-output: failed`. |
 | 503 | `provider_not_configured`, `provider_adapter_missing` | The route matched, but the provider cannot be called: it has no API key, or its adapter module is not installed. |
 
 The full code table, the retry headers, the streaming error event and the list of behaviour changes are in [docs/errors.md](errors.md).
@@ -54,6 +56,26 @@ The full code table, the retry headers, the streaming error event and the list o
 A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `provider_not_configured` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response.
 
 A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `provider_adapter_missing` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response.
+
+## Fidelity (`x-og-fidelity`)
+
+Requests may choose `x-og-fidelity: strict` or `best_effort` (default).
+`strict` refuses fields the selected route cannot honour with
+`422 unsupported` before dispatch; `best_effort` drops/approximates safely
+degradable fields and returns a JSON `x-og-degradation` response header.
+An invalid header value is `400 invalid_request`. See
+[docs/fidelity.md](fidelity.md) for the capability table, field mappings,
+degradation-report schema and structured-output failure signal.
+
+Route capability overrides can be set per `ROUTES_JSON` entry:
+
+```json
+{
+  "model": "local-writer",
+  "primary": "my.provider",
+  "capabilities": {"tools": false, "structured_output": false, "max_output_tokens": 2048}
+}
+```
 
 ## Routing table (`ROUTES_JSON`)
 

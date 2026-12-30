@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from opengateway.capabilities import ModelCapabilities, capabilities_for
 from opengateway.errors import ProviderNotConfiguredError
 from opengateway.providers.base import BaseProvider
 
@@ -45,6 +46,13 @@ class Router:
             _module_name_for(rule.fallback) if rule is not None and rule.fallback else None
         )
         return primary_module, fallback_module
+
+    def capabilities_for(self, model: str) -> ModelCapabilities:
+        """Return capability metadata for ``model``'s resolved route."""
+        from opengateway.mojo_bridge.routing import resolve_route
+
+        _rule, provider_module = resolve_route(model)
+        return capabilities_for(model, provider_module or None)
 
     def select_provider(self, model: str) -> BaseProvider | None:
         """Return the provider for ``model``, or ``None`` when no route matches.

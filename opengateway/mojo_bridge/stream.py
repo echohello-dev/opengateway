@@ -23,7 +23,20 @@ import threading
 import time
 from typing import Any
 
-from opengateway.errors import ProviderNotConfiguredError, upstream_stream_error_frame
+from opengateway.capabilities import capabilities_for
+from opengateway.errors import (
+    ProviderNotConfiguredError,
+    stream_error_frame,
+    upstream_stream_error_frame,
+)
+from opengateway.fidelity import (
+    check_structured_output,
+    extract_stream_delta_content,
+    negotiate_request,
+    parse_fidelity_policy,
+    structured_output_error,
+    structured_output_requirement,
+)
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -157,6 +170,8 @@ class StreamHandle:
     async def _run(self) -> None:
         total_tokens = 0
         stream_failed = False
+        content_parts: list[str] = []
+        requirement = structured_output_requirement(self._body)
         attempts = self._trace.attempts if self._trace is not None else None
         try:
             async for chunk in chat_stream_with_fallback(
@@ -169,8 +184,25 @@ class StreamHandle:
                 total_tokens = _extract_total_tokens(chunk) or total_tokens
                 if self._trace is not None:
                     self._trace.capture_stream_chunk(chunk)
+                piece = extract_stream_delta_content(chunk)
+                if piece:
+                    content_parts.append(piece)
                 self._offer(format_data_event(chunk))
-            self._offer(_DONE_FRAME)
+            failure = check_structured_output(requirement, "".join(content_parts))
+            if failure is not None:
+                stream_failed = True
+                if self._trace is not None:
+                    self._trace.finish_error(
+                        status_code=200,
+                        error_code="structured_output_failed",
+                        error_message=failure,
+                        route=self._route,
+                        provider=self._provider_from_attempts(),
+                        primary_provider=provider_name(self._primary_module),
+                    )
+                self._offer(stream_error_frame(structured_output_error(failure)))
+            else:
+                self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
             stream_failed = True
             logger.warning(
@@ -265,6 +297,7 @@ def start_streaming_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
     *,
     _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
@@ -291,11 +324,19 @@ def start_streaming_chat(
             )
         trace.take_request(body)
         _validate_request(body)
+        policy = parse_fidelity_policy(fidelity_header)
         _enforce_model_access(auth, body["model"])
         route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
         _enforce_budget(auth)
         _enforce_cost_cap(auth.max_cost_usd, route, body)
         _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+
+        # Fidelity negotiation runs synchronously before the pump thread (and
+        # before any SSE headers are written), so strict refusals are plain
+        # JSON errors on the Mojo server too.
+        capabilities = capabilities_for(str(body["model"]), resolved_primary)
+        negotiation = negotiate_request(body, capabilities, policy)
+        effective_body = negotiation.body
 
         # Pre-flight the primary provider's API key. Without this, the
         # pump thread would fail after we've already returned
@@ -333,7 +374,7 @@ def start_streaming_chat(
         _load_provider_class(resolved_primary)
 
         handle = StreamHandle(
-            body,
+            effective_body,
             primary_module=resolved_primary,
             fallback_module=fallback_module,
             key_id=auth.key_id,
@@ -341,7 +382,8 @@ def start_streaming_chat(
             route=route,
         )
         handle.start()
-        return {"status": 200, "handle": handle, "headers": []}
+        headers = [[name, value] for name, value in negotiation.headers().items()]
+        return {"status": 200, "handle": handle, "headers": headers}
     except Exception as exc:
         if trace is not None:
             trace.finish_error(

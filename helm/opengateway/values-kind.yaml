@@ -1,0 +1,58 @@
+# Local kind / k3s smoke-test values. NOT for production.
+# Pass to helm with: -f helm/opengateway/values-kind.yaml
+deploymentMode: managed
+
+image:
+  repository: opengateway
+  tag: mojo
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+gateway:
+  publicUrl: "http://localhost:8080"
+  allowInsecureHttp: true
+  existingSecret: opengateway-kind-secrets
+  trustedProxies:
+    - 127.0.0.1/32
+
+secrets:
+  create: true
+  name: opengateway-kind-secrets
+  masterKey: "sk-og-kind-local-master-key-change-me-0000000000"
+  fingerprintKey: "kind-local-fingerprint-key-change-me"
+  verifierRoot: "kind-local-verifier-root-change-me"
+  passwordPepper: "kind-local-password-pepper-change-me"
+  openaiApiKey: ""
+  anthropicApiKey: ""
+
+credentialKek:
+  mode: file
+  file:
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+
+migrations:
+  mode: hook
+
+postgres:
+  enabled: true
+  auth:
+    password: "kind-local-postgres-password"
+  persistence:
+    enabled: false
+
+redis:
+  enabled: true
+  persistence:
+    enabled: false
+
+ingress:
+  enabled: false
+
+pdb:
+  enabled: false
+
+topologySpreadConstraints:
+  enabled: false
