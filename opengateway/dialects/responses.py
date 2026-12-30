@@ -525,6 +525,7 @@ class ResponsesStreamTranslator:
         self._started = False
         self._message_item_id = f"msg_{uuid.uuid4().hex}"
         self._tool_item_ids: dict[int, str] = {}
+        self._tool_output_indices: dict[int, int] = {}
         self._open_tool_indices: set[int] = set()
 
     def _event(self, event_type: str, payload: dict[str, Any]) -> str:
@@ -610,7 +611,10 @@ class ResponsesStreamTranslator:
                     self._open_tool_indices.add(index)
                     item_id = f"fc_{uuid.uuid4().hex}"
                     self._tool_item_ids[index] = item_id
-                    output_index = index if getattr(self, "_message_opened", False) else index
+                    output_index = (1 if getattr(self, "_message_opened", False) else 0) + len(
+                        self._tool_output_indices
+                    )
+                    self._tool_output_indices[index] = output_index
                     item = {
                         "id": item_id,
                         "type": "function_call",
@@ -631,7 +635,7 @@ class ResponsesStreamTranslator:
                             "response.function_call_arguments.delta",
                             {
                                 "item_id": self._tool_item_ids[index],
-                                "output_index": index,
+                                "output_index": self._tool_output_indices.get(index, index),
                                 "delta": fn["arguments"],
                             },
                         )
@@ -686,16 +690,27 @@ class ResponsesStreamTranslator:
             )
 
         tool_calls = acc.tool_call_list()
-        for position, tool_call in enumerate(tool_calls):
-            output_index = position + (1 if getattr(self, "_message_opened", False) else 0)
-            item = function_call_output_item(tool_call)
-            item_id = self._tool_item_ids.get(position, item["id"])
-            item["id"] = item_id
-            frames.append(
-                self._event(
-                    "response.output_item.added", {"output_index": output_index, "item": item}
+        tool_indices = sorted(acc.tool_calls)
+        for _position, (index, tool_call) in enumerate(zip(tool_indices, tool_calls, strict=False)):
+            if index in self._tool_output_indices:
+                output_index = self._tool_output_indices[index]
+            else:
+                output_index = (1 if getattr(self, "_message_opened", False) else 0) + len(
+                    self._tool_output_indices
                 )
-            )
+                self._tool_output_indices[index] = output_index
+            item = function_call_output_item(tool_call)
+            item_id = self._tool_item_ids.get(index, item["id"])
+            item["id"] = item_id
+            if index not in self._open_tool_indices:
+                self._open_tool_indices.add(index)
+                self._tool_item_ids[index] = item_id
+                frames.append(
+                    self._event(
+                        "response.output_item.added",
+                        {"output_index": output_index, "item": item},
+                    )
+                )
             frames.append(
                 self._event(
                     "response.function_call_arguments.done",
