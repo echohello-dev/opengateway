@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import threading
 from collections.abc import AsyncGenerator, Callable
@@ -12,6 +13,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from opengateway.audit import list_audit_events, record_audit_event
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
@@ -24,6 +26,7 @@ from opengateway.config import get_settings
 from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
+    InvalidApiKeyError,
     InvalidJsonError,
     InvalidRequestError,
     ModelNotFoundError,
@@ -47,6 +50,7 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.ingest import ingest_otlp_payload
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_cost_cap,
@@ -75,6 +79,7 @@ from opengateway.traces import (
     new_trace,
     observability_status,
     provider_name,
+    recording_enabled,
     request_id_from_state,
     session_traces,
     set_runtime_recording,
@@ -127,12 +132,40 @@ async def get_virtual_key(
 
 
 async def get_admin_key(
+    request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
 ) -> VirtualKey:
     """Management endpoints accept admin/root keys only, never inference keys."""
+    ingest_token = get_settings().trace_ingest_token
+    if ingest_token:
+        raw_auth = request.headers.get("authorization", "")
+        supplied = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else None
+        if supplied and hmac.compare_digest(supplied, ingest_token):
+            raise InvalidApiKeyError("trace ingest token is write-only")
     if not virtual_key.is_admin:
         raise PermissionDeniedError("admin key required")
     return virtual_key
+
+
+async def get_ingest_token(request: Request) -> None:
+    """Authenticate the write-only OTLP ingest token.
+
+    Ingest is available only while trace recording is enabled; while
+    recording is off the route behaves as not found. The token is only
+    ever accepted on the write endpoint, never on read routes.
+    """
+    settings = get_settings()
+    if not recording_enabled(settings):
+        raise GatewayError("trace ingest is disabled", code="not_found")
+    configured = settings.trace_ingest_token
+    if not configured:
+        raise InvalidApiKeyError("trace ingest token is not configured")
+    raw_auth = request.headers.get("authorization", "")
+    supplied = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else None
+    if not supplied:
+        supplied = request.headers.get("x-og-ingest-token")
+    if not supplied or not hmac.compare_digest(supplied, configured):
+        raise InvalidApiKeyError("invalid trace ingest token")
 
 
 def _credential_service() -> Any:
@@ -633,7 +666,59 @@ async def observability_trace_recording(
             "trace recording is pinned by TRACE_ENABLED",
             code="setting_pinned",
         )
+    record_audit_event(
+        _virtual_key.key_id,
+        "observability.trace_recording",
+        "trace-recording",
+        details={"enabled": bool(payload.enabled)},
+    )
     return observability_status()
+
+
+@app.post("/observability/v1/traces")
+async def ingest_otlp_traces(
+    request: Request,
+    _ingest: None = Depends(get_ingest_token),
+) -> dict[str, Any]:
+    """OTLP/HTTP JSON trace ingest. Write-only ingest token required."""
+    raw = await request.body()
+    if not raw:
+        raise InvalidJsonError("empty request body")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise InvalidJsonError("request body must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise InvalidJsonError("request body must be a JSON object")
+    result = ingest_otlp_payload(payload)
+    response: dict[str, Any] = {
+        "partialSuccess": {},
+        "accepted": result["accepted"],
+        "rejected": result["rejected"],
+    }
+    if result["rejected"]:
+        response["partialSuccess"] = {"rejectedSpans": str(result["rejected"])}
+    return response
+
+
+@app.get("/admin/v1/audit")
+@app.get("/admin/v1/audit-log")
+@app.get("/observability/audit")
+@app.get("/observability/audit-log")
+async def audit_log(
+    limit: int = 100,
+    actor: str | None = None,
+    action: str | None = None,
+    target: str | None = None,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    events = list_audit_events(
+        limit=limit,
+        actor=actor,
+        action=action,
+        target=target,
+    )
+    return {"events": events, "count": len(events)}
 
 
 @app.get("/admin/v1/provider-credentials")
@@ -679,6 +764,12 @@ async def create_provider_credential(
         )
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _admin.key_id,
+        "credential.create",
+        body.name,
+        details={"provider": body.provider, "kind": body.kind or "key"},
+    )
     return JSONResponse(status_code=201, content={"credential": summary.to_dict()})
 
 
@@ -699,6 +790,12 @@ async def put_provider_credential(
         )
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _admin.key_id,
+        "credential.update",
+        name,
+        details={"provider": body.provider, "kind": body.kind or "key"},
+    )
     return {"credential": summary.to_dict()}
 
 
@@ -713,6 +810,12 @@ async def delete_provider_credential(
         summary = service.get_credential(name)
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _admin.key_id,
+        "credential.delete",
+        name,
+        details={"deleted": bool(deleted)},
+    )
     return {
         "name": name,
         "deleted": deleted,
