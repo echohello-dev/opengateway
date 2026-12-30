@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -12,8 +13,11 @@ from fastapi.testclient import TestClient
 
 from opengateway.config import get_settings
 from opengateway.main import app
-from opengateway.mojo_bridge import handle_chat
+from opengateway.mojo_bridge import auth as bridge_auth
+from opengateway.mojo_bridge import handle_chat, handle_chat_stream
+from opengateway.mojo_bridge.auth import _hash_key
 from opengateway.mojo_bridge.chat import _load_provider_class, _to_chat_request
+from opengateway.mojo_bridge.db import VirtualKeyRecord
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     chat_stream_with_fallback,
@@ -193,7 +197,11 @@ async def test_tool_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
     }
 
 
-def _mock_routes(monkeypatch: pytest.MonkeyPatch, primary: httpx.Response) -> list[str]:
+def _mock_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    primary: httpx.Response,
+    payloads: list[dict[str, Any]] | None = None,
+) -> list[str]:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setenv("OPENAI_API_KEY", "other")
     paths = []
@@ -202,6 +210,8 @@ def _mock_routes(monkeypatch: pytest.MonkeyPatch, primary: httpx.Response) -> li
         paths.append(request.url.path)
         body = json.loads(request.content)
         if request.url.path == "/v1/messages":
+            if payloads is not None:
+                payloads.append(body)
             assert "stream_options" not in body
             return primary
         assert body["model"] == "anthropic/claude-test"
@@ -397,3 +407,123 @@ def test_admission_reserves_the_larger_of_two_client_limits() -> None:
     body = {"messages": messages, "max_tokens": 64, "max_completion_tokens": 8192}
     assert _reserved(None, body) == 8192
     assert _reserved(None, {"messages": messages, "max_completion_tokens": "lots"}) == 4096
+
+
+def _virtual_key(monkeypatch: pytest.MonkeyPatch, **limits: Any) -> None:
+    """Admit ``sk-og-tenant`` with ``limits`` on both servers."""
+    record = VirtualKeyRecord(
+        **{
+            "key_id": "vk",
+            "name": "tenant",
+            "is_admin": False,
+            "models": None,
+            "max_budget": None,
+            "budget_used": 0.0,
+            "max_cost_usd": None,
+            "tpm_limit": None,
+            "rpm_limit": None,
+            **limits,
+        }
+    )
+    store = SimpleNamespace(
+        lookup=lambda key_hash: record if key_hash == _hash_key("sk-og-tenant") else None,
+        record_usage=lambda key_id, total_tokens: None,
+    )
+    monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
+    bridge_auth._cache.clear()
+
+
+def _send(server: str, body: dict[str, Any]) -> int:
+    """Status for ``body``, draining a bridge stream so the upstream call completes."""
+    auth = "Bearer sk-og-tenant"
+    if server == "fastapi":
+        client = TestClient(app)
+        return client.post(
+            "/v1/chat/completions", json=body, headers={"Authorization": auth}
+        ).status_code
+    if not body["stream"]:
+        return int(handle_chat(body, auth, "")["status"])
+    result = handle_chat_stream(body, auth, "")
+    if result["status"] == 200:
+        while result["handle"].next_chunk(5.0)[0] == 0:
+            pass
+    return int(result["status"])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.parametrize("server", ["fastapi", "bridge"])
+@pytest.mark.parametrize(
+    ("fields", "cap_usd", "status", "sent"),
+    [
+        ({}, 1.0, 200, 512),
+        ({}, 0.4, 429, None),
+        ({"max_completion_tokens": 8192}, 1.0, 429, None),
+        ({"max_completion_tokens": 8192}, 10.0, 200, 8192),
+        ({"max_tokens": 64}, 0.1, 200, 64),
+        ({"max_tokens": 2000}, 1.0, 429, None),
+        ({"max_tokens": 64, "max_completion_tokens": 8192}, 1.0, 429, None),
+        ({"max_tokens": 64, "max_completion_tokens": 8192}, 10.0, 200, 64),
+    ],
+)
+def test_cost_cap_covers_the_limit_sent_to_anthropic(
+    fields: dict[str, int],
+    cap_usd: float,
+    status: int,
+    sent: int | None,
+    server: str,
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # $1 per 1k output tokens, so the estimate in dollars is the limit / 1000.
+    rule = {
+        "model": "claude-test",
+        "primary": "anthropic",
+        "max_output_tokens": 512,
+        "output_price_per_1k": 1.0,
+    }
+    monkeypatch.setenv("ROUTES_JSON", json.dumps([rule]))
+    get_settings.cache_clear()
+    events = [_START, {"type": "message_stop"}]
+    response = (
+        httpx.Response(200, text=_sse(*events)) if stream else httpx.Response(200, json=_UPSTREAM)
+    )
+    payloads: list[dict[str, Any]] = []
+    paths = _mock_routes(monkeypatch, response, payloads)
+    _virtual_key(monkeypatch, max_cost_usd=cap_usd)
+    body = {
+        "model": "claude-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+        **fields,
+    }
+
+    assert _send(server, body) == status
+    assert [p["max_tokens"] for p in payloads] == ([sent] if sent else [])
+    assert len(paths) == len(payloads)
+
+
+@pytest.mark.parametrize("server", ["fastapi", "bridge"])
+@pytest.mark.parametrize(
+    ("fields", "reserved"), [({}, 512), ({"max_completion_tokens": 8192}, 8192)]
+)
+def test_tpm_reservation_uses_the_same_limit(
+    fields: dict[str, int], reserved: int, server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rule = {"model": "claude-test", "primary": "anthropic", "max_output_tokens": 512}
+    monkeypatch.setenv("ROUTES_JSON", json.dumps([rule]))
+    get_settings.cache_clear()
+    paths = _mock_routes(monkeypatch, httpx.Response(200, json=_UPSTREAM))
+    asked: list[int] = []
+    limiter = SimpleNamespace(
+        allow=lambda key_id, rpm_limit: True,
+        allow_tokens=lambda key_id, tpm_limit, tokens: asked.append(tokens) or False,
+    )
+    monkeypatch.setattr("opengateway.mojo_bridge.ratelimit.get_limiter", lambda: limiter)
+    _virtual_key(monkeypatch, tpm_limit=100)
+    messages = [{"role": "user", "content": "hi"}]
+    body = {"model": "claude-test", "messages": messages, "stream": False, **fields}
+
+    assert _send(server, body) == 429
+    prompt = estimate_request_tokens(None, {"messages": messages, "max_tokens": 0})
+    assert asked == [prompt + reserved]
+    assert paths == []
