@@ -73,9 +73,13 @@ workspaces where they hold an active workspace role. Workspace roles grant
 inside that workspace only.
 
 List endpoints enforce that boundary: workspace, key, user/role/invite,
-admin-key, budget/spend, alert/delivery and trace list/detail reads filter to
-accessible workspaces; requesting or mutating another workspace returns `403
-permission_denied`. Global routing configuration reads require
+admin-key, budget/spend, alert/delivery, audit and trace list/detail reads
+filter to accessible workspaces; requesting or mutating another workspace
+returns `403 permission_denied` (cross-workspace trace, delivery-retry and
+admin-key reads return `404 not_found` to avoid an existence oracle). Global
+alert evaluation/delivery processing requires organisation scope. Audit
+events carry a workspace id derived from their target so workspace-scoped
+principals only see their own events. Global routing configuration reads require
 `providers:read`, and router/strategy mutations require `providers:write`
 (owner/admin/operator or `admin` preset; workspace roles are read-only).
 
@@ -103,6 +107,13 @@ permission_denied`. Global routing configuration reads require
 |---|---|---|
 | `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | SQLite control-plane state path for dev/tests. |
+
+Every control-plane mutation is applied inside one store transaction
+(`BEGIN IMMEDIATE` in SQLite, `SELECT ... FOR UPDATE` in Postgres), so
+multiple replicas serialise read-modify-write updates and cannot lose a
+concurrent revocation, workspace pause or role change. Provider credential
+file updates use a shared process lock plus an advisory file lock for the
+same reason.
 
 `python -m opengateway.migrate migrate` creates the `control_plane_state`
 table and the `virtual_keys.workspace_id` migration. Control-plane keys

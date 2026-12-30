@@ -36,7 +36,7 @@ keys and provider keys are never stored in traces.
 | `x-og-session-id: <id>` | Groups requests into a session/trajectory. |
 | `x-og-project: <name>` | Project label for the request. |
 | `x-og-tags: a,b,c` | Comma-separated tags (deduplicated, max 32). |
-| `x-request-id: <id>` | Existing request-id echo; also the trace lookup key. Generated when absent. |
+| `x-request-id: <id>` | Request-id echo/correlation only. Inbound values are limited to 128 safe characters; invalid values are replaced with a generated id. Traces are stored under a server-generated collision-safe key, not the client header. |
 
 ## Configuration
 
@@ -60,8 +60,12 @@ trace's stored bytes are the serialised JSON payload size.
   Each replica records only its own traffic unless replicas share the
   database file (not recommended on network filesystems).
 - **Postgres** is used when `DATABASE_URL` is configured (or
-  `TRACE_STORE=postgres`). It creates the `trace_entries` table on first
-  use and is shared across replicas.
+  `TRACE_STORE=postgres`). It creates the `trace_entries` table once per store
+  instance and is shared across replicas. Synchronous trace/audit/response
+  store calls made from inside an async handler dispatch to a dedicated
+  storage event-loop thread instead of calling `asyncio.run` in the running
+  loop; SQLite writes are insert-or-ignore, and Postgres writes use
+  `ON CONFLICT DO NOTHING` so a trace record cannot overwrite another one.
 - The runtime recording toggle is **process-local** and resets on restart.
   Pin recording per deployment with `TRACE_ENABLED` when replicas must
   agree. A dashboard toggle only applies to the replica that served it.
@@ -80,7 +84,7 @@ require an admin key (`Authorization: Bearer <admin-key>`):
 |---|---|
 | `GET /observability/status` | `{state: "ok" \| "degraded" \| "disabled", recording, pinned, runtime_toggle_allowed, text_capture_enabled, backend, retention, last_error, per_replica}`. |
 | `GET /observability/traces?limit=50&session_id=&project=&model=&outcome=&status_code=` | Recent traces, newest first, without captured text. |
-| `GET /observability/traces/{request_id}` | Full trace for one request id (including captured text when opted in). |
+| `GET /observability/traces/{request_id}` | Full trace for one request id (including captured text when opted in). Lookup also accepts the internal trace key; scoped principals receive `404 not_found` for traces outside their workspace. |
 | `GET /observability/sessions/{session_id}` | All traces grouped by session/trajectory id. |
 | `POST /observability/trace-recording` | Body `{"enabled": true\|false}`. Changes the runtime toggle when `TRACE_ENABLED` is unset; returns `409 setting_pinned` when env pins it. |
 
@@ -205,15 +209,30 @@ The admin/root key is not accepted as an ingest token.
 
 Validation and response:
 
-- Body must be a JSON object with a `resourceSpans` array; each span needs
-  non-empty `traceId` and `spanId`. Missing/unknown fields, malformed JSON,
-  non-array `resourceSpans`, invalid spans or over 1000 spans return `400`
-  (`invalid_json` / `invalid_request`).
+- Body size and JSON nesting are bounded by `MAX_JSON_BODY_BYTES` (default
+  10 MiB) and `MAX_JSON_DEPTH` (default 64). Body must be a JSON object with a
+  `resourceSpans` array; each span needs non-empty `traceId` and `spanId`.
+  Missing/unknown fields, malformed JSON, non-array `resourceSpans`, invalid
+  spans, over 1000 spans, more than 128 attributes per span, attribute
+  nesting deeper than 8, arrays/maps over 128 items or strings over 8192
+  characters return `400` (`invalid_json` / `invalid_request`).
 - Each span is normalised into the trace store with its raw span/resource/
   scope kept under `otlp`, `source: "otlp"`, and a store key of
   `otlp:<traceId>:<spanId>` (multiple spans from one trace are stored
   individually). Ingested spans are not re-exported. Retention/order uses
-  receipt time so replaying historical spans is not immediately swept.
+  receipt time so replaying historical spans is not immediately swept. The
+  batch is persisted off the request event loop and performs one retention
+  sweep at the end instead of one per span.
+- **Server policy is authoritative.** Prompt/response/tool text
+  (`gateway.prompt_text`, `gateway.response_text`, `gateway.tool_text`,
+  `gen_ai.prompt`, `gen_ai.completion`) and the corresponding raw span
+  attributes are only stored when `TRACE_CAPTURE_TEXT=true`; otherwise they
+  are stripped from both the normalised record and `otlp.span`. Client
+  `gateway.workspace`, `gateway.key_id`, `gateway.key_masked` and
+  `gateway.cost_usd` attributes are ignored. When
+  `TRACE_INGEST_WORKSPACE_ID` is configured every ingested span is pinned to
+  that workspace; without it ingested spans carry no workspace and are only
+  visible to org-wide readers.
 - Success returns `200` with `{"partialSuccess": {}, "accepted": n,
   "rejected": 0}`; conversion/storage failures are reported in
   `partialSuccess.rejectedSpans` and `rejected`.
@@ -254,6 +273,10 @@ Configuration:
 | `AUDIT_RETENTION_MAX_EVENTS` | `100000` | Maximum retained audit events; oldest deleted first. Aliases: `AUDIT_MAX_EVENTS`, `AUDIT_RETENTION_EVENTS`. |
 | `AUDIT_RETENTION_MAX_COUNT` | _(unset)_ | Optional second count cap; the tighter of count/events wins. |
 | `AUDIT_SWEEP_INTERVAL_SECONDS` | `0` | Minimum interval between automatic sweeps (`0` = every write). |
+
+Audit reads are workspace-scoped: workspace-scoped admin keys and
+non-org-admin sessions only see events carrying an accessible
+`workspace_id`; global/unqualified events require organisation scope.
 
 Read API (admin/root key required; ingest token rejected):
 

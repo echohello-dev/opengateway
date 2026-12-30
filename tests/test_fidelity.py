@@ -734,3 +734,90 @@ def test_structured_output_failure_still_records_usage(
         headers=ROOT,
     )
     assert response.status_code == 502
+
+
+def test_json_schema_pattern_length_and_nesting_are_bounded(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = "opengateway.providers.fake_schema_limits"
+    _install_fake_provider(monkeypatch, module, content='{"a":"aaa"}')
+    _configure_route(monkeypatch, model="schema-limits", module_name=module)
+    bad_pattern = _chat(
+        "schema-limits",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string", "pattern": "(a+)+$"}},
+                },
+            },
+        },
+    )
+    response = _bridge_post(client, bad_pattern)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert "pattern" in response.json()["error"]["message"]
+
+    deep_schema: dict[str, Any] = {"type": "string"}
+    for _ in range(40):
+        deep_schema = {"type": "object", "properties": {"next": deep_schema}}
+    deep = _chat(
+        "schema-limits",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": deep_schema},
+        },
+    )
+    deep_response = _bridge_post(client, deep)
+    assert deep_response.status_code == 400
+    assert "depth" in deep_response.json()["error"]["message"]
+
+    nodes: dict[str, Any] = {
+        "type": "object",
+        "properties": {f"field_{i}": {"type": "string"} for i in range(1100)},
+    }
+    too_many = _chat(
+        "schema-limits",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": nodes},
+        },
+    )
+    nodes_response = _bridge_post(client, too_many)
+    assert nodes_response.status_code == 400
+    assert "node count" in nodes_response.json()["error"]["message"]
+
+    good = _chat(
+        "schema-limits",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string", "pattern": "^a+$"}},
+                },
+            },
+        },
+    )
+    assert _bridge_post(client, good).status_code == 200
+
+
+def test_capabilities_for_targets_uses_strictest_intersection() -> None:
+    from types import SimpleNamespace
+
+    from opengateway.capabilities import capabilities_for_targets
+
+    combined = capabilities_for_targets(
+        "gpt-4o-mini",
+        [
+            SimpleNamespace(module="opengateway.providers.openai"),
+            SimpleNamespace(module="opengateway.providers.anthropic"),
+        ],
+    )
+    assert combined.tools is True
+    assert combined.structured_output is False
+    assert combined.files is False
+    assert combined.max_output_tokens == 8_192

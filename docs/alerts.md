@@ -52,7 +52,11 @@ key does not mark it for another.
 Admin/root keys default to the `admin` role. Control-plane admin keys map
 their preset to alert roles (`finance` -> finance, `viewer` -> viewer,
 `workspace-admin` -> workspace_admin, `operator`/`admin` -> admin) and
-workspace-scoped credentials only see alerts in their workspace.
+workspace-scoped credentials only see alerts in their workspace. Alerts
+without a `workspace_id`/`org_id` (for example unqualified key/person budget
+alerts) are hidden from scoped principals by default. Alert-delivery list
+and retry endpoints enforce the same workspace boundary; cross-workspace
+retry requests return `404 not_found`.
 Control-plane dashboard sessions map active organisation roles (`owner`,
 `admin`, `viewer`, `member`). Inference keys inherit their owning user's
 active organisation/workspace role from the control-plane key lookup;

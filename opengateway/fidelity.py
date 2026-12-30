@@ -53,6 +53,105 @@ WEB_SEARCH_FIELDS = ("web_search", "web_search_options")
 WEB_SEARCH_TOOL_TYPES = frozenset({"web_search", "web_search_preview"})
 IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
 FILE_PART_TYPES = frozenset({"file", "input_file", "file_url"})
+MAX_SCHEMA_DEPTH = 32
+MAX_SCHEMA_NODES = 1000
+MAX_PATTERN_LENGTH = 256
+
+
+def _unsafe_pattern(pattern: str) -> bool:
+    """Conservatively reject patterns that can cause catastrophic backtracking."""
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        return True
+    lowered = pattern
+    # A repeated group containing a quantifier or alternation is the common
+    # catastrophic-backtracking shape (e.g. ``(a+)+``, ``(a|aa)+``).
+    index = 0
+    in_class = False
+    escaped = False
+    while index < len(lowered):
+        char = lowered[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\":
+            escaped = True
+            index += 1
+            continue
+        if char == "[":
+            in_class = True
+        elif char == "]":
+            in_class = False
+        elif char == "(" and not in_class:
+            depth = 1
+            cursor = index + 1
+            inner_class = False
+            inner_escape = False
+            has_quantifier = False
+            has_alternation = False
+            while cursor < len(lowered) and depth > 0:
+                current = lowered[cursor]
+                if inner_escape:
+                    inner_escape = False
+                elif current == "\\":
+                    inner_escape = True
+                elif current == "[":
+                    inner_class = True
+                elif current == "]":
+                    inner_class = False
+                elif not inner_class and current == "(":
+                    depth += 1
+                elif not inner_class and current == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif not inner_class and current in "+*{?":
+                    has_quantifier = True
+                elif not inner_class and current == "|":
+                    has_alternation = True
+                cursor += 1
+            if cursor < len(lowered) and lowered[cursor] == ")":
+                after = cursor + 1
+                if (
+                    after < len(lowered)
+                    and lowered[after] in "+*{?"
+                    and (has_quantifier or has_alternation)
+                ):
+                    return True
+        index += 1
+    return False
+
+
+def validate_json_schema_definition(schema: Any) -> None:
+    """Bound client-supplied JSON Schema depth/nodes and reject unsafe regexes."""
+    if not isinstance(schema, (dict, list, bool)):
+        return
+    stack: list[tuple[Any, int]] = [(schema, 0)]
+    nodes = 0
+    while stack:
+        current, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_SCHEMA_NODES:
+            raise InvalidRequestError(
+                f"response_format schema exceeds maximum node count ({MAX_SCHEMA_NODES})"
+            )
+        if depth > MAX_SCHEMA_DEPTH:
+            raise InvalidRequestError(
+                f"response_format schema exceeds maximum depth ({MAX_SCHEMA_DEPTH})"
+            )
+        if isinstance(current, dict):
+            pattern = current.get("pattern")
+            if isinstance(pattern, str) and _unsafe_pattern(pattern):
+                raise InvalidRequestError(
+                    "response_format schema pattern is too long or too complex"
+                )
+            for value in current.values():
+                if isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+        elif isinstance(current, list):
+            for value in current:
+                if isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
 
 
 def parse_fidelity_policy(header_value: str | None) -> FidelityPolicy:
@@ -369,6 +468,8 @@ def structured_output_requirement(body: dict[str, Any]) -> StructuredOutputRequi
             schema = raw_schema
         if isinstance(json_schema.get("name"), str):
             name = json_schema["name"]
+    if schema is not None:
+        validate_json_schema_definition(schema)
     return StructuredOutputRequirement(kind="json_schema", schema=schema, name=name)
 
 
@@ -390,12 +491,20 @@ def _matches_type(value: Any, expected: str) -> bool:
     return True
 
 
-def _validate_schema(instance: Any, schema: Any, path: str = "$") -> str | None:
+def _validate_schema(
+    instance: Any,
+    schema: Any,
+    path: str = "$",
+    *,
+    _depth: int = 0,
+) -> str | None:
     """Validate the JSON Schema subset commonly used by structured output."""
     if schema is True or not isinstance(schema, dict):
         return None
     if schema is False:
         return f"{path}: schema is false"
+    if _depth > MAX_SCHEMA_DEPTH:
+        return f"{path}: schema exceeds maximum depth"
 
     expected_type = schema.get("type")
     if isinstance(expected_type, str):
@@ -416,13 +525,17 @@ def _validate_schema(instance: Any, schema: Any, path: str = "$") -> str | None:
         branches = schema.get(combinator)
         if isinstance(branches, list):
             for branch in branches:
-                error = _validate_schema(instance, branch, path)
+                error = _validate_schema(instance, branch, path, _depth=_depth + 1)
                 if error is not None:
                     return error
     for combinator in ("anyOf", "oneOf"):
         branches = schema.get(combinator)
         if isinstance(branches, list) and branches:
-            matches = [b for b in branches if _validate_schema(instance, b, path) is None]
+            matches = [
+                b
+                for b in branches
+                if _validate_schema(instance, b, path, _depth=_depth + 1) is None
+            ]
             if combinator == "anyOf" and not matches:
                 return f"{path}: does not match any schema in anyOf"
             if combinator == "oneOf" and len(matches) != 1:
@@ -438,7 +551,9 @@ def _validate_schema(instance: Any, schema: Any, path: str = "$") -> str | None:
         if isinstance(properties, dict):
             for key, subschema in properties.items():
                 if key in instance:
-                    error = _validate_schema(instance[key], subschema, f"{path}.{key}")
+                    error = _validate_schema(
+                        instance[key], subschema, f"{path}.{key}", _depth=_depth + 1
+                    )
                     if error is not None:
                         return error
         additional = schema.get("additionalProperties")
@@ -449,7 +564,7 @@ def _validate_schema(instance: Any, schema: Any, path: str = "$") -> str | None:
         elif isinstance(additional, dict) and isinstance(properties, dict):
             for key, value in instance.items():
                 if key not in properties:
-                    error = _validate_schema(value, additional, f"{path}.{key}")
+                    error = _validate_schema(value, additional, f"{path}.{key}", _depth=_depth + 1)
                     if error is not None:
                         return error
 
@@ -457,12 +572,12 @@ def _validate_schema(instance: Any, schema: Any, path: str = "$") -> str | None:
         items = schema.get("items")
         if isinstance(items, dict):
             for index, value in enumerate(instance):
-                error = _validate_schema(value, items, f"{path}[{index}]")
+                error = _validate_schema(value, items, f"{path}[{index}]", _depth=_depth + 1)
                 if error is not None:
                     return error
         elif isinstance(items, list):
             for index, (value, subschema) in enumerate(zip(instance, items, strict=False)):
-                error = _validate_schema(value, subschema, f"{path}[{index}]")
+                error = _validate_schema(value, subschema, f"{path}[{index}]", _depth=_depth + 1)
                 if error is not None:
                     return error
 
@@ -507,6 +622,10 @@ def check_structured_output(
             return "response content is not a JSON object"
         return None
     if requirement.schema is not None:
+        try:
+            validate_json_schema_definition(requirement.schema)
+        except InvalidRequestError as exc:
+            return str(exc.message)
         error = _validate_schema(parsed, requirement.schema)
         if error is not None:
             return error

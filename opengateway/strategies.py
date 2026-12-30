@@ -36,6 +36,31 @@ DEFAULT_INPUT_TOKENS = 1000
 DEFAULT_OUTPUT_TOKENS = 500
 DEFAULT_INPUT_WEIGHT = 0.5
 DEFAULT_OUTPUT_WEIGHT = 0.5
+MAX_FILTER_DEPTH = 16
+MAX_FILTER_CHILDREN = 64
+_STRATEGY_FIELDS = frozenset(
+    {
+        "id",
+        "type",
+        "strategy",
+        "kind",
+        "schema",
+        "version",
+        "pipeline",
+        "steps",
+        "filter",
+        "sort",
+        "metric_versions",
+        "price",
+        "price_weights",
+        "blended_price",
+        "token_assumption",
+        "tokens",
+        "task_tokens",
+    }
+)
+_FILTER_FIELDS = frozenset({"fact", "op", "value", *FILTER_OPS, "gte", "lte", "gt", "lt"})
+_SORT_FIELDS = frozenset({"fact", "order", "direction"})
 
 StrategyKind = Literal["ordered", "cheapest", "highest_quality", "custom"]
 
@@ -164,7 +189,9 @@ def _normalise_fact_name(fact: Any) -> str | None:
     return None
 
 
-def _parse_filter_node(raw: Any) -> FilterNode:
+def _parse_filter_node(raw: Any, *, _depth: int = 0) -> FilterNode:
+    if _depth > MAX_FILTER_DEPTH:
+        raise _invalid(f"strategy filter nesting exceeds maximum depth ({MAX_FILTER_DEPTH})")
     if not isinstance(raw, dict):
         raise _invalid("strategy filter condition must be an object")
     if "and" in raw:
@@ -173,11 +200,17 @@ def _parse_filter_node(raw: Any) -> FilterNode:
         children_raw = raw.get("and")
         if not isinstance(children_raw, list) or not children_raw:
             raise _invalid("strategy filter 'and' must be a non-empty list")
+        if len(children_raw) > MAX_FILTER_CHILDREN:
+            raise _invalid(f"strategy filter 'and' supports at most {MAX_FILTER_CHILDREN} children")
         return FilterNode(
-            op="and", children=tuple(_parse_filter_node(item) for item in children_raw)
+            op="and",
+            children=tuple(_parse_filter_node(item, _depth=_depth + 1) for item in children_raw),
         )
     if "or" in raw:
         raise _invalid("strategy filter operator 'or' is not supported")
+    unknown = sorted(set(raw) - _FILTER_FIELDS)
+    if unknown:
+        raise _invalid(f"unsupported filter field: {unknown[0]!r}")
     fact = _normalise_fact_name(raw.get("fact"))
     op = raw.get("op")
     value = raw.get("value")
@@ -223,6 +256,9 @@ def _parse_sort_keys(raw: Any) -> tuple[SortKey, ...]:
     for item in items:
         if not isinstance(item, dict):
             raise _invalid("strategy sort key must be an object")
+        unknown = sorted(set(item) - _SORT_FIELDS)
+        if unknown:
+            raise _invalid(f"unsupported sort field: {unknown[0]!r}")
         fact = _normalise_fact_name(item.get("fact"))
         order = item.get("order", item.get("direction", "desc"))
         if fact is None:
@@ -388,6 +424,9 @@ def validate_strategy(
     """Validate a strategy definition, raising 400 ``invalid_strategy``."""
     if not isinstance(spec, Mapping):
         raise _invalid("strategy definition must be an object")
+    unknown_fields = sorted(set(spec) - _STRATEGY_FIELDS)
+    if unknown_fields:
+        raise _invalid(f"unsupported strategy field: {unknown_fields[0]!r}")
     raw_id = strategy_id if strategy_id is not None else spec.get("id")
     if raw_id is not None and (not isinstance(raw_id, str) or not raw_id):
         raise _invalid("strategy id must be a non-empty string")
