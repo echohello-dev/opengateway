@@ -1,18 +1,18 @@
-"""Routing layer for the Mojo bridge (issues #4, #132, #133).
+"""Routing layer for the Mojo bridge (issue #4).
 
-Pure helpers shared by the streaming and non-streaming paths:
+Two responsibilities, both pure helpers so the bridge stays symmetric
+between the streaming and non-streaming paths:
 
-1. ``resolve_route``: legacy compatibility helper returning a ``RouteRule``
-   and primary provider module for a model. Delegates to the model catalogue
-   for canonical IDs, legacy aliases and ``MODELS_JSON`` routes.
-2. ``resolve_model`` (in ``opengateway.catalogue``): canonical resolution of a
-   request model to an ordered provider list, including request provider
-   controls.
-3. ``estimate_request_cost_usd``: best-effort upper bound on request cost for
-   the per-key ``max_cost_usd`` cap.
-4. ``chat_with_fallback`` / ``chat_stream_with_fallback``: try providers in
-   order, retrying retryable failures across the configured list. Streaming
-   falls back only before the first frame is queued.
+1. ``resolve_route``: look up the ``RouteRule`` for a model. Returns
+   ``None`` when the model has no explicit rule; the bridge then falls
+   back to the legacy prefix-based provider selection.
+2. ``estimate_request_cost_usd``: best-effort upper bound on what this
+   request will cost upstream. Drives the per-key ``max_cost_usd`` cap.
+3. ``chat_with_fallback``: try the primary provider, and on a retryable
+   failure (5xx / 429 / connection or timeout error) try a configured
+   fallback provider exactly once. Streaming variant falls back only
+   before the first frame is queued (mid-stream fallback would violate
+   the SSE client contract).
 """
 
 from __future__ import annotations
@@ -28,13 +28,9 @@ from opengateway.catalogue import (
     PREFIX_TO_MODULE,
     ProviderTarget,
     build_catalogue,
-    module_for_provider,
     order_route_offers,
     prefix_to_module,
     provider_id_for,
-    provider_requires_key,
-    resolve_provider_api_key_for_module,
-    resolve_provider_base_url_for_module,
 )
 from opengateway.config import RouteRule, get_settings
 from opengateway.errors import ProviderNotConfiguredError
@@ -50,7 +46,10 @@ _OpenAIEnvelope = dict[str, Any]
 # for a cap.
 _CHARS_PER_TOKEN = 4
 
-# Kept for the streaming preflight/legacy helpers.
+
+# Provider module name → settings field name. Keep this table small:
+# adding a provider means adding both a key here and a row to the
+# default ``_PREFIX_ROUTE`` fallback.
 _PROVIDER_MODULE_TO_SETTINGS_API_KEY = {
     "opengateway.providers.openai": "openai_api_key",
     "opengateway.providers.anthropic": "anthropic_api_key",
@@ -61,6 +60,10 @@ _PROVIDER_MODULE_TO_SETTINGS_BASE_URL = {
     "opengateway.providers.anthropic": "anthropic_base_url",
 }
 
+# Legacy prefix-based fallback when ``settings.routes`` is empty.
+# Mirrors ``opengateway/mojo/main.mojo::_select_provider_module`` and
+# ``opengateway/mojo/test_router.mojo::select_provider_module``. Drift
+# is guarded by ``tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router``.
 _PREFIX_TO_MODULE = PREFIX_TO_MODULE
 
 
@@ -78,11 +81,10 @@ def resolve_provider_module(model: str) -> str:
 def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | None, str]:
     """Return the ``RouteRule`` for ``model`` (or ``None``) and provider module.
 
-    Legacy ``ROUTES_JSON`` exact rules win first, preserving pre-#132
-    behaviour. Catalogue entries built from ``ROUTES_JSON`` / ``MODELS_JSON``
-    resolve canonical IDs and aliases; built-in/prefix models keep the legacy
-    ``(None, module)`` shape so the dollar cap is skipped when no explicit
-    pricing rule exists.
+    Legacy ``ROUTES_JSON`` exact rules win first. Catalogue entries built
+    from ``ROUTES_JSON`` / ``MODELS_JSON`` resolve canonical IDs and aliases;
+    built-in/prefix models keep the legacy ``(None, module)`` shape so the
+    dollar cap is skipped when no explicit pricing rule exists.
     """
     settings = get_settings()
     catalogue = build_catalogue(settings)
@@ -90,7 +92,7 @@ def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | Non
         if rule.model == model:
             provider = provider_id_for(rule.primary)
             spec = catalogue.providers.get(provider)
-            module = spec.module if spec is not None else module_for_provider(rule.primary)
+            module = spec.module if spec is not None else _module_name_for(rule.primary)
             return rule, module
 
     entry = catalogue.find(model)
@@ -122,30 +124,126 @@ def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | Non
 
     if default_module:
         return None, default_module
-    return None, prefix_to_module(model)
+    return None, _prefix_to_module(model)
 
 
 def _module_name_for(provider: str) -> str:
-    """Translate a short provider name into a fully-qualified module path."""
-    return module_for_provider(provider)
+    """Translate a ``RouteRule.primary`` / ``fallback`` short name into a
+    fully-qualified module path. ``openai`` → ``opengateway.providers.openai``,
+    ``anthropic`` → ``opengateway.providers.anthropic``. Unknown names
+    pass through as ``opengateway.providers.<name>`` so custom adapters
+    registered under ``opengateway/providers/`` work without an explicit
+    mapping here.
+    """
+    if "." in provider:
+        return provider
+    return f"opengateway.providers.{provider}"
 
 
 def _prefix_to_module(model: str) -> str:
     return prefix_to_module(model)
 
 
-def resolve_provider_api_key(provider_module: str) -> str | None:
-    """Return the configured API key for ``provider_module``, or ``None``."""
-    return resolve_provider_api_key_for_module(provider_module)
+def resolve_provider_api_key(
+    provider_module: str, *, workspace_id: str | None = None
+) -> str | None:
+    """Return the configured API key for ``provider_module``, or ``None``.
+
+    Uses the credential store precedence (workload identity > key pool >
+    stored credential > environment), without consuming a rotate-pool
+    cursor or advancing health state.
+    """
+    from opengateway.credentials.service import get_credential_service
+
+    service = get_credential_service()
+    dispatch = service.resolve_provider_credential(
+        provider_module,
+        workspace_id=workspace_id,
+        advance=False,
+    )
+    if dispatch is None:
+        from opengateway.catalogue import configured_api_key_for_module
+
+        return configured_api_key_for_module(provider_module)
+    return dispatch.api_key
 
 
 def resolve_provider_base_url(provider_module: str) -> str | None:
     """Return the configured base URL override for ``provider_module``."""
-    return resolve_provider_base_url_for_module(provider_module)
+    from opengateway.credentials.service import get_credential_service
+
+    service = get_credential_service()
+    provider = provider_module.rsplit(".", 1)[-1]
+    return service._base_url_for(provider_module, provider)
+
+
+def _provider_requires_credential(provider_module: str) -> bool:
+    if provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
+        return True
+    try:
+        from opengateway.catalogue import provider_requires_key
+
+        if provider_requires_key(provider_module):
+            return True
+    except Exception:
+        pass
+    from opengateway.credentials.service import get_credential_service
+
+    service = get_credential_service()
+    provider = provider_module.rsplit(".", 1)[-1]
+    try:
+        if service.find_pool(provider) is not None:
+            return True
+        return service._principal_for(provider) is not None
+    except Exception:
+        return False
+
+
+def preflight_provider_credential(
+    provider_module: str, *, workspace_id: str | None = None
+) -> str | None:
+    from opengateway.credentials.service import get_credential_service
+
+    result = get_credential_service().preflight_provider_credential(
+        provider_module, workspace_id=workspace_id
+    )
+    if result is not None:
+        return result
+    try:
+        from opengateway.catalogue import (
+            configured_api_key_for_module,
+            provider_requires_key,
+        )
+
+        if provider_requires_key(provider_module):
+            return configured_api_key_for_module(provider_module)
+    except Exception:
+        pass
+    return None
+
+
+def is_credential_failure(exc: BaseException) -> bool:
+    """True when a provider failure should cool a key-pool entry.
+
+    Covers authentication/quota answers (401, 403, 429), 5xx, and
+    transport-level connection/timeout failures. A malformed request
+    (400/404/422) does not blame the credential.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status in (401, 403, 429) or status >= 500
+    return is_retryable_error(exc)
 
 
 def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
-    """Upper-bound estimate of the upstream dollar cost for ``body``."""
+    """Upper-bound estimate of the upstream dollar cost for ``body``.
+
+    Inputs are estimated by JSON-serialising the messages and dividing
+    by ``_CHARS_PER_TOKEN``; outputs are bounded by either the
+    request's ``max_tokens`` (when present) or the rule's
+    ``max_output_tokens`` (when set). Worst-case is the right bias for
+    a cost cap.
+    """
     try:
         prompt_chars = len(json.dumps(body.get("messages", []), default=str))
     except (TypeError, ValueError):
@@ -156,6 +254,9 @@ def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
     if max_completion is None:
         max_completion = rule.max_output_tokens
     if max_completion is None:
+        # Last-resort ceiling so a misconfigured rule can't make the
+        # estimate silently zero. 4k is a common default for cheap
+        # models and won't over-estimate by orders of magnitude.
         max_completion = 4096
 
     prompt_cost = (prompt_tokens / 1000.0) * rule.input_price_per_1k
@@ -164,7 +265,21 @@ def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
 
 
 def is_retryable_error(exc: BaseException) -> bool:
-    """True for failures where retrying another provider is likely to succeed."""
+    """True for failures where a same-request retry against another
+    provider is likely to succeed.
+
+    Covers the canonical transient set: 5xx upstream, 429 too-many-
+    requests, and transport-level connection / timeout errors. 4xx
+    other than 429 (auth, validation, schema) are *not* retryable.
+    The request is broken, not the provider.
+
+    httpx 0.28 ``ConnectTimeout`` subclasses ``TimeoutException`` only,
+    not ``ConnectError``. ``ReadError`` and ``WriteError`` subclass
+    ``NetworkError``, not ``ConnectError``. Listing the bases (plus
+    those two network errors) matches the documented connection /
+    timeout contract. ``CloseError`` stays out: it can fire while
+    releasing a connection after the response was already received.
+    """
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return status >= 500 or status == 429
@@ -185,58 +300,200 @@ def is_retryable_error(exc: BaseException) -> bool:
 
 
 class _RetryableError(RuntimeError):
-    """Internal signal: a provider call failed with a retryable error."""
+    """Internal signal: a provider call failed with a retryable error.
+
+    Raised by the chat helpers in this module when ``chat_with_fallback``
+    should swap to the configured fallback provider. Carries the original
+    exception so the bridge can surface it when both providers fail.
+    """
 
     def __init__(self, original: BaseException) -> None:
         super().__init__(str(original))
         self.original = original
 
 
-def _provider_call_kwargs(provider_module: str, body: dict[str, Any]) -> tuple[str, str | None]:
+def _resolve_dispatch(provider_module: str, workspace_id: str | None = None) -> Any:
+    """Resolve dispatch credentials, enforcing missing-key rules.
+
+    Returns a ``ResolvedDispatch`` (possibly with an empty key for custom
+    test adapters) or raises ``ProviderNotConfiguredError``.
+    """
+    from opengateway.credentials.service import ResolvedDispatch, get_credential_service
+
+    service = get_credential_service()
+    provider = provider_module.rsplit(".", 1)[-1]
+    dispatch = service.resolve_provider_credential(
+        provider_module,
+        workspace_id=workspace_id,
+        advance=True,
+    )
+    if dispatch is None:
+        try:
+            from opengateway.catalogue import (
+                configured_api_key_for_module,
+                provider_requires_key,
+            )
+
+            catalogue_requires = provider_requires_key(provider_module)
+        except Exception:
+            catalogue_requires = False
+            configured_api_key_for_module = None  # type: ignore[assignment]
+        if (
+            provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
+            or service.find_pool(provider) is not None
+            or catalogue_requires
+        ):
+            direct = (
+                configured_api_key_for_module(provider_module)
+                if configured_api_key_for_module is not None
+                else None
+            )
+            if direct:
+                return ResolvedDispatch(
+                    api_key=direct,
+                    base_url=resolve_provider_base_url(provider_module),
+                    source="environment",
+                )
+            raise ProviderNotConfiguredError(provider_module)
+        return ResolvedDispatch(
+            api_key="",
+            base_url=resolve_provider_base_url(provider_module),
+            source="unset",
+        )
+    return dispatch
+
+
+def _provider_call_kwargs(
+    provider_module: str,
+    body: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> tuple[str, str | None]:
     """Resolve the API key + base URL for ``provider_module``.
 
-    Only enforces "API key configured" for modules that require a key
-    (built-in keyed adapters or ``PROVIDERS_JSON`` custom entries with
-    ``requires_key: true``).
+    Only enforces "API key configured" for modules with a registered
+    key field (``openai``, ``anthropic``) or a configured key pool /
+    workload identity principal. Custom adapters and test stubs that
+    don't need a real key are passed through; their provider class can
+    decide what to do with ``""``.
     """
-    api_key = resolve_provider_api_key(provider_module)
-    if not api_key and provider_requires_key(provider_module):
-        raise ProviderNotConfiguredError(provider_module)
-    return api_key or "", resolve_provider_base_url(provider_module)
+    dispatch = _resolve_dispatch(provider_module, workspace_id)
+    return dispatch.api_key, dispatch.base_url
 
 
 async def _close_provider(provider: Any) -> None:
+    """Close ``provider`` when it defines an async ``close`` hook."""
     close = getattr(provider, "close", None)
     if close is not None:
         await close()
 
 
-async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIEnvelope:
-    """Run a single non-streaming provider call."""
+async def _provider_chat(
+    provider_module: str,
+    body: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> _OpenAIEnvelope:
+    """Run a single non-streaming provider call, mapping transient
+    failures to ``_RetryableError`` so ``chat_with_fallback`` can pick them
+    up, and mapping non-retryable upstream HTTP errors to a plain
+    ``RuntimeError`` so the bridge surfaces them as 502 (the
+    conventional OpenAI-shaped upstream-error code).
+
+    When the provider uses a key pool, a retryable credential failure
+    cools the selected entry and retries another healthy entry once
+    before surfacing the failure.
+    """
+    from opengateway.credentials.service import get_credential_service
     from opengateway.mojo_bridge.chat import (
         _load_provider_class,
         _to_chat_request,
         _to_openai_response,
     )
 
-    api_key, base_url = _provider_call_kwargs(provider_module, body)
-    provider_cls = _load_provider_class(provider_module)
-    provider = provider_cls(api_key=api_key, base_url=base_url)
-    try:
-        request = _to_chat_request(body)
-        response = await provider.chat(request)
-    except Exception as exc:
-        if is_retryable_error(exc):
-            raise _RetryableError(exc) from exc
-        if isinstance(exc, httpx.HTTPStatusError):
-            raise RuntimeError(
-                f"upstream provider {provider_module} returned {exc.response.status_code}"
-            ) from exc
-        raise
-    finally:
-        await _close_provider(provider)
+    service = get_credential_service()
+    tried: set[str] = set()
+    last_exc: BaseException | None = None
+    while True:
+        try:
+            dispatch = _resolve_dispatch(provider_module, workspace_id)
+        except ProviderNotConfiguredError:
+            if last_exc is not None and is_retryable_error(last_exc):
+                raise _RetryableError(last_exc) from last_exc
+            raise
+        provider_cls = _load_provider_class(provider_module)
+        provider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+        try:
+            request = _to_chat_request(body)
+            response = await provider.chat(request)
+        except Exception as exc:
+            if dispatch.pool_provider and dispatch.pool_entry_id:
+                retryable_credential = is_credential_failure(exc)
+                service.report_pool_failure(
+                    dispatch.pool_provider,
+                    dispatch.pool_entry_id,
+                    retryable=retryable_credential,
+                )
+                tried.add(dispatch.pool_entry_id)
+                if retryable_credential and service.pool_has_eligible_other(
+                    dispatch.pool_provider,
+                    workspace_id=workspace_id,
+                    exclude_ids=tried,
+                ):
+                    last_exc = exc
+                    continue
+            if is_retryable_error(exc):
+                raise _RetryableError(exc) from exc
+            if isinstance(exc, httpx.HTTPStatusError):
+                # Non-retryable upstream HTTP error (4xx other than 429):
+                # the bridge should return 502 upstream_error, not 500
+                # internal_error, since this is the provider failing, not
+                # us.
+                raise RuntimeError(
+                    f"upstream provider {provider_module} returned {exc.response.status_code}"
+                ) from exc
+            raise
+        else:
+            if dispatch.pool_provider and dispatch.pool_entry_id:
+                service.report_pool_success(dispatch.pool_provider, dispatch.pool_entry_id)
+            return _to_openai_response(response)
+        finally:
+            await _close_provider(provider)
 
-    return _to_openai_response(response)
+
+def _provider_label(provider_module: str) -> str:
+    prefix = "opengateway.providers."
+    return provider_module[len(prefix) :] if provider_module.startswith(prefix) else provider_module
+
+
+def _note_attempt(
+    attempts: list[dict[str, Any]] | None,
+    *,
+    provider: str,
+    model: Any,
+    outcome: str,
+    started: float,
+    error: BaseException | None = None,
+) -> None:
+    """Append one provider attempt to a trace recorder's list."""
+    if attempts is None:
+        return
+    import time
+
+    entry: dict[str, Any] = {
+        "provider": _provider_label(provider),
+        "model": model if isinstance(model, str) else None,
+        "outcome": outcome,
+        "duration_ms": round((time.perf_counter() - started) * 1000.0, 3),
+    }
+    if error is not None:
+        entry["error_code"] = (
+            error.code
+            if hasattr(error, "code") and isinstance(error.code, str)
+            else "upstream_error"
+        )
+        entry["error"] = (f"{type(error).__name__}: {error}")[:300]
+    attempts.append(entry)
 
 
 def _targets_from_legacy(
@@ -291,52 +548,127 @@ async def chat_with_fallback(
     primary_module: str,
     fallback_module: str | None,
     providers: Sequence[ProviderTarget] | None = None,
+    workspace_id: str | None = None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> tuple[_OpenAIEnvelope, str]:
     """Run providers in order, falling back once per retryable failure.
 
-    Returns ``(openai_envelope, used_module)``. The response ``model`` is
-    always the caller's model ID (ADR-006), while each provider receives its
-    own upstream model name.
+    Returns ``(openai_envelope, used_module)``. When ``attempts`` is
+    supplied, each provider attempt is appended for the trace store. The
+    response ``model`` is always the caller's model ID (ADR-006), while each
+    provider receives its own upstream model name.
     """
+    import time
+
     targets = (
         tuple(providers)
         if providers
         else _targets_from_legacy(body, primary_module, fallback_module)
     )
-    requested = str(body.get("model", ""))
+    model = body.get("model")
+    requested = str(model) if isinstance(model, str) else ""
     first = targets[0]
+    primary_started = time.perf_counter()
     try:
-        result = await _provider_chat(first.module, _body_for_target(body, first))
-        if requested:
-            result["model"] = requested
-        return result, first.module
+        result = await _provider_chat(
+            first.module, _body_for_target(body, first), workspace_id=workspace_id
+        )
     except _RetryableError as primary_exc:
+        _note_attempt(
+            attempts,
+            provider=first.module,
+            model=model,
+            outcome="error",
+            started=primary_started,
+            error=primary_exc.original,
+        )
         if len(targets) == 1:
-            raise _provider_failure(first.module, primary_exc.original) from primary_exc.original
-        last_failure: tuple[str, BaseException] = (first.module, primary_exc.original)
+            exc = _provider_failure(first.module, primary_exc.original)
+            raise exc from primary_exc.original
+        last_module = first.module
+        last_error: BaseException = primary_exc.original
         for target in targets[1:]:
             logger.info(
                 "provider failed; retrying on next provider",
                 extra={"failed": first.module, "next": target.module},
                 exc_info=primary_exc.original,
             )
+            fallback_started = time.perf_counter()
             try:
-                result = await _provider_chat(target.module, _body_for_target(body, target))
-                if requested:
-                    result["model"] = requested
-                return result, target.module
+                result = await _provider_chat(
+                    target.module, _body_for_target(body, target), workspace_id=workspace_id
+                )
             except ProviderNotConfiguredError as missing_key:
+                _note_attempt(
+                    attempts,
+                    provider=target.module,
+                    model=model,
+                    outcome="error",
+                    started=fallback_started,
+                    error=missing_key,
+                )
+                # The earlier provider already failed. A later provider with
+                # no key is still an upstream failure, not 503.
                 failure = _provider_failure(target.module, missing_key)
                 raise failure from primary_exc.original
             except _RetryableError as fallback_exc:
-                last_failure = (target.module, fallback_exc.original)
+                _note_attempt(
+                    attempts,
+                    provider=target.module,
+                    model=model,
+                    outcome="error",
+                    started=fallback_started,
+                    error=fallback_exc.original,
+                )
+                last_module = target.module
+                last_error = fallback_exc.original
                 continue
-        module, original = last_failure
-        raise _provider_failure(module, original) from primary_exc.original
+            except Exception as fallback_exc:
+                _note_attempt(
+                    attempts,
+                    provider=target.module,
+                    model=model,
+                    outcome="error",
+                    started=fallback_started,
+                    error=fallback_exc,
+                )
+                raise
+            if requested:
+                result["model"] = requested
+            _note_attempt(
+                attempts,
+                provider=target.module,
+                model=model,
+                outcome="success",
+                started=fallback_started,
+            )
+            return result, target.module
+        failure = _provider_failure(last_module, last_error)
+        raise failure from primary_exc.original
+    except Exception as primary_exc:
+        _note_attempt(
+            attempts,
+            provider=first.module,
+            model=model,
+            outcome="error",
+            started=primary_started,
+            error=primary_exc,
+        )
+        raise
+    if requested:
+        result["model"] = requested
+    _note_attempt(
+        attempts,
+        provider=first.module,
+        model=model,
+        outcome="success",
+        started=primary_started,
+    )
+    return result, first.module
 
 
 def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
-    """Build the ``RuntimeError`` the bridge maps to 502."""
+    """Build the ``RuntimeError`` the bridge maps to 502. Caller does the raise."""
     return RuntimeError(f"upstream provider {provider_module} failed: {exc!r}")
 
 
@@ -344,7 +676,11 @@ def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
 
 
 class StreamFallbackError(Exception):
-    """Raised when a provider streaming call fails before any frame is queued."""
+    """Raised when primary streaming fails before any frame is queued and
+    fallback is either unset or also fails before its first frame.
+
+    Wraps the original exception so the bridge can surface 502.
+    """
 
     def __init__(self, original: BaseException, *, on_fallback: bool) -> None:
         super().__init__(str(original))
@@ -359,80 +695,169 @@ async def chat_stream_with_fallback(
     fallback_module: str | None,
     cancel: Any,
     providers: Sequence[ProviderTarget] | None = None,
+    workspace_id: str | None = None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> AsyncGenerator[str, None]:
-    """Yield SSE frames from providers in order before the first frame only."""
+    """Yield SSE frames from providers in order before the first frame only.
+
+    Mid-stream errors are not retried. Key-pool entry health is reported on
+    every attempt and provider attempts are appended to ``attempts``.
+    """
+    import time
+
+    from opengateway.credentials.service import get_credential_service
     from opengateway.mojo_bridge.chat import _to_chat_request
 
+    service = get_credential_service()
     targets = (
         tuple(providers)
         if providers
         else _targets_from_legacy(body, primary_module, fallback_module)
     )
-    requested = str(body.get("model", ""))
-    last_error: BaseException | None = None
+    model = body.get("model")
+    requested = str(model) if isinstance(model, str) else ""
+    last_primary_error: BaseException | None = None
     for index, target in enumerate(targets):
         on_fallback = index > 0
-        started = False
-        provider_iter: AsyncGenerator[str, None] | None = None
+        started_at = time.perf_counter()
+        attempt_noted = False
         try:
-            provider = _instantiate_provider(target.module, _body_for_target(body, target))
+            provider, dispatch = _instantiate_provider_with_dispatch(
+                target.module,
+                _body_for_target(body, target),
+                workspace_id=workspace_id,
+            )
         except Exception as exc:
             if index == 0:
-                from opengateway.errors import (
-                    ProviderAdapterMissingError,
-                    ProviderNotConfiguredError,
-                )
+                raise
+            _note_attempt(
+                attempts,
+                provider=target.module,
+                model=model,
+                outcome="error",
+                started=started_at,
+                error=exc,
+            )
+            raise StreamFallbackError(exc, on_fallback=True) from (last_primary_error or exc)
 
-                if isinstance(exc, (ProviderAdapterMissingError, ProviderNotConfiguredError)):
-                    raise
-                raise StreamFallbackError(exc, on_fallback=False) from exc
-            raise StreamFallbackError(exc, on_fallback=True) from (last_error or exc)
+        provider_iter: AsyncGenerator[str, None] | None = None
+        started = False
         try:
             request = _to_chat_request(_body_for_target(body, target), stream=True)
             provider_iter = provider.chat_stream(request)
             first = await _anext_or_none(provider_iter)
+            if dispatch.pool_provider and dispatch.pool_entry_id:
+                service.report_pool_success(dispatch.pool_provider, dispatch.pool_entry_id)
             if first is None:
+                _note_attempt(
+                    attempts,
+                    provider=target.module,
+                    model=model,
+                    outcome="success",
+                    started=started_at,
+                )
+                attempt_noted = True
                 return
             started = True
             yield _rewrite_stream_chunk_model(first, requested)
             if cancel.is_set():
+                if not attempt_noted:
+                    _note_attempt(
+                        attempts,
+                        provider=target.module,
+                        model=model,
+                        outcome="success",
+                        started=started_at,
+                    )
+                    attempt_noted = True
                 return
             async for chunk in provider_iter:
                 if cancel.is_set():
+                    if not attempt_noted:
+                        _note_attempt(
+                            attempts,
+                            provider=target.module,
+                            model=model,
+                            outcome="success",
+                            started=started_at,
+                        )
+                        attempt_noted = True
                     return
                 yield _rewrite_stream_chunk_model(chunk, requested)
+            if not attempt_noted:
+                _note_attempt(
+                    attempts,
+                    provider=target.module,
+                    model=model,
+                    outcome="success",
+                    started=started_at,
+                )
+                attempt_noted = True
             return
         except Exception as exc:
+            if dispatch.pool_provider and dispatch.pool_entry_id:
+                service.report_pool_failure(
+                    dispatch.pool_provider,
+                    dispatch.pool_entry_id,
+                    retryable=is_credential_failure(exc),
+                )
+            if not attempt_noted:
+                _note_attempt(
+                    attempts,
+                    provider=target.module,
+                    model=model,
+                    outcome="error",
+                    started=started_at,
+                    error=exc,
+                )
+                attempt_noted = True
             if started or not is_retryable_error(exc):
-                raise StreamFallbackError(exc, on_fallback=on_fallback) from exc
-            last_error = exc
+                raise StreamFallbackError(exc, on_fallback=on_fallback) from (
+                    exc if index == 0 else (last_primary_error or exc)
+                )
+            if index == 0:
+                last_primary_error = exc
             if index + 1 < len(targets):
                 logger.info(
                     "streaming provider failed before first frame",
                     extra={"provider": target.module, "next": targets[index + 1].module},
                     exc_info=exc,
                 )
+                continue
+            raise StreamFallbackError(exc, on_fallback=on_fallback) from (last_primary_error or exc)
         finally:
             if provider_iter is not None:
                 await provider_iter.aclose()
             await _close_provider(provider)
     raise StreamFallbackError(
-        last_error or RuntimeError("primary failed"),
+        last_primary_error or RuntimeError("primary failed"),
         on_fallback=len(targets) > 1,
     )
 
 
-def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:
+def _instantiate_provider_with_dispatch(
+    provider_module: str,
+    body: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> tuple[BaseProvider, Any]:
     from opengateway.mojo_bridge.chat import _load_provider_class
 
-    api_key, base_url = _provider_call_kwargs(provider_module, body)
+    dispatch = _resolve_dispatch(provider_module, workspace_id)
     provider_cls = _load_provider_class(provider_module)
-    instance: BaseProvider = provider_cls(api_key=api_key, base_url=base_url)
+    instance: BaseProvider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+    return instance, dispatch
+
+
+def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:
+    instance, _dispatch = _instantiate_provider_with_dispatch(provider_module, body)
     return instance
 
 
 async def _anext_or_none(iterator: AsyncGenerator[str, None]) -> str | None:
-    """Pull the first item from ``iterator``; return ``None`` if exhausted."""
+    """Pull the first item from ``iterator``; return ``None`` if it's
+    exhausted without yielding.
+    """
     try:
         return await iterator.__anext__()
     except StopAsyncIteration:

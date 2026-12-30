@@ -162,13 +162,22 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "Request needs operator review before it can run. Reserved.",
         ),
         _spec(
+            "setting_pinned",
+            409,
+            False,
+            "invalid_request_error",
+            "invalid_request_error",
+            "FAILED_PRECONDITION",
+            "A runtime toggle cannot change a setting pinned by the environment.",
+        ),
+        _spec(
             "unsupported",
             422,
             False,
             "invalid_request_error",
             "invalid_request_error",
             "INVALID_ARGUMENT",
-            "A requested field or feature is not supported by the route. Reserved.",
+            "A requested field or feature is not supported by the route. See strict fidelity.",
         ),
         _spec(
             "provider_not_served",
@@ -214,6 +223,15 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "api_error",
             "UNAVAILABLE",
             "Upstream returned a response the gateway could not translate. Reserved.",
+        ),
+        _spec(
+            "structured_output_failed",
+            502,
+            False,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Upstream response did not satisfy the requested structured-output schema.",
         ),
         _spec(
             "provider_unavailable",
@@ -283,6 +301,8 @@ QUOTA_REFUSAL_CODES = frozenset({"budget_exceeded", "price_unavailable"})
 DEFAULT_RETRY_AFTER_S = 1.0
 
 ERROR_CODE_HEADER = "x-og-error-code"
+STRUCTURED_OUTPUT_HEADER = "x-og-structured-output"
+STRUCTURED_OUTPUT_FAILURE_FINISH_REASON = "structured_output_failed"
 
 _CODE_FOR_STATUS: dict[int, str] = {
     400: "invalid_request",
@@ -329,6 +349,7 @@ class GatewayError(Exception):
         *,
         code: str | None = None,
         retry_after_s: float | None = None,
+        param: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
@@ -336,6 +357,7 @@ class GatewayError(Exception):
         if code is not None:
             self.code = code
         self.retry_after_s = retry_after_s
+        self.param = param
         self.extra_headers = extra_headers or {}
 
     @property
@@ -389,6 +411,29 @@ class ProviderNotServedError(GatewayError, ValueError):
         super().__init__(message, extra_headers=headers)
 
 
+class UnsupportedError(GatewayError):
+    code = "unsupported"
+
+    def __init__(self, field: str, reason: str) -> None:
+        super().__init__(
+            f"field '{field}' is not supported by this route: {reason}",
+            code="unsupported",
+            param=field,
+        )
+        self.field = field
+
+
+class StructuredOutputError(GatewayError):
+    code = "structured_output_failed"
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(
+            f"structured output failed schema enforcement: {reason}",
+            code="structured_output_failed",
+            param="response_format",
+        )
+
+
 class ProviderAdapterMissingError(Exception):
     """A route matched, but that provider's adapter module is not installed."""
 
@@ -407,6 +452,34 @@ class ProviderNotConfiguredError(Exception):
     def __init__(self, provider_module: str) -> None:
         self.provider_module = provider_module
         super().__init__(f"no API key configured for provider {provider_module}")
+
+
+class WorkloadIdentityError(ProviderNotConfiguredError):
+    """A configured workload identity principal could not be exchanged.
+
+    Workload identity takes precedence over stored/environment credentials;
+    this error deliberately never triggers fallback to a stored key.
+    """
+
+    def __init__(self, provider_module: str, reason: str) -> None:
+        self.provider_module = provider_module
+        self.reason = reason
+        Exception.__init__(
+            self,
+            f"workload identity unavailable for provider {provider_module}: {reason}",
+        )
+
+
+class ProviderCredentialError(ProviderNotConfiguredError):
+    """A provider credential exists but could not be resolved/decrypted."""
+
+    def __init__(self, provider_module: str, reason: str) -> None:
+        self.provider_module = provider_module
+        self.reason = reason
+        Exception.__init__(
+            self,
+            f"provider credential unavailable for provider {provider_module}: {reason}",
+        )
 
 
 def to_gateway_error(exc: BaseException) -> GatewayError:
@@ -455,6 +528,8 @@ def retry_headers(error: GatewayError) -> dict[str, str]:
         ERROR_CODE_HEADER: spec.code,
         "x-should-retry": "true" if spec.retryable else "false",
     }
+    if spec.code == "structured_output_failed":
+        headers[STRUCTURED_OUTPUT_HEADER] = "failed"
     if error.extra_headers:
         headers.update(error.extra_headers)
     if spec.code == "rate_limited":
@@ -475,7 +550,7 @@ def openai_error_body(error: GatewayError) -> dict[str, Any]:
         "error": {
             "message": error.message,
             "type": spec.openai_type,
-            "param": None,
+            "param": error.param,
             "code": spec.code,
         }
     }

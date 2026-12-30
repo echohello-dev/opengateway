@@ -28,6 +28,7 @@ dependencies = [
     "asyncpg>=0.30,<0.31",
     "prometheus-client>=0.21,<0.22",
     "python-dotenv>=1.0,<2.0",
+    "PyYAML>=6.0,<7.0",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,265 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "opengateway.fullname" . }}
+  labels:
+    {{- include "opengateway.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+spec:
+  {{- if not .Values.hpa.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ .Values.rollout.maxUnavailable }}
+      maxSurge: {{ .Values.rollout.maxSurge }}
+  selector:
+    matchLabels:
+      {{- include "opengateway.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "opengateway.componentLabels" (dict "root" . "component" "gateway") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.secrets.create }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.gateway.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "opengateway.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or .Values.topologySpreadConstraints.enabled .Values.topologySpreadConstraints.extra }}
+      topologySpreadConstraints:
+        {{- if .Values.topologySpreadConstraints.enabled }}
+        - maxSkew: {{ .Values.topologySpreadConstraints.maxSkew }}
+          topologyKey: {{ .Values.topologySpreadConstraints.topologyKey }}
+          whenUnsatisfiable: {{ .Values.topologySpreadConstraints.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "opengateway.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 14 }}
+        {{- end }}
+        {{- with .Values.topologySpreadConstraints.extra }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if eq (include "opengateway.databaseEnabled" .) "true" }}
+      initContainers:
+        - name: migrate-check
+          image: {{ include "opengateway.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -m
+            - opengateway.migrate
+            - check
+          envFrom:
+            - configMapRef:
+                name: {{ include "opengateway.fullname" . }}-config
+          env:
+            {{- if .Values.postgres.enabled }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.postgresSecretName" . }}
+                  key: database-url
+            {{- else if .Values.postgres.external.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.external.existingSecret }}
+                  key: {{ .Values.postgres.external.existingSecretKey }}
+            {{- else }}
+            - name: DATABASE_URL
+              value: {{ .Values.postgres.external.url | quote }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: gateway
+          image: {{ include "opengateway.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.port }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "opengateway.fullname" . }}-config
+          env:
+            - name: ROOT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: master-key
+            - name: MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: master-key
+                  optional: true
+            - name: FINGERPRINT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: fingerprint-key
+                  optional: true
+            - name: VERIFIER_ROOT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: verifier-root
+                  optional: true
+            - name: PASSWORD_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: password-pepper
+                  optional: true
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: openai-api-key
+                  optional: true
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.secretName" . }}
+                  key: anthropic-api-key
+                  optional: true
+            {{- if eq (include "opengateway.databaseEnabled" .) "true" }}
+            {{- if .Values.postgres.enabled }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.postgresSecretName" . }}
+                  key: database-url
+            {{- else if .Values.postgres.external.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.external.existingSecret }}
+                  key: {{ .Values.postgres.external.existingSecretKey }}
+            {{- else }}
+            - name: DATABASE_URL
+              value: {{ .Values.postgres.external.url | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (include "opengateway.redisEnabled" .) "true" }}
+            {{- if .Values.redis.enabled }}
+            - name: REDIS_URL
+              value: {{ printf "redis://%s:6379/0" (include "opengateway.redisName" .) | quote }}
+            {{- else if .Values.redis.external.existingSecret }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.external.existingSecret }}
+                  key: {{ .Values.redis.external.existingSecretKey }}
+            {{- else }}
+            - name: REDIS_URL
+              value: {{ .Values.redis.external.url | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.gateway.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: {{ .Values.gateway.startupProbe.path }}
+              port: http
+            periodSeconds: {{ .Values.gateway.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.startupProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.gateway.readinessProbe.enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.gateway.readinessProbe.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.gateway.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.readinessProbe.failureThreshold }}
+            successThreshold: {{ .Values.gateway.readinessProbe.successThreshold }}
+          {{- end }}
+          {{- if .Values.gateway.livenessProbe.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.gateway.livenessProbe.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.gateway.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.livenessProbe.failureThreshold }}
+          {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - sleep 10
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .Values.credentialKek.mode "file" }}
+            - name: kek
+              mountPath: {{ .Values.credentialKek.mountPath }}
+              readOnly: {{ .Values.credentialKek.file.readOnly }}
+            {{- end }}
+            {{- with .Values.gateway.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+        {{- if eq .Values.credentialKek.mode "file" }}
+        - name: kek
+          persistentVolumeClaim:
+            claimName: {{ include "opengateway.kekPvcName" . }}
+            readOnly: true
+        {{- end }}
+        {{- with .Values.gateway.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

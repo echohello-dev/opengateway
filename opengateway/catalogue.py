@@ -377,6 +377,30 @@ def provider_requires_key(provider_module: str, settings: Settings | None = None
     }
 
 
+def configured_api_key_for_module(
+    provider_module: str, settings: Settings | None = None
+) -> str | None:
+    """Direct environment/settings API key for a module from provider metadata.
+
+    Used as a compatibility fallback alongside the credential store/service
+    for custom provider modules that map to a built-in provider ID via
+    ``PROVIDERS_JSON``.
+    """
+    settings = settings or get_settings()
+    specs = _provider_specs(settings)
+    spec = _spec_for_module(provider_module, specs)
+    if spec is not None:
+        if spec.api_key_field:
+            value = getattr(settings, spec.api_key_field, None)
+            if value:
+                return str(value)
+        if spec.api_key_env:
+            env_value = os.environ.get(spec.api_key_env)
+            if env_value:
+                return env_value
+    return resolve_provider_api_key_for_module(provider_module, settings)
+
+
 def provider_key_configured(
     *,
     api_key_field: str | None,
@@ -390,9 +414,45 @@ def provider_key_configured(
     return bool(api_key_env and os.environ.get(api_key_env))
 
 
-def offer_key_configured(offer: ProviderOffer, settings: Settings) -> bool:
+def offer_key_configured(
+    offer: ProviderOffer,
+    settings: Settings,
+    *,
+    workspace_id: str | None = None,
+) -> bool:
     if not offer.requires_key:
         return True
+    # Credential store precedence: workload identity > key pool > stored
+    # credential > environment (#137). Avoid network exchanges while building
+    # discovery metadata; presence of a principal/pool is enough for the
+    # availability state, and preflight validates the rest side-effect-free.
+    try:
+        from opengateway.credentials.service import get_credential_service
+
+        service = get_credential_service()
+        provider = offer.provider or offer.module.rsplit(".", 1)[-1]
+        if service._principal_for(provider) is not None:
+            return True
+        pool = service.find_pool(provider)
+        if pool is not None:
+            try:
+                return bool(
+                    service.pool_manager.has_eligible(
+                        pool,
+                        workspace_id=workspace_id,
+                        credential_available=service.has_credential,
+                    )
+                )
+            except Exception:
+                pass
+        else:
+            if (
+                service.preflight_provider_credential(offer.module, workspace_id=workspace_id)
+                is not None
+            ):
+                return True
+    except Exception:
+        pass
     return provider_key_configured(
         api_key_field=offer.api_key_field,
         api_key_env=offer.api_key_env,

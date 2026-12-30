@@ -40,7 +40,6 @@ import json
 import logging
 from typing import Any
 
-from opengateway.catalogue import trust_headers_for_model
 from opengateway.errors import (
     GatewayError,
     InvalidJsonError,
@@ -51,8 +50,13 @@ from opengateway.errors import (
     retry_headers,
     to_gateway_error,
 )
+from opengateway.fidelity import parse_fidelity_policy
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
-from opengateway.mojo_bridge.chat import _validate_request, chat_completion, health_check
+from opengateway.mojo_bridge.chat import (
+    _validate_request,
+    chat_completion_with_headers,
+    health_check,
+)
 from opengateway.mojo_bridge.models import (
     handle_get_model,
     handle_list_models,
@@ -61,6 +65,7 @@ from opengateway.mojo_bridge.models import (
 from opengateway.mojo_bridge.routing import resolve_provider_module
 from opengateway.mojo_bridge.stream import start_streaming_chat
 from opengateway.mojo_bridge.token_metrics import render_token_metrics
+from opengateway.traces import TraceContext, new_trace, provider_name
 
 __all__ = [
     "handle_chat_completions",
@@ -79,9 +84,38 @@ __all__ = [
 logger = logging.getLogger("opengateway.mojo_bridge")
 
 
+def _headers_from_mojo(
+    request_id: str | None,
+    trace_header: str | None,
+    trace_text_header: str | None,
+    session_header: str | None,
+    project_header: str | None,
+    tags_header: str | None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for name, value in (
+        ("x-request-id", request_id),
+        ("x-og-trace", trace_header),
+        ("x-og-trace-text", trace_text_header),
+        ("x-og-session-id", session_header),
+        ("x-og-project", project_header),
+        ("x-og-tags", tags_header),
+    ):
+        if value:
+            headers[name] = value
+    return headers
+
+
 def handle_chat_completions(
     body_text: str,
     authorization: str | None,
+    fidelity_header: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
 ) -> dict[str, Any]:
@@ -92,9 +126,31 @@ def handle_chat_completions(
     always ``401 invalid_api_key``, whatever the body contains.
     """
     try:
-        authenticate_authorization(authorization)
+        auth = authenticate_authorization(authorization)
+    except Exception as exc:
+        return _map_exception(exc)
+
+    import time
+
+    headers = _headers_from_mojo(
+        request_id,
+        trace_header,
+        trace_text_header,
+        session_header,
+        project_header,
+        tags_header,
+    )
+    trace = new_trace(
+        request_id=request_id or f"req-{time.perf_counter_ns()}",
+        headers=headers,
+        key_id=auth.key_id,
+        authorization=authorization,
+    )
+    try:
         payload = _parse_json_object(body_text)
+        trace.take_request(payload)
         _validate_request(payload)
+        parse_fidelity_policy(fidelity_header)
         model = str(payload["model"])
         provider_module = resolve_provider_module(model)
         if not provider_module:
@@ -103,6 +159,8 @@ def handle_chat_completions(
             if get_catalogue().find(model) is None:
                 raise ModelNotFoundError(f"Unknown model: {model}")
     except Exception as exc:
+        trace.finish_error(exc)
+        trace.submit()
         return _map_exception(exc)
     # Same truthiness the Mojo handler used before this moved here.
     if str(payload.get("stream")) in ("True", "true"):
@@ -110,15 +168,19 @@ def handle_chat_completions(
             payload,
             authorization,
             provider_module,
-            provider_header=provider_header,
-            provider_order_header=provider_order_header,
+            fidelity_header,
+            provider_header,
+            provider_order_header,
+            _trace=trace,
         )
     return handle_chat(
         payload,
         authorization,
         provider_module,
-        provider_header=provider_header,
-        provider_order_header=provider_order_header,
+        fidelity_header,
+        provider_header,
+        provider_order_header,
+        _trace=trace,
     )
 
 
@@ -138,8 +200,11 @@ def handle_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously, returning an envelope.
 
@@ -149,22 +214,39 @@ def handle_chat(
     catching Python exceptions itself. Exceptions are classified by
     :func:`opengateway.errors.to_gateway_error`; the body is the OpenAI
     error envelope with a stable ``code`` and ``headers`` carries the
-    retry guidance for that code.
+    retry guidance for that code. Successful responses also carry
+    ``x-og-degradation`` when best_effort changed the request.
     """
+    trace = _trace
     try:
-        result = chat_completion(
+        if trace is None:
+            import time
+
+            auth = authenticate_authorization(authorization)
+            trace = new_trace(
+                request_id=f"req-{time.perf_counter_ns()}",
+                headers={},
+                key_id=auth.key_id,
+                authorization=authorization,
+            )
+        trace.take_request(body)
+        result, headers = chat_completion_with_headers(
             body,
             authorization,
             provider_module,
-            provider_header=provider_header,
-            provider_order_header=provider_order_header,
+            fidelity_header,
+            provider_header,
+            provider_order_header,
+            _trace=trace,
         )
-        headers = [
-            [name, value]
-            for name, value in trust_headers_for_model(str(body.get("model", ""))).items()
-        ]
         return {"status": 200, "body": _json_dumps(result), "headers": headers}
     except Exception as exc:
+        if trace is not None:
+            trace.finish_error(
+                exc,
+                primary_provider=provider_name(provider_module),
+            )
+            trace.submit()
         return _map_exception(exc)
 
 
@@ -172,27 +254,36 @@ def handle_chat_stream(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the SSE pump thread.
 
-    Returns ``{"status": 200, "handle": StreamHandle, "headers": []}``
+    Returns ``{"status": 200, "handle": StreamHandle, "headers": [...]}``
     on success; the Mojo handler wraps the handle in a ``ChunkSource``
     and serves it via ``stream_response``. Validation failures return
     the same ``{"status", "body", "headers"}`` envelope shape as
     :func:`handle_chat` so the handler can respond with a plain
-    (non-SSE) error.
+    (non-SSE) error. Successful streams carry ``x-og-degradation`` when
+    best_effort changed the request.
     """
     try:
         return start_streaming_chat(
             body,
             authorization,
             provider_module,
-            provider_header=provider_header,
-            provider_order_header=provider_order_header,
+            fidelity_header,
+            provider_header,
+            provider_order_header,
+            _trace=_trace,
         )
     except Exception as exc:
+        if _trace is not None:
+            _trace.finish_error(exc)
+            _trace.submit()
         return _map_exception(exc)
 
 

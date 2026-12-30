@@ -532,7 +532,12 @@ def test_x_og_provider_allow_list_selects_provider(
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "o"
     else:
-        envelope = handle_chat_completions(json.dumps(body), f"Bearer {ROOT_KEY}", "openai", "")
+        envelope = handle_chat_completions(
+            json.dumps(body),
+            f"Bearer {ROOT_KEY}",
+            provider_header="openai",
+            provider_order_header="",
+        )
         assert envelope["status"] == 200
         assert json.loads(envelope["body"])["choices"][0]["message"]["content"] == "o"
     assert openai_calls and not anthropic_calls
@@ -551,7 +556,10 @@ def test_x_og_provider_order_preference(server: str, monkeypatch: pytest.MonkeyP
         assert response.json()["choices"][0]["message"]["content"] == "o"
     else:
         envelope = handle_chat_completions(
-            json.dumps(body), f"Bearer {ROOT_KEY}", "", "openai,anthropic"
+            json.dumps(body),
+            f"Bearer {ROOT_KEY}",
+            provider_header="",
+            provider_order_header="openai,anthropic",
         )
         assert envelope["status"] == 200
         assert json.loads(envelope["body"])["choices"][0]["message"]["content"] == "o"

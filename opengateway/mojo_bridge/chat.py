@@ -11,12 +11,14 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
     ResolvedModel,
     enforce_workspace_active,
     key_can_access_model,
     parse_provider_controls,
     resolve_model,
+    trust_headers_for_model,
 )
 from opengateway.errors import (
     BudgetExceededError,
@@ -25,6 +27,13 @@ from opengateway.errors import (
     PermissionDeniedError,
     ProviderAdapterMissingError,
     RateLimitedError,
+)
+from opengateway.fidelity import (
+    check_response_structured_output,
+    negotiate_request,
+    parse_fidelity_policy,
+    structured_output_error,
+    structured_output_requirement,
 )
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
@@ -36,6 +45,7 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.providers.base import ChatRequest
+from opengateway.traces import TraceContext, provider_name
 
 logger = logging.getLogger("opengateway.mojo_bridge.chat")
 
@@ -48,8 +58,11 @@ def chat_completion(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously.
 
@@ -58,17 +71,46 @@ def chat_completion(
         authorization: Raw Authorization header value (may be None).
         provider_module: Fully-qualified Python module path that exposes a
             ``BaseProvider`` subclass for the requested model.
+        fidelity_header: Raw ``x-og-fidelity`` header value (may be None).
 
     Returns:
         OpenAI-compatible response dict.
 
     Raises:
         GatewayError: coded refusal (auth, validation, access, budget,
-            rate limit); see ``opengateway.errors.ERROR_CODES``.
+            rate limit, fidelity); see ``opengateway.errors.ERROR_CODES``.
         RuntimeError: upstream provider failure.
+    """
+    result, _headers = chat_completion_with_headers(
+        body,
+        authorization,
+        provider_module,
+        fidelity_header,
+        provider_header,
+        provider_order_header,
+        _trace=_trace,
+    )
+    return result
+
+
+def chat_completion_with_headers(
+    body: dict[str, Any],
+    authorization: str | None,
+    provider_module: str,
+    fidelity_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+    *,
+    _trace: TraceContext | None = None,
+) -> tuple[dict[str, Any], list[list[str]]]:
+    """Like :func:`chat_completion`, also returning response headers.
+
+    The headers list is the Mojo bridge's ``[[name, value], ...]`` shape
+    and carries ``x-og-degradation`` when best_effort changed the request.
     """
     auth = authenticate_authorization(authorization)
     _validate_request(body)
+    policy = parse_fidelity_policy(fidelity_header)
     allow, preference = parse_provider_controls(provider_header, provider_order_header)
     enforce_workspace_active()
     resolved: ResolvedModel | None = None
@@ -90,29 +132,65 @@ def chat_completion(
     if resolution_error is not None:
         raise resolution_error
     assert resolved is not None
-    route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
+
+    route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
     targets = resolved.targets
     primary_module = targets[0].module
     fallback_module = targets[1].module if len(targets) > 1 else None
+    capabilities = capabilities_for(str(body["model"]), primary_module)
+    negotiation = negotiate_request(body, capabilities, policy)
+    effective_body = negotiation.body
+
+    attempts = _trace.attempts if _trace is not None else None
     result, used_module = _run_with_fallback(
-        body,
+        effective_body,
         primary_module=primary_module,
         fallback_module=fallback_module,
         providers=targets,
+        attempts=attempts,
     )
     if used_module != primary_module:
         logger.info(
             "chat served by fallback provider",
-            extra={"model": body["model"], "fallback": used_module},
+            extra={"model": effective_body["model"], "fallback": used_module},
         )
     usage = result.get("usage") or {}
     total_tokens = int(usage.get("total_tokens", 0) or 0)
     record_usage_for(auth.key_id, total_tokens)
-    observe_bridge_tokens(str(body["model"]), total_tokens)
-    return result
+    observe_bridge_tokens(str(effective_body["model"]), total_tokens)
+
+    structured_output = structured_output_requirement(effective_body)
+    failure = check_response_structured_output(structured_output, result)
+    if failure is not None:
+        error = structured_output_error(failure)
+        if _trace is not None:
+            _trace.finish_error(
+                error,
+                route=route,
+                provider=provider_name(used_module),
+                primary_provider=provider_name(primary_module),
+                usage=usage if isinstance(usage, dict) else None,
+            )
+            _trace.submit()
+        raise error
+
+    if _trace is not None:
+        _trace.finish_success(
+            result=result,
+            route=route,
+            provider=provider_name(used_module),
+            primary_provider=provider_name(primary_module),
+            usage=usage if isinstance(usage, dict) else None,
+        )
+        _trace.submit()
+
+    response_headers = dict(negotiation.headers())
+    response_headers.update(trust_headers_for_model(body["model"]))
+    headers = [[name, value] for name, value in response_headers.items()]
+    return result, headers
 
 
 def _run_with_fallback(
@@ -121,6 +199,7 @@ def _run_with_fallback(
     primary_module: str,
     fallback_module: str | None,
     providers: Sequence[ProviderTarget] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Drive the async fallback helper from a sync entry point.
 
@@ -135,6 +214,7 @@ def _run_with_fallback(
             primary_module=primary_module,
             fallback_module=fallback_module,
             providers=providers,
+            attempts=attempts,
         )
     )
 

@@ -189,8 +189,11 @@ A few principles we hold ourselves to. They're non-negotiable.
 | [docs/roadmap.md](docs/roadmap.md) | Delivery roadmap, ADR map and issue phases |
 | [docs/architecture.md](docs/architecture.md) | Runtime layout, dual-server design, Mojo to Python boundary |
 | [docs/configuration.md](docs/configuration.md) | Env vars, routing table, cost caps, fallbacks, TLS, mock upstream |
+| [docs/provider-credentials.md](docs/provider-credentials.md) | Encrypted provider credentials, KEK/KMS, key pools, workload identity, rotation |
 | [docs/errors.md](docs/errors.md) | Stable error codes, retry headers, streaming errors, request ids |
+| [docs/fidelity.md](docs/fidelity.md) | Fidelity policies, capability metadata, degradation report, structured-output failures |
 | [docs/release-process.md](docs/release-process.md) | release-please flow, conventional commits, PyPI trusted publisher |
+| [docs/operations/](docs/operations/README.md) | Production Helm chart, secret custody/KEK, migrations, backup/restore, HTTPS/proxy, hardening, outbound hosts |
 | [docs/mojo-python-ai-gateway.md](docs/mojo-python-ai-gateway.md) | Original design sketch (historical rationale) |
 | [docs/assets/logo-explore](docs/assets/logo-explore/) | Brand assets: mark and lockup SVGs, banner source, logo animation |
 | [adr/001-api-key-format.md](adr/001-api-key-format.md) | The `sk-og-{token}` key format |

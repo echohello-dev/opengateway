@@ -24,19 +24,28 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
+from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
     ProviderTarget,
     enforce_workspace_active,
     parse_provider_controls,
-    provider_requires_key,
     resolve_model,
-    resolve_provider_api_key_for_module,
+    trust_headers_for_model,
 )
 from opengateway.errors import (
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderNotConfiguredError,
+    stream_error_frame,
     upstream_stream_error_frame,
+)
+from opengateway.fidelity import (
+    check_structured_output,
+    extract_stream_delta_content,
+    negotiate_request,
+    parse_fidelity_policy,
+    structured_output_error,
+    structured_output_requirement,
 )
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
@@ -55,6 +64,7 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.sse import format_data_event
+from opengateway.traces import TraceContext, provider_name
 
 logger = logging.getLogger("opengateway.mojo_bridge.stream")
 
@@ -106,6 +116,8 @@ class StreamHandle:
         primary_module: str,
         fallback_module: str | None,
         key_id: str = "",
+        trace: TraceContext | None = None,
+        route: Any = None,
         providers: Sequence[ProviderTarget] | None = None,
     ) -> None:
         self._body = body
@@ -113,6 +125,8 @@ class StreamHandle:
         self._fallback_module = fallback_module
         self._providers = tuple(providers) if providers else None
         self._key_id = key_id
+        self._trace = trace
+        self._route = route
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
 
@@ -167,6 +181,10 @@ class StreamHandle:
 
     async def _run(self) -> None:
         total_tokens = 0
+        stream_failed = False
+        content_parts: list[str] = []
+        requirement = structured_output_requirement(self._body)
+        attempts = self._trace.attempts if self._trace is not None else None
         try:
             async for chunk in chat_stream_with_fallback(
                 self._body,
@@ -174,11 +192,32 @@ class StreamHandle:
                 fallback_module=self._fallback_module,
                 cancel=self._cancel,
                 providers=self._providers,
+                attempts=attempts,
             ):
                 total_tokens = _extract_total_tokens(chunk) or total_tokens
+                if self._trace is not None:
+                    self._trace.capture_stream_chunk(chunk)
+                piece = extract_stream_delta_content(chunk)
+                if piece:
+                    content_parts.append(piece)
                 self._offer(format_data_event(chunk))
-            self._offer(_DONE_FRAME)
+            failure = check_structured_output(requirement, "".join(content_parts))
+            if failure is not None:
+                stream_failed = True
+                if self._trace is not None:
+                    self._trace.finish_error(
+                        status_code=200,
+                        error_code="structured_output_failed",
+                        error_message=failure,
+                        route=self._route,
+                        provider=self._provider_from_attempts(),
+                        primary_provider=provider_name(self._primary_module),
+                    )
+                self._offer(stream_error_frame(structured_output_error(failure)))
+            else:
+                self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
+            stream_failed = True
             logger.warning(
                 "upstream streaming failure",
                 extra={
@@ -188,6 +227,15 @@ class StreamHandle:
                 },
                 exc_info=exc.original,
             )
+            if self._trace is not None:
+                self._trace.finish_error(
+                    status_code=200,
+                    error_code="upstream_error",
+                    error_message="upstream provider error",
+                    route=self._route,
+                    provider=self._provider_from_attempts(),
+                    primary_provider=provider_name(self._primary_module),
+                )
             # We've already committed to a 200 stream, so the failure
             # goes out as the dialect-native in-stream error event
             # (``data: {"error": ...}`` then ``[DONE]``), after any text
@@ -195,7 +243,17 @@ class StreamHandle:
             if not self._cancel.is_set():
                 self._offer(upstream_stream_error_frame())
         except Exception:
+            stream_failed = True
             logger.exception("upstream streaming failure")
+            if self._trace is not None:
+                self._trace.finish_error(
+                    status_code=200,
+                    error_code="upstream_error",
+                    error_message="upstream provider error",
+                    route=self._route,
+                    provider=self._provider_from_attempts(),
+                    primary_provider=provider_name(self._primary_module),
+                )
             if not self._cancel.is_set():
                 self._offer(upstream_stream_error_frame())
         finally:
@@ -204,6 +262,30 @@ class StreamHandle:
                 model = self._body.get("model")
                 if isinstance(model, str):
                     observe_bridge_tokens(model, total_tokens)
+            if self._trace is not None:
+                if self._cancel.is_set():
+                    self._trace.finish_cancelled()
+                elif not stream_failed:
+                    self._trace.finish_success(
+                        route=self._route,
+                        provider=self._provider_from_attempts(),
+                        primary_provider=provider_name(self._primary_module),
+                        usage={"total_tokens": total_tokens},
+                        stream=True,
+                    )
+                self._trace.submit()
+
+    def _provider_from_attempts(self) -> str | None:
+        if self._trace is None:
+            return None
+        for attempt in reversed(self._trace.attempts):
+            if attempt.get("outcome") == "success":
+                value = attempt.get("provider")
+                return str(value) if value else None
+        if self._trace.attempts:
+            value = self._trace.attempts[-1].get("provider")
+            return str(value) if value else None
+        return None
 
     def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
         """Put ``item`` on the queue with backpressure, respecting cancel.
@@ -228,8 +310,11 @@ def start_streaming_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
+    *,
+    _trace: TraceContext | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the pump thread.
 
@@ -238,66 +323,103 @@ def start_streaming_chat(
     ``__init__``), so the Mojo handler can return a non-SSE error
     response before any streaming headers are emitted.
     """
-    auth = authenticate_authorization(authorization)
-    _validate_request(body)
-    allow, preference = parse_provider_controls(provider_header, provider_order_header)
-    enforce_workspace_active()
-    resolved = None
-    resolution_error: ModelNotFoundError | None = None
+    trace = _trace
+    route: Any = None
+    primary_module = ""
     try:
-        resolved = resolve_model(
-            body["model"],
-            provider_allow=allow,
-            provider_order=preference,
-            default_module=provider_module,
+        auth = authenticate_authorization(authorization)
+        if trace is None:
+            from opengateway.traces import new_trace
+
+            trace = new_trace(
+                request_id=f"req-{time.perf_counter_ns()}",
+                headers={},
+                key_id=auth.key_id,
+                authorization=authorization,
+            )
+        trace.take_request(body)
+        _validate_request(body)
+        policy = parse_fidelity_policy(fidelity_header)
+        allow, preference = parse_provider_controls(provider_header, provider_order_header)
+        enforce_workspace_active()
+        resolved = None
+        resolution_error: ModelNotFoundError | None = None
+        try:
+            resolved = resolve_model(
+                body["model"],
+                provider_allow=allow,
+                provider_order=preference,
+                default_module=provider_module,
+            )
+        except ModelNotFoundError as exc:
+            resolution_error = exc
+        if resolved is not None:
+            _enforce_model_access(auth, body["model"], resolved)
+        elif auth.models is not None and body["model"] not in auth.models:
+            raise PermissionDeniedError(f"model not allowed for this key: {body['model']}")
+        _enforce_budget(auth)
+        if resolution_error is not None:
+            raise resolution_error
+        assert resolved is not None
+
+        route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
+        _enforce_cost_cap(auth.max_cost_usd, route, body)
+        _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+
+        targets = resolved.targets
+        primary_module = targets[0].module
+        fallback_module = targets[1].module if len(targets) > 1 else None
+
+        # Fidelity negotiation runs synchronously before the pump thread (and
+        # before any SSE headers are written), so strict refusals are plain
+        # JSON errors on the Mojo server too.
+        capabilities = capabilities_for(str(body["model"]), primary_module)
+        negotiation = negotiate_request(body, capabilities, policy)
+        effective_body = negotiation.body
+
+        # Pre-flight provider credentials before committing to a 200 stream.
+        from opengateway.mojo_bridge.routing import (
+            _provider_requires_credential,
+            preflight_provider_credential,
         )
-    except ModelNotFoundError as exc:
-        resolution_error = exc
-    if resolved is not None:
-        _enforce_model_access(auth, body["model"], resolved)
-    elif auth.models is not None and body["model"] not in auth.models:
-        raise PermissionDeniedError(f"model not allowed for this key: {body['model']}")
-    _enforce_budget(auth)
-    if resolution_error is not None:
-        raise resolution_error
-    assert resolved is not None
-    route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
-    _enforce_cost_cap(auth.max_cost_usd, route, body)
-    _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
-    targets = resolved.targets
-    primary_module = targets[0].module
-    fallback_module = targets[1].module if len(targets) > 1 else None
+        for index, target in enumerate(targets):
+            if _provider_requires_credential(target.module) and not preflight_provider_credential(
+                target.module
+            ):
+                if index == 0:
+                    raise ProviderNotConfiguredError(target.module)
+                raise RuntimeError(f"no API key configured for fallback provider {target.module}")
 
-    # Pre-flight every provider's API key. The primary missing key is a
-    # 503 provider_not_configured; a missing later key preserves the old
-    # 502 upstream-error contract when the primary fails. Only modules
-    # that require a key are checked.
-    for index, target in enumerate(targets):
-        if provider_requires_key(target.module) and not resolve_provider_api_key_for_module(
-            target.module
-        ):
-            if index == 0:
-                raise ProviderNotConfiguredError(target.module)
-            raise RuntimeError(f"no API key configured for fallback provider {target.module}")
+        # Import the primary adapter before the pump starts. A missing module
+        # raises ProviderAdapterMissingError here, so handle_chat_stream can
+        # return 503 before the Mojo handler commits to an SSE response.
+        _load_provider_class(primary_module)
 
-    # Import the primary adapter before the pump starts. A missing module
-    # raises ProviderAdapterMissingError here, so handle_chat_stream can
-    # return 503 before the Mojo handler commits to an SSE response.
-    _load_provider_class(primary_module)
-
-    handle = StreamHandle(
-        body,
-        primary_module=primary_module,
-        fallback_module=fallback_module,
-        key_id=auth.key_id,
-        providers=targets,
-    )
-    handle.start()
-    headers: list[list[str]] = []
-    if resolved.entry is not None and resolved.entry.trust == "unreviewed":
-        headers.append(["x-og-model-trust", "unreviewed"])
-    return {"status": 200, "handle": handle, "headers": headers}
+        handle = StreamHandle(
+            effective_body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+            key_id=auth.key_id,
+            trace=trace,
+            route=route,
+            providers=targets,
+        )
+        handle.start()
+        response_headers = dict(negotiation.headers())
+        response_headers.update(trust_headers_for_model(str(body["model"])))
+        headers = [[name, value] for name, value in response_headers.items()]
+        return {"status": 200, "handle": handle, "headers": headers}
+    except Exception as exc:
+        if trace is not None:
+            trace.finish_error(
+                exc,
+                route=route,
+                provider=None,
+                primary_provider=provider_name(primary_module),
+            )
+            trace.submit()
+        raise
 
 
 def _routing_module_name(provider: str) -> str:

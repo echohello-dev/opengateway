@@ -237,7 +237,7 @@ why a model is unavailable. Neither discovery endpoint calls a provider.
 | `restricted` | The key's model allow-list excludes this model. |
 | `not_listed` | `listed: false`; hidden from `GET /v1/models` but still serves existing callers. |
 | `provider_off` | The model or every provider for its route is disabled. |
-| `needs_provider_key` | No enabled provider for the route has its required API key configured. |
+| `needs_provider_key` | No enabled provider for the route has a usable credential (credential store, key pool, workload identity or environment variable). |
 | `workspace_paused` | The workspace is paused (`WORKSPACE_PAUSED=true`; full workspaces land in #138). |
 
 State precedence is `workspace_paused` → `restricted` → `not_listed` →

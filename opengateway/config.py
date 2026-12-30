@@ -2,9 +2,16 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from typing import Any
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from opengateway.credentials.models import (
+    KeyPool,
+    WorkloadIdentityPrincipal,
+    validate_workload_identities,
+)
 
 
 class RouteRule(BaseSettings):
@@ -32,6 +39,10 @@ class RouteRule(BaseSettings):
     input_price_per_1k: float = 0.0
     output_price_per_1k: float = 0.0
     max_output_tokens: int | None = None
+    # Optional capability overrides for the model route. Keys match
+    # ``opengateway.capabilities.ModelCapabilities`` fields, e.g.
+    # ``{"tools": false, "structured_output": true}``.
+    capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
 class Settings(BaseSettings):
@@ -105,9 +116,38 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("WORKSPACE_PAUSED", "workspace_paused"),
     )
 
+    # Provider credential store (ADR-012 / issue #137)
+    credential_store_path: str = Field(default="provider-credentials.json")
+    credential_kek_file: str | None = Field(default=None)
+    credential_kms_key_id: str | None = Field(default=None)
+    credential_kms_region: str | None = Field(default=None)
+    provider_key_pools_file: str | None = Field(default=None)
+    provider_key_pools: list[KeyPool] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("PROVIDER_KEY_POOLS_JSON", "provider_key_pools"),
+    )
+    workload_identities: list[WorkloadIdentityPrincipal] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("WORKLOAD_IDENTITIES_JSON", "workload_identities"),
+    )
+
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
+
+    # Request traces (ADR-010 / issue #141).
+    # ``trace_enabled`` is tri-state: unset (None) records metadata by
+    # default and allows the runtime/dashboard toggle; an explicit
+    # ``TRACE_ENABLED=true|false`` pins recording and the toggle is
+    # refused.
+    trace_enabled: bool | None = Field(default=None)
+    trace_capture_text: bool = Field(default=False)
+    trace_store: str = Field(default="auto")
+    trace_db_path: str = Field(default=".opengateway/traces.sqlite3")
+    trace_retention_days: float = Field(default=30.0)
+    trace_retention_bytes: int = Field(default=512 * 1024 * 1024)
+    trace_retention_max_count: int | None = Field(default=None)
+    trace_sweep_interval_seconds: float = Field(default=0.0)
 
     @field_validator("routes", mode="before")
     @classmethod
@@ -126,6 +166,61 @@ class Settings(BaseSettings):
     def _parse_providers(cls, value: object) -> object:
         """Accept ``PROVIDERS_JSON`` as a JSON string or an already-parsed list."""
         return _parse_json_array(value, "PROVIDERS_JSON")
+
+    @field_validator("provider_key_pools", mode="before")
+    @classmethod
+    def _parse_key_pools(cls, value: object) -> object:
+        """Accept ``PROVIDER_KEY_POOLS_JSON`` as JSON text or a parsed list."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"PROVIDER_KEY_POOLS_JSON is not valid JSON: {exc}") from exc
+            if isinstance(parsed, dict):
+                parsed = parsed.get("key_pools", parsed.get("pools"))
+            if not isinstance(parsed, list):
+                raise ValueError("PROVIDER_KEY_POOLS_JSON must be a JSON array of key pools")
+            return parsed
+        return value
+
+    @field_validator("provider_key_pools", mode="after")
+    @classmethod
+    def _unique_key_pool_providers(cls, value: list[KeyPool]) -> list[KeyPool]:
+        seen: set[str] = set()
+        for pool in value:
+            if pool.provider in seen:
+                raise ValueError(f"duplicate key pool for provider: {pool.provider}")
+            seen.add(pool.provider)
+        return value
+
+    @field_validator("workload_identities", mode="before")
+    @classmethod
+    def _parse_workload_identities(cls, value: object) -> object:
+        """Accept ``WORKLOAD_IDENTITIES_JSON`` as JSON text or a parsed list."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"WORKLOAD_IDENTITIES_JSON is not valid JSON: {exc}") from exc
+            if isinstance(parsed, dict):
+                parsed = parsed.get("workload_identities")
+            if not isinstance(parsed, list):
+                raise ValueError("WORKLOAD_IDENTITIES_JSON must be a JSON array of principals")
+            return parsed
+        return value
+
+    @field_validator("workload_identities", mode="after")
+    @classmethod
+    def _validate_principals(
+        cls, value: list[WorkloadIdentityPrincipal]
+    ) -> list[WorkloadIdentityPrincipal]:
+        return validate_workload_identities(value)
 
     @property
     def database_url_str(self) -> str | None:
