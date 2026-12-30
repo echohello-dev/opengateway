@@ -101,6 +101,96 @@ class Settings(BaseSettings):
     default_timeout: int = Field(default=60)
     max_retries: int = Field(default=2)
     retry_backoff: float = Field(default=1.0)
+    # Bounded retry policy (P1 reliability). Same-target retries are applied
+    # only when no untried provider target remains (or for continuation
+    # requests) so provider fallback is not amplified by duplicate attempts.
+    retry_backoff_base_seconds: float = Field(
+        default=0.25,
+        ge=0.0,
+        validation_alias=AliasChoices("RETRY_BACKOFF_BASE_SECONDS", "retry_backoff_base_seconds"),
+    )
+    retry_backoff_max_seconds: float = Field(
+        default=8.0,
+        ge=0.0,
+        validation_alias=AliasChoices("RETRY_BACKOFF_MAX_SECONDS", "retry_backoff_max_seconds"),
+    )
+    retry_jitter_fraction: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("RETRY_JITTER_FRACTION", "retry_jitter_fraction"),
+    )
+    retry_time_budget_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        validation_alias=AliasChoices("RETRY_TIME_BUDGET_SECONDS", "retry_time_budget_seconds"),
+    )
+    retry_same_target_attempts: int = Field(
+        default=1,
+        ge=0,
+        le=8,
+        validation_alias=AliasChoices("RETRY_SAME_TARGET_ATTEMPTS", "retry_same_target_attempts"),
+    )
+    # Shared provider/deployment health and circuit breaker.
+    health_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("HEALTH_ENABLED", "health_enabled"),
+    )
+    health_failure_rate_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices(
+            "HEALTH_FAILURE_RATE_THRESHOLD", "health_failure_rate_threshold"
+        ),
+    )
+    health_min_requests: int = Field(
+        default=5,
+        ge=1,
+        validation_alias=AliasChoices("HEALTH_MIN_REQUESTS", "health_min_requests"),
+    )
+    health_window_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        validation_alias=AliasChoices("HEALTH_WINDOW_SECONDS", "health_window_seconds"),
+    )
+    health_consecutive_failure_threshold: int = Field(
+        default=5,
+        ge=1,
+        validation_alias=AliasChoices(
+            "HEALTH_CONSECUTIVE_FAILURE_THRESHOLD",
+            "health_consecutive_failure_threshold",
+        ),
+    )
+    health_cooldown_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        validation_alias=AliasChoices("HEALTH_COOLDOWN_SECONDS", "health_cooldown_seconds"),
+    )
+    health_max_cooldown_seconds: float = Field(
+        default=300.0,
+        ge=0.0,
+        validation_alias=AliasChoices("HEALTH_MAX_COOLDOWN_SECONDS", "health_max_cooldown_seconds"),
+    )
+    # Redis rate-limiter failure policy for configured quota enforcement.
+    rate_limit_failure_mode: str = Field(
+        default="fail-open",
+        validation_alias=AliasChoices(
+            "RATE_LIMIT_FAILURE_MODE",
+            "RATE_LIMIT_FAILURE_POLICY",
+            "rate_limit_failure_mode",
+        ),
+    )
+
+    @field_validator("rate_limit_failure_mode")
+    @classmethod
+    def _validate_rate_limit_failure_mode(cls, value: str) -> str:
+        cleaned = str(value).strip().lower().replace("_", "-")
+        if cleaned in {"fail-open", "open"}:
+            return "fail-open"
+        if cleaned in {"fail-closed", "closed"}:
+            return "fail-closed"
+        raise ValueError("rate_limit_failure_mode must be 'fail-open' or 'fail-closed'")
 
     # Routes (empty list = prefix-based fallback; see RouteRule docstring).
     # Aliases ``ROUTES_JSON`` for the env var name, falls back to the
@@ -957,3 +1047,11 @@ def validate_startup_security(settings: Settings | None = None) -> None:
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def reload_settings() -> Settings:
+    """Clear the process-cached settings and all derived hot-path caches."""
+    from opengateway.hotpath import reload_settings as _reload
+
+    _reload()
+    return get_settings()

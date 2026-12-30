@@ -1022,7 +1022,11 @@ class ControlPlaneService:
                 result["review_digest"] = digest
             return result
 
-        return self._atomic(_mutate)
+        result = self._atomic(_mutate)
+        from opengateway.hotpath import invalidate_hotpath_caches
+
+        invalidate_hotpath_caches()
+        return result
 
     def pause_workspace(
         self, actor: AdminPrincipal, workspace_id: str, *, acknowledge: str | None = None
@@ -1214,7 +1218,11 @@ class ControlPlaneService:
                 result["remediation"] = applied_remediation
             return result
 
-        return self._atomic(_mutate)
+        result = self._atomic(_mutate)
+        from opengateway.hotpath import invalidate_hotpath_caches
+
+        invalidate_hotpath_caches()
+        return result
 
     def _validate_remediation(self, remediation: dict[str, Any] | None) -> int | None:
         if remediation is None:

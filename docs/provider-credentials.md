@@ -166,6 +166,7 @@ Admin/root keys only (`is_admin`); inference virtual keys are rejected with
 | `PUT` | `/admin/v1/provider-credentials/{name}` | Upsert/replace a credential by path name. Returns metadata only. |
 | `DELETE` | `/admin/v1/provider-credentials/{name}` | Remove a stored record; returns `deleted` and resulting source. |
 | `GET` | `/admin/v1/provider-key-pools` | Secret-free key-pool health snapshot (optional `?workspace_id=...`). |
+| `GET` | `/admin/v1/provider-health` | Secret-free provider/deployment circuit-breaker and health snapshot. |
 | `GET` | `/admin/v1/workload-identities` | Configured principal metadata (no token file contents). |
 
 Administrative credentials use the same `Authorization: Bearer` header model
@@ -246,7 +247,7 @@ Configure pools from a YAML or JSON file with `PROVIDER_KEY_POOLS_FILE`:
 ```yaml
 key_pools:
   - provider: openai
-    strategy: fill-first       # or rotate
+    strategy: fill-first       # fill-first, rotate, weighted or health-aware
     cooldown_seconds: 60
     entries:
       - id: key-1
@@ -270,6 +271,19 @@ Strategies and health:
 
 - **`fill-first`**: pick the first eligible, healthy entry in config order.
 - **`rotate`**: round-robin across eligible entries, advancing a per-pool cursor.
+- **`weighted`**: weighted random selection over eligible entries using each
+  entry's finite non-negative `weight` (default `1.0`). Zero-weight entries are
+  used only when no positive-weight entry is eligible; all-zero weights fall
+  back to uniform selection.
+- **`health-aware`**: weighted selection where each entry's weight is scaled by
+  its recent success rate. Entries at or above the pool's
+  `failure_rate_threshold` (default `0.5`, `min_requests` default `5`,
+  `failure_window_seconds` default `60`) are heavily downweighted.
+- **Session / prompt-cache affinity**: set `affinity_ttl_seconds` (default
+  `300`) and dispatch with a continuation or session identifier; a successful
+  entry is bound per workspace for that identifier and preferred while healthy.
+  Failures unbind the affinity, stale bindings expire, and bindings are scoped
+  by workspace so tenants cannot collide.
 - **Cooldown**: a retryable credential failure (`401`, `403`, `429`, `5xx`,
   connection/timeout) cools the selected entry for `cooldown_seconds`. A
   successful call clears a cooldown. Non-retryable request errors (`400`, `404`,
@@ -277,15 +291,19 @@ Strategies and health:
 - **Health generation**: the pool and each entry carry a generation counter
   that increments whenever health changes (failure/cooldown start, cooldown
   expiry, cooldown cleared by success, non-retryable failure). Management
-  snapshots expose generations, failures, successes and remaining cooldown
-  without values.
+  snapshots expose weights, generations, failures, successes, failure rate and
+  remaining cooldown without secret values.
 - **Dispatch retry**: non-streaming dispatch retries another healthy pool entry
   in the same request after a retryable credential failure before falling back
   to another provider or returning `upstream_error`. Streaming marks the entry
   cooldown on failure; the next request selects the next healthy entry.
-- Health state is process-local (pressure/rotation state resets on restart);
+- Health state is shared across requests in the process (the pool manager and
+  provider health tracker are process-wide singletons) and resets on restart;
   multi-replica shared health is a follow-up with the production deployment
-  work in #146.
+  work in #146. Provider/deployment breakers use the same attribution rules:
+  caller mistakes and policy errors never count against an entry, retryable
+  credential errors cool the key, and deployment errors open the breaker only
+  after percentage or consecutive-failure thresholds.
 
 ## Configuration summary
 
