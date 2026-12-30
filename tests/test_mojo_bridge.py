@@ -89,7 +89,8 @@ def test_authenticate_root_key_returns_admin(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_authenticate_root_key_case_insensitive_bearer() -> None:
     assert _hash_key("any-key") == _hash_key("any-key")
-    assert len(_hash_key("any-key")) == 32
+    assert _hash_key("any-key").startswith("hmac-sha256:v1:")
+    assert len(_hash_key("any-key")) == 96
 
 
 # ── Envelope wrapping ────────────────────────────────────────────────────────

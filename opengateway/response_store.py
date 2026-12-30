@@ -63,6 +63,7 @@ class SQLiteResponseStore:
     kind = "sqlite"
 
     def __init__(self, path: str) -> None:
+        from opengateway.secure_storage import secure_sqlite_connection
         from opengateway.storage_permissions import prepare_private_sqlite_path
 
         self._path = path
@@ -73,6 +74,8 @@ class SQLiteResponseStore:
         with self._lock:
             self._conn.executescript(_SQLITE_SCHEMA)
             self._conn.commit()
+            if path != ":memory:":
+                secure_sqlite_connection(path)
 
     def save(self, response_id: str, key_id: str, payload: dict[str, Any], ttl_s: float) -> None:
         now = time.time()

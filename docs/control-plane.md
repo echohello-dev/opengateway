@@ -67,19 +67,28 @@ further (never widen it). `GET /admin/v1/authz` returns the live matrix.
 | `credential-admin` | `workspaces:read`, `providers:read`, `credentials:read`, `credentials:write`. |
 | `workspace-admin` | `workspaces:read`, `workspaces:write`, `keys:read`, `keys:write`, `policies:read`, `policies:write`, `roles:read`, `roles:write`, `providers:read`, `usage:read`. |
 
-An admin key with `workspace_id` is restricted to that workspace. A session
-whose org role is `owner`/`admin` acts org-wide; other sessions reach only
-workspaces where they hold an active workspace role. Workspace roles grant
+An admin key with `workspace_id` is restricted to that workspace, and its
+preset scopes are clamped to workspace-relevant scopes (`workspace-admin`
+plus `audit:read`/`observability:read`) even if a broader preset is requested.
+A session whose org role is `owner`/`admin` acts org-wide; other sessions reach
+only workspaces where they hold an active workspace role. Workspace roles grant
 inside that workspace only.
 
+Creating workspaces, listing SSO settings/identities, SCIM tokens or disable
+holds, and provider credential management require an organisation-wide
+principal. Workspace-only dashboard sessions are rejected with
+`403 permission_denied` on those routes.
+
 List endpoints enforce that boundary: workspace, key, user/role/invite,
-admin-key, budget/spend, alert/delivery, audit and trace list/detail reads
-filter to accessible workspaces; requesting or mutating another workspace
-returns `403 permission_denied` (cross-workspace trace, delivery-retry and
-admin-key reads return `404 not_found` to avoid an existence oracle). Global
-alert evaluation/delivery processing requires organisation scope. Audit
-events carry a workspace id derived from their target so workspace-scoped
-principals only see their own events. Global routing configuration reads require
+admin-key, budget/spend, alert/delivery, audit, session and trace
+list/detail reads filter to accessible workspaces; requesting or mutating
+another workspace returns `403 permission_denied` (cross-workspace trace,
+delivery-retry, invite-revoke and admin-key reads return `404 not_found` to
+avoid an existence oracle). Session list/revoke is limited to users with
+roles/keys in the principal's accessible workspaces. Global alert
+evaluation/delivery processing requires organisation scope. Audit events
+carry a workspace id derived from their target so workspace-scoped principals
+only see their own events. Global routing configuration reads require
 `providers:read`, and router/strategy mutations require `providers:write`
 (owner/admin/operator or `admin` preset; workspace roles are read-only).
 
@@ -100,6 +109,9 @@ principals only see their own events. Global routing configuration reads require
   `owner`/`admin` role: granting org `owner`/`admin`, granting
   `workspace_admin`, creating/rotating/revoking admin keys, and applying
   policy files. Admin keys and the root key receive `403 session_required`.
+- Any invite carrying a non-null `org_role` requires organisation admin
+  authority (root or an org owner/admin dashboard session); workspace admins
+  cannot grant org-wide roles or revoke org/other-workspace invites.
 
 ## Persistence and configuration
 
@@ -107,6 +119,19 @@ principals only see their own events. Global routing configuration reads require
 |---|---|---|
 | `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | SQLite control-plane state path for dev/tests. |
+| `VERIFIER_ROOT` | _(unset → `ROOT_KEY`)_ | Server-side pepper for versioned HMAC-SHA256 hashing of keys/sessions/tokens. |
+| `VERIFIER_ROOT_PREVIOUS` | _(unset)_ | Previous verifier pepper accepted during pepper rotation (comma-separated allowed). |
+| `FINGERPRINT_KEY` | _(unset → `VERIFIER_ROOT`/`ROOT_KEY`)_ | HMAC key for non-secret `fp_...` fingerprints. |
+| `KEY_HASH_LEGACY_UNTIL` | _(unset)_ | ISO-8601 deadline for accepting legacy truncated SHA-256 hashes. |
+| `KEY_ROTATION_GRACE_SECONDS` | `86400` | Default overlap window for rotated secrets. |
+| `KEY_ROTATION_MAX_GRACE_SECONDS` | `604800` | Maximum allowed `grace_seconds` on rotation. |
+
+Local SQLite stores create/tighten their directory to `0700` and database
+files (including WAL/SHM sidecars) to `0600`. Sensitive persisted values
+(approved device-login handoff tokens and alert channel secrets) are sealed
+with a key derived from `ROOT_KEY`; rotating `ROOT_KEY` invalidates pending
+handoff tokens and requires re-saving stored channel secrets. Keep SQLite
+backups protected as well.
 
 Every control-plane mutation is applied inside one store transaction
 (`BEGIN IMMEDIATE` in SQLite, `SELECT ... FOR UPDATE` in Postgres), so
@@ -170,20 +195,35 @@ bounds on keys.
 
 | Method | Path | Behaviour |
 |---|---|---|
-| `POST` | `/admin/v1/workspaces/{id}/keys` | Create `{name, kind?, owner_user_id?, models?, expires_at?, lifetime_days?, max_budget?, max_cost_usd?, rpm_limit?, tpm_limit?}`. Returns `secret` once (format `sk-og-...`). |
+| `POST` | `/admin/v1/workspaces/{id}/keys` | Create `{name, kind?, owner_user_id?, models?, expires_at?, lifetime_days?, max_budget?, max_cost_usd?, rpm_limit?, tpm_limit?, auto_rotate?, rotation_interval_days?}`. Returns `secret` once (format `sk-og-...`, 43-char URL-safe base64 / 256 bits). |
 | `GET` | `/admin/v1/keys` | Metadata list; filters `workspace_id`, `status`, `kind`, `owner_user_id`, `name` (case-insensitive substring); cursor/limit pagination. |
 | `GET` | `/admin/v1/keys/{id}` | Key metadata and fingerprint (never the secret). |
 | `PATCH` | `/admin/v1/keys/{id}` | Update `name`, `models`, `expires_at`, `lifetime_days`, limits/budgets. Access-reducing changes are review-gated. |
-| `POST` | `/admin/v1/keys/{id}/rotate` | Replace secret immediately; returns new `secret` once. Optional `expires_at`/`lifetime_days`; shortening lifetime requires review. |
+| `POST` | `/admin/v1/keys/{id}/rotate` | Rotate secret with bounded overlap; returns new `secret` once and `grace_expires_at`. Optional `expires_at`/`lifetime_days`/`grace_seconds` (default `KEY_ROTATION_GRACE_SECONDS=86400`, bounded by `KEY_ROTATION_MAX_GRACE_SECONDS=604800`; `0` = immediate cutover). Old secret remains valid until grace expiry. Shortening expiry requires review. |
+| `POST` | `/admin/v1/keys/rotate-due` | Rotate all active keys with `auto_rotate=true` whose `next_rotation_at` is due; atomic across replicas, returns new secrets once. Intended for a scheduler/cron job. |
+| `POST` | `/admin/v1/keys/cleanup-grace` | Prune expired rotation grace hashes from key/admin-key/SCIM records. |
 | `POST` | `/admin/v1/keys/{id}/enable` | Disabled → active. Expired/revoked keys cannot be enabled. |
 | `POST` | `/admin/v1/keys/{id}/disable` | Active → disabled. |
 | `POST` | `/admin/v1/keys/{id}/revoke` | Terminal revoked state. |
 
 States are `active`, `disabled`, `revoked`, `expired` (`expired` is computed
-from `expires_at` at request time). Only `{fingerprint}` and metadata are
-persisted/exposed; full secrets are never stored or logged. Create/rotate
-responses are the only places a secret appears. Usage updates key
-`budget_used`.
+from `expires_at` at request time). Rotating an expired key is an explicit
+revival: it requires a future `expires_at`/`lifetime_days` and is audited with
+`revived: true`. Rotation records the previous hash under
+`previous_hashes` with a bounded `expires_at`; both current and grace secrets
+authenticate while the key is active, while disable/revoke/expiry stop both.
+Expired grace entries are pruned by `rotate-due`, `cleanup-grace` or lazily
+ignored during lookup.
+
+Only a non-secret HMAC fingerprint (`fp_...`) and versioned peppered
+HMAC-SHA256 hashes (`hmac-sha256:v1:<key_id>:<digest>`) are persisted/exposed;
+full secrets and key encodings are never stored or logged. The pepper is read
+from `VERIFIER_ROOT` (falling back to `ROOT_KEY` when unset), with
+`VERIFIER_ROOT_PREVIOUS` accepted during pepper rotation. Existing legacy
+truncated SHA-256 hashes authenticate during the backward-verification window
+(`KEY_HASH_LEGACY_UNTIL`, unset = open) and are upgraded in place to the
+current HMAC on first successful authentication. Create/rotate responses are
+the only places a secret appears. Usage updates key `budget_used`.
 
 ## Users, invites and role assignments
 
@@ -235,7 +275,7 @@ return `409 email_taken`. See [errors.md](errors.md) for the stable codes.
 | `POST` | `/admin/v1/admin-keys` | Create `{name, preset, scopes?, workspace_id?, expires_at?}`; dashboard session required; returns `secret` once. |
 | `GET` | `/admin/v1/admin-keys` | List metadata/fingerprints; filters `preset`, `status`, `workspace_id`. |
 | `GET` | `/admin/v1/admin-keys/{id}` | Fetch admin-key metadata. |
-| `POST` | `/admin/v1/admin-keys/{id}/rotate` | Rotate secret; dashboard session required. |
+| `POST` | `/admin/v1/admin-keys/{id}/rotate` | Rotate secret with optional `{grace_seconds}` overlap (same default/bound as inference keys); dashboard session required. |
 | `POST` | `/admin/v1/admin-keys/{id}/revoke` | Revoke; dashboard session required. |
 | `GET` | `/admin/v1/authz` | Public scope/preset/role matrix. |
 | `GET` | `/admin/v1/me` | Authenticated principal context: roles, scopes, accessible workspaces (`org_wide`). |

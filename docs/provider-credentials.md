@@ -77,17 +77,22 @@ one of:
 
 Each saved credential gets a fresh random 256-bit data key. The data key is
 wrapped by the KEK (file wrapper or AWS KMS) and the credential payload is
-encrypted with a versioned authenticated stream construction
-(`envelope-hmac-sha256-ctr`: HMAC-SHA256 counter keystream plus a separate
-HMAC-SHA256 encrypt-then-MAC tag over nonce and ciphertext, using stdlib
-`hashlib`/`hmac` only). Both the wrapped data key and the sealed payload are
-bound to the credential name and KEK id (MAC AAD for file/derived KEKs, KMS
-`EncryptionContext` plus explicit `KeyId` for KMS). The envelope records the
-KEK key id; a different KEK, a tampered envelope, or an envelope swapped from
-another credential record fails before plaintext is returned. Store writes use
-a process-global lock plus `fcntl.flock` around a temp-file + atomic rename so
-concurrent replicas/threads cannot lose updates. The SQLite alert store is
-created owner-only (`0700` directory / `0600` database).
+encrypted with a standard AEAD: **AES-256-GCM** from the vetted
+`cryptography` library, using a unique random 96-bit nonce per seal and a
+128-bit authentication tag. The envelope is versioned (`v: 2`,
+`alg: envelope-aes-256-gcm`); the credential name and KEK id are authenticated
+associated data (AAD for file/derived KEKs, KMS `EncryptionContext` plus
+explicit `KeyId` for KMS). A wrong KEK, tampered ciphertext/tag/nonce, or an
+envelope swapped between credential records fails before plaintext is
+returned.
+
+Legacy `v: 1` envelopes produced by the previous HMAC-SHA256 counter-mode
+construction remain decryptable for migration; all new writes and any save
+produce `v: 2`. Run the reseal path to migrate existing records. Store writes
+use a process-global lock plus `fcntl.flock` around a temp-file + atomic rename
+so concurrent replicas/threads cannot lose updates; a reseal rewrites all
+records in one atomic store transaction and aborts untouched on error. The
+SQLite alert store is created owner-only (`0700` directory / `0600` database).
 
 Saving without a configured KEK fails with a configuration error; configuring
 both a KEK file and KMS fails explicitly. A database/state backup does not
@@ -113,9 +118,27 @@ rest of the gateway state, but keep the KEK **separate** from that backup:
   KMS key rotation keeps old wrapped data keys decryptable.
 - Rehearse restore into a clean environment: restore the store file and KEK,
   then verify `/admin/v1/provider-credentials` reports `source: store` and make
-  a test model call. Rotating the KEK itself (re-encrypting existing records)
-  is an operational follow-up; to change KEKs now, re-save each credential
-  under the new KEK.
+  a test model call.
+
+**Rotate the KEK itself (online):**
+
+1. Configure the new KEK as the primary (`CREDENTIAL_KEK_FILE` or
+   `CREDENTIAL_KMS_KEY_ID`) and the old KEK as
+   `CREDENTIAL_KEK_FILE_PREVIOUS` or `CREDENTIAL_KMS_KEY_ID_PREVIOUS`.
+   New writes use the primary; reads accept either wrapper based on the
+   envelope `key_id`.
+2. Re-encrypt existing records atomically:
+
+   ```bash
+   python -m opengateway.migrate reseal-credentials
+   # or over HTTP / CLI:
+   curl -X POST "$GATEWAY/admin/v1/provider-credentials/reseal" -H "Authorization: Bearer $ROOT_KEY"
+   og providers credentials reseal
+   ```
+
+   `--force` re-encrypts even records already on the current format/KEK.
+3. Confirm `remaining_legacy` is `0`, remove the previous KEK setting, and
+   delete the old KEK material once backups no longer need it.
 
 ## Replace/remove rotation flow across replicas
 
@@ -165,7 +188,9 @@ Admin/root keys only (`is_admin`); inference virtual keys are rejected with
 | `POST` | `/admin/v1/provider-credentials` | Create/save a credential (`name`, `provider`, optional `kind`, `value`, optional `companion` object). Returns `201` and metadata only. |
 | `PUT` | `/admin/v1/provider-credentials/{name}` | Upsert/replace a credential by path name. Returns metadata only. |
 | `DELETE` | `/admin/v1/provider-credentials/{name}` | Remove a stored record; returns `deleted` and resulting source. |
+| `POST` | `/admin/v1/provider-credentials/reseal` | Re-encrypt stored envelopes to the current AEAD format/primary KEK (`force` optional). |
 | `GET` | `/admin/v1/provider-key-pools` | Secret-free key-pool health snapshot (optional `?workspace_id=...`). |
+| `GET` | `/admin/v1/provider-health` | Secret-free provider/deployment circuit-breaker and health snapshot. |
 | `GET` | `/admin/v1/workload-identities` | Configured principal metadata (no token file contents). |
 
 Administrative credentials use the same `Authorization: Bearer` header model
@@ -246,7 +271,7 @@ Configure pools from a YAML or JSON file with `PROVIDER_KEY_POOLS_FILE`:
 ```yaml
 key_pools:
   - provider: openai
-    strategy: fill-first       # or rotate
+    strategy: fill-first       # fill-first, rotate, weighted or health-aware
     cooldown_seconds: 60
     entries:
       - id: key-1
@@ -270,6 +295,19 @@ Strategies and health:
 
 - **`fill-first`**: pick the first eligible, healthy entry in config order.
 - **`rotate`**: round-robin across eligible entries, advancing a per-pool cursor.
+- **`weighted`**: weighted random selection over eligible entries using each
+  entry's finite non-negative `weight` (default `1.0`). Zero-weight entries are
+  used only when no positive-weight entry is eligible; all-zero weights fall
+  back to uniform selection.
+- **`health-aware`**: weighted selection where each entry's weight is scaled by
+  its recent success rate. Entries at or above the pool's
+  `failure_rate_threshold` (default `0.5`, `min_requests` default `5`,
+  `failure_window_seconds` default `60`) are heavily downweighted.
+- **Session / prompt-cache affinity**: set `affinity_ttl_seconds` (default
+  `300`) and dispatch with a continuation or session identifier; a successful
+  entry is bound per workspace for that identifier and preferred while healthy.
+  Failures unbind the affinity, stale bindings expire, and bindings are scoped
+  by workspace so tenants cannot collide.
 - **Cooldown**: a retryable credential failure (`401`, `403`, `429`, `5xx`,
   connection/timeout) cools the selected entry for `cooldown_seconds`. A
   successful call clears a cooldown. Non-retryable request errors (`400`, `404`,
@@ -277,23 +315,29 @@ Strategies and health:
 - **Health generation**: the pool and each entry carry a generation counter
   that increments whenever health changes (failure/cooldown start, cooldown
   expiry, cooldown cleared by success, non-retryable failure). Management
-  snapshots expose generations, failures, successes and remaining cooldown
-  without values.
+  snapshots expose weights, generations, failures, successes, failure rate and
+  remaining cooldown without secret values.
 - **Dispatch retry**: non-streaming dispatch retries another healthy pool entry
   in the same request after a retryable credential failure before falling back
   to another provider or returning `upstream_error`. Streaming marks the entry
   cooldown on failure; the next request selects the next healthy entry.
-- Health state is process-local (pressure/rotation state resets on restart);
+- Health state is shared across requests in the process (the pool manager and
+  provider health tracker are process-wide singletons) and resets on restart;
   multi-replica shared health is a follow-up with the production deployment
-  work in #146.
+  work in #146. Provider/deployment breakers use the same attribution rules:
+  caller mistakes and policy errors never count against an entry, retryable
+  credential errors cool the key, and deployment errors open the breaker only
+  after percentage or consecutive-failure thresholds.
 
 ## Configuration summary
 
 | Variable | Default | Description |
 |---|---|---|
 | `CREDENTIAL_STORE_PATH` | `provider-credentials.json` | Encrypted credential store file path. |
-| `CREDENTIAL_KEK_FILE` | _(unset)_ | Path to the file KEK. Mutually exclusive with KMS. |
+| `CREDENTIAL_KEK_FILE` | _(unset)_ | Path to the primary file KEK. Mutually exclusive with KMS. |
+| `CREDENTIAL_KEK_FILE_PREVIOUS` | _(unset)_ | Previous file KEK accepted for reads during KEK rotation. |
 | `CREDENTIAL_KMS_KEY_ID` | _(unset)_ | AWS KMS key id/ARN for envelope encryption. Requires `boto3`. |
+| `CREDENTIAL_KMS_KEY_ID_PREVIOUS` | _(unset)_ | Previous KMS key id/ARN accepted for reads during KEK rotation. |
 | `CREDENTIAL_KMS_REGION` | _(unset)_ | AWS region for KMS client. |
 | `PROVIDER_KEY_POOLS_FILE` | _(unset)_ | YAML/JSON key-pool config file path. |
 | `PROVIDER_KEY_POOLS_JSON` | _(unset)_ | Inline JSON key-pool configuration. |

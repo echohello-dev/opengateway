@@ -52,7 +52,9 @@ keys and provider keys are never stored in traces.
 | `TRACE_RETENTION_DAYS` | `30` | Delete traces older than this many days. |
 | `TRACE_RETENTION_BYTES` | `536870912` (512 MiB) | Delete oldest traces until stored payload bytes fit this cap. |
 | `TRACE_RETENTION_MAX_COUNT` | _(unset)_ | Optional maximum number of traces; delete oldest beyond it. |
-| `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Minimum interval between automatic retention sweeps. `0` (default) sweeps on every write; set a positive interval to throttle sweeps. |
+| `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Minimum interval between write-triggered retention sweeps. `0` (default) sweeps on every write; set a positive interval to throttle write-triggered sweeps. |
+| `RETENTION_SWEEP_INTERVAL_SECONDS` | `60` | Background retention sweep timer run in every replica at startup and periodically even when no writes occur (applies to trace and audit stores; `0` disables the timer but startup sweep still runs). |
+| `TRACE_RECORDING_REFRESH_SECONDS` | `1` | How often each replica reloads the shared runtime recording toggle from the trace store. |
 
 Retention deletes oldest first by age, then count, then byte size. A
 trace's stored bytes are the serialised JSON payload size.
@@ -69,9 +71,12 @@ trace's stored bytes are the serialised JSON payload size.
   storage event-loop thread instead of calling `asyncio.run` in the running
   loop; SQLite writes are insert-or-ignore, and Postgres writes use
   `ON CONFLICT DO NOTHING` so a trace record cannot overwrite another one.
-- The runtime recording toggle is **process-local** and resets on restart.
-  Pin recording per deployment with `TRACE_ENABLED` when replicas must
-  agree. A dashboard toggle only applies to the replica that served it.
+- The runtime recording toggle is persisted in the shared trace store and
+  refreshed by each replica (`TRACE_RECORDING_REFRESH_SECONDS`), so a
+  dashboard toggle propagates across Postgres-backed replicas. Pin recording
+  per deployment with `TRACE_ENABLED` when replicas must always share a fixed
+  state. Background retention sweeps also run on a timer at startup and
+  periodically, independent of writes, in every replica.
 - Trace writes, reads and sweeps are best-effort. A storage failure is
   logged and flips observability state to `degraded`; it never fails the
   model request. Failed requests still return their normal provider
@@ -85,7 +90,7 @@ require an admin key (`Authorization: Bearer <admin-key>`):
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /observability/status` | `{state: "ok" \| "degraded" \| "disabled", recording, pinned, runtime_toggle_allowed, text_capture_enabled, backend, retention, last_error, per_replica}`. |
+| `GET /observability/status` | `{state: "ok" \| "degraded" \| "disabled", recording, pinned, runtime_toggle_allowed, text_capture_enabled, backend, retention, last_error, per_replica, runtime_toggle_scope}`. `per_replica` reflects a per-replica SQLite store; the runtime toggle itself is persisted in the store. |
 | `GET /observability/traces?limit=50&session_id=&project=&model=&outcome=&status_code=` | Recent traces, newest first, without captured text. |
 | `GET /observability/traces/{request_id}` | Full trace for one request id (including captured text when opted in). Lookup also accepts the internal trace key; scoped principals receive `404 not_found` for traces outside their workspace. |
 | `GET /observability/sessions/{session_id}` | All traces grouped by session/trajectory id. |

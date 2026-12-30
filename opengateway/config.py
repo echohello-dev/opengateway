@@ -63,10 +63,51 @@ class Settings(BaseSettings):
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8080)
     workers: int = Field(default=1)
+    public_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PUBLIC_URL", "public_url"),
+    )
 
     # Auth
     root_key: str = Field(default="sk-root-change-me")
     require_auth: bool = Field(default=True)
+    # Versioned HMAC-SHA256 verifier pepper for API keys, admin keys, SCIM
+    # tokens and sessions. Falls back to ROOT_KEY when unset; set a dedicated
+    # value in production (see ADR-012 secret key set).
+    verifier_root: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("VERIFIER_ROOT", "API_KEY_PEPPER", "verifier_root"),
+    )
+    verifier_root_previous: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "VERIFIER_ROOT_PREVIOUS", "API_KEY_PEPPER_PREVIOUS", "verifier_root_previous"
+        ),
+    )
+    fingerprint_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("FINGERPRINT_KEY", "fingerprint_key"),
+    )
+    # Optional ISO-8601 deadline after which legacy truncated SHA-256 hashes
+    # are no longer accepted (unset keeps the upgrade window open).
+    key_hash_legacy_until: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("KEY_HASH_LEGACY_UNTIL", "key_hash_legacy_until"),
+    )
+    # Rotation overlap: the previous secret remains valid for this many
+    # seconds after rotation, bounded by key_rotation_max_grace_seconds.
+    key_rotation_grace_seconds: int = Field(
+        default=86400,
+        ge=0,
+        validation_alias=AliasChoices("KEY_ROTATION_GRACE_SECONDS", "key_rotation_grace_seconds"),
+    )
+    key_rotation_max_grace_seconds: int = Field(
+        default=7 * 86400,
+        ge=0,
+        validation_alias=AliasChoices(
+            "KEY_ROTATION_MAX_GRACE_SECONDS", "key_rotation_max_grace_seconds"
+        ),
+    )
     # Local-development escape hatch: allow the known default/weak ROOT_KEY
     # at startup. Never enable this on a reachable deployment.
     allow_insecure_dev_defaults: bool = Field(
@@ -97,6 +138,96 @@ class Settings(BaseSettings):
     default_timeout: int = Field(default=60)
     max_retries: int = Field(default=2)
     retry_backoff: float = Field(default=1.0)
+    # Bounded retry policy (P1 reliability). Same-target retries are applied
+    # only when no untried provider target remains (or for continuation
+    # requests) so provider fallback is not amplified by duplicate attempts.
+    retry_backoff_base_seconds: float = Field(
+        default=0.25,
+        ge=0.0,
+        validation_alias=AliasChoices("RETRY_BACKOFF_BASE_SECONDS", "retry_backoff_base_seconds"),
+    )
+    retry_backoff_max_seconds: float = Field(
+        default=8.0,
+        ge=0.0,
+        validation_alias=AliasChoices("RETRY_BACKOFF_MAX_SECONDS", "retry_backoff_max_seconds"),
+    )
+    retry_jitter_fraction: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("RETRY_JITTER_FRACTION", "retry_jitter_fraction"),
+    )
+    retry_time_budget_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        validation_alias=AliasChoices("RETRY_TIME_BUDGET_SECONDS", "retry_time_budget_seconds"),
+    )
+    retry_same_target_attempts: int = Field(
+        default=1,
+        ge=0,
+        le=8,
+        validation_alias=AliasChoices("RETRY_SAME_TARGET_ATTEMPTS", "retry_same_target_attempts"),
+    )
+    # Shared provider/deployment health and circuit breaker.
+    health_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("HEALTH_ENABLED", "health_enabled"),
+    )
+    health_failure_rate_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices(
+            "HEALTH_FAILURE_RATE_THRESHOLD", "health_failure_rate_threshold"
+        ),
+    )
+    health_min_requests: int = Field(
+        default=5,
+        ge=1,
+        validation_alias=AliasChoices("HEALTH_MIN_REQUESTS", "health_min_requests"),
+    )
+    health_window_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        validation_alias=AliasChoices("HEALTH_WINDOW_SECONDS", "health_window_seconds"),
+    )
+    health_consecutive_failure_threshold: int = Field(
+        default=5,
+        ge=1,
+        validation_alias=AliasChoices(
+            "HEALTH_CONSECUTIVE_FAILURE_THRESHOLD",
+            "health_consecutive_failure_threshold",
+        ),
+    )
+    health_cooldown_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        validation_alias=AliasChoices("HEALTH_COOLDOWN_SECONDS", "health_cooldown_seconds"),
+    )
+    health_max_cooldown_seconds: float = Field(
+        default=300.0,
+        ge=0.0,
+        validation_alias=AliasChoices("HEALTH_MAX_COOLDOWN_SECONDS", "health_max_cooldown_seconds"),
+    )
+    # Redis rate-limiter failure policy for configured quota enforcement.
+    rate_limit_failure_mode: str = Field(
+        default="fail-open",
+        validation_alias=AliasChoices(
+            "RATE_LIMIT_FAILURE_MODE",
+            "RATE_LIMIT_FAILURE_POLICY",
+            "rate_limit_failure_mode",
+        ),
+    )
+
+    @field_validator("rate_limit_failure_mode")
+    @classmethod
+    def _validate_rate_limit_failure_mode(cls, value: str) -> str:
+        cleaned = str(value).strip().lower().replace("_", "-")
+        if cleaned in {"fail-open", "open"}:
+            return "fail-open"
+        if cleaned in {"fail-closed", "closed"}:
+            return "fail-closed"
+        raise ValueError("rate_limit_failure_mode must be 'fail-open' or 'fail-closed'")
 
     # Routes (empty list = prefix-based fallback; see RouteRule docstring).
     # Aliases ``ROUTES_JSON`` for the env var name, falls back to the
@@ -164,6 +295,18 @@ class Settings(BaseSettings):
     # Provider credential store (ADR-012 / issue #137)
     credential_store_path: str = Field(default="provider-credentials.json")
     credential_kek_file: str | None = Field(default=None)
+    credential_kek_file_previous: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "CREDENTIAL_KEK_FILE_PREVIOUS", "credential_kek_file_previous"
+        ),
+    )
+    credential_kms_key_id_previous: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "CREDENTIAL_KMS_KEY_ID_PREVIOUS", "credential_kms_key_id_previous"
+        ),
+    )
     credential_kms_key_id: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -483,6 +626,20 @@ class Settings(BaseSettings):
     trace_retention_bytes: int = Field(default=512 * 1024 * 1024)
     trace_retention_max_count: int | None = Field(default=None)
     trace_sweep_interval_seconds: float = Field(default=0.0)
+    trace_recording_refresh_seconds: float = Field(
+        default=1.0,
+        validation_alias=AliasChoices(
+            "TRACE_RECORDING_REFRESH_SECONDS", "trace_recording_refresh_seconds"
+        ),
+    )
+    # Background retention sweeps run in every replica even when no writes
+    # occur. ``0`` disables the timer (startup sweep still runs).
+    retention_sweep_interval_seconds: float = Field(
+        default=60.0,
+        validation_alias=AliasChoices(
+            "RETENTION_SWEEP_INTERVAL_SECONDS", "retention_sweep_interval_seconds"
+        ),
+    )
 
     # Stored OpenAI Responses state (issue #128). Responses are stored by
     # default and available through ``previous_response_id`` until the TTL
@@ -1066,3 +1223,11 @@ def validate_startup_security(settings: Settings | None = None) -> None:
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def reload_settings() -> Settings:
+    """Clear the process-cached settings and all derived hot-path caches."""
+    from opengateway.hotpath import reload_settings as _reload
+
+    _reload()
+    return get_settings()

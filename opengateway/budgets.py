@@ -56,6 +56,7 @@ from opengateway.errors import (
     PriceUnavailableError,
     RateLimitedError,
 )
+from opengateway.secure_storage import secure_sqlite_connection
 
 logger = logging.getLogger("opengateway.budgets")
 
@@ -696,7 +697,15 @@ _SECRET_CHANNEL_KEYS = frozenset(
         "smtp_password",
     }
 )
-_SECRET_CHANNEL_MARKERS = ("secret", "token", "password", "webhook", "api_key", "apikey")
+_SECRET_CHANNEL_MARKERS = (
+    "secret",
+    "token",
+    "password",
+    "webhook",
+    "api_key",
+    "apikey",
+    "credential",
+)
 
 
 def _is_secret_channel_key(key: str) -> bool:
@@ -721,58 +730,98 @@ def _alert_secret_wrapper() -> Any:
     return DerivedKekWrapper(settings.root_key, label="alert-channels")
 
 
-def _protect_channel_config(channel_id: str, config: dict[str, Any]) -> dict[str, Any]:
+def _protect_config_dict(
+    channel_id: str,
+    config: dict[str, Any],
+    *,
+    prefix: str = "",
+    wrapper: Any | None = None,
+) -> dict[str, Any]:
     from opengateway.credentials.crypto import encrypt_credential
 
-    if not isinstance(config, dict):
-        return {}
     if _ENCRYPTED_SECRETS_KEY in config:
         return dict(config)
     plain: dict[str, Any] = {}
     secrets_out: dict[str, Any] = {}
-    wrapper: Any | None = None
     for key, value in config.items():
-        if _is_secret_channel_key(str(key)):
+        key_text = str(key)
+        path = f"{prefix}.{key_text}" if prefix else key_text
+        if _is_secret_channel_key(key_text):
             if wrapper is None:
                 wrapper = _alert_secret_wrapper()
             encoded = json.dumps(value, sort_keys=True)
-            secrets_out[str(key)] = encrypt_credential(
+            secrets_out[key_text] = encrypt_credential(
                 wrapper,
                 encoded,
-                credential_name=f"alert-channel:{channel_id}:{key}",
+                credential_name=f"alert-channel:{channel_id}:{path}",
             )
+        elif isinstance(value, dict):
+            plain[key_text] = _protect_config_dict(channel_id, value, prefix=path, wrapper=wrapper)
         else:
-            plain[key] = value
+            plain[key_text] = value
     if secrets_out:
         plain[_ENCRYPTED_SECRETS_KEY] = {"v": 1, "items": secrets_out}
     return plain
 
 
-def _unprotect_channel_config(channel_id: str, config: Any) -> dict[str, Any]:
+def _protect_channel_config(channel_id: str, config: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(config, dict):
+        return {}
+    if _ENCRYPTED_SECRETS_KEY in config:
+        return dict(config)
+    return _protect_config_dict(channel_id, config)
+
+
+def _unprotect_config_dict(
+    channel_id: str,
+    config: Any,
+    *,
+    prefix: str = "",
+    wrapper: Any | None = None,
+) -> dict[str, Any]:
     from opengateway.credentials.crypto import CredentialCryptoError, decrypt_credential
 
     if not isinstance(config, dict):
         return {}
+    result: dict[str, Any] = {}
     marker = config.get(_ENCRYPTED_SECRETS_KEY)
+    for key, value in config.items():
+        key_text = str(key)
+        if key_text == _ENCRYPTED_SECRETS_KEY:
+            continue
+        path = f"{prefix}.{key_text}" if prefix else key_text
+        if isinstance(value, dict):
+            result[key_text] = _unprotect_config_dict(
+                channel_id, value, prefix=path, wrapper=wrapper
+            )
+        else:
+            result[key_text] = value
     if marker is None:
-        return dict(config)
+        return result
     if not isinstance(marker, dict) or not isinstance(marker.get("items"), dict):
         raise CredentialCryptoError("malformed encrypted alert channel secrets")
-    result = {key: value for key, value in config.items() if key != _ENCRYPTED_SECRETS_KEY}
-    wrapper = _alert_secret_wrapper()
+    if wrapper is None:
+        wrapper = _alert_secret_wrapper()
     for key, envelope in marker["items"].items():
         if not isinstance(envelope, dict):
             raise CredentialCryptoError("malformed encrypted alert channel secret")
+        path = f"{prefix}.{key}" if prefix else str(key)
         plaintext = decrypt_credential(
             wrapper,
             envelope,
-            credential_name=f"alert-channel:{channel_id}:{key}",
+            credential_name=f"alert-channel:{channel_id}:{path}",
         )
         try:
             result[str(key)] = json.loads(plaintext)
         except json.JSONDecodeError as exc:
             raise CredentialCryptoError("corrupt encrypted alert channel secret") from exc
     return result
+
+
+def _unprotect_channel_config(channel_id: str, config: Any) -> dict[str, Any]:
+    if not isinstance(config, dict):
+        return {}
+    return _unprotect_config_dict(channel_id, config)
 
 
 def _decode_json(value: Any, fallback: Any) -> Any:
@@ -1498,15 +1547,11 @@ class _SQLGovernanceStore:
 class SQLiteGovernanceStore(_SQLGovernanceStore):
     def __init__(self, path: str) -> None:
         self._lock = threading.RLock()
+        self._path = path
         if path != ":memory:":
-            abs_path = os.path.abspath(path)
-            parent = os.path.dirname(abs_path)
-            if parent:
-                existed = os.path.isdir(parent)
-                os.makedirs(parent, exist_ok=True, mode=0o700)
-                if not existed:
-                    with contextlib.suppress(OSError):
-                        os.chmod(parent, 0o700)
+            from opengateway.storage_permissions import prepare_private_sqlite_path
+
+            prepare_private_sqlite_path(path)
         self._conn = sqlite3.connect(
             path,
             check_same_thread=False,
@@ -1518,6 +1563,8 @@ class SQLiteGovernanceStore(_SQLGovernanceStore):
                 os.chmod(os.path.abspath(path), 0o600)
         self._conn.row_factory = sqlite3.Row
         self.ensure_schema()
+        if path != ":memory:":
+            secure_sqlite_connection(path)
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

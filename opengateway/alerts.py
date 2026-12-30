@@ -44,6 +44,7 @@ from opengateway.errors import (
     RateLimitedError,
 )
 from opengateway.outbound import OutboundTarget, is_public_ip, validate_outbound_url
+from opengateway.secure_storage import is_secret_key
 
 logger = logging.getLogger("opengateway.alerts")
 
@@ -94,7 +95,9 @@ def _is_secret_config_key(key: str) -> bool:
     lowered = str(key).lower()
     if key in SECRET_CONFIG_KEYS or lowered in SECRET_CONFIG_KEYS:
         return True
-    return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
+    if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
+        return True
+    return is_secret_key(key)
 
 
 # ── Actor and visibility matrix ─────────────────────────────────────────────
@@ -109,6 +112,14 @@ class Actor:
     workspace_id: str | None = None
     org_id: str | None = None
     groups: tuple[str, ...] = ()
+    workspace_ids: frozenset[str] = frozenset()
+
+    def workspace_scope(self) -> set[str]:
+        if self.workspace_ids:
+            return set(self.workspace_ids)
+        if self.workspace_id is not None:
+            return {str(self.workspace_id)}
+        return set()
 
     @classmethod
     def from_auth(cls, auth: Any) -> Actor:
@@ -134,6 +145,8 @@ class Actor:
         kind = str(getattr(principal, "kind", "") or "")
         preset = getattr(principal, "preset", None)
         org_roles = set(getattr(principal, "org_roles", ()) or ())
+        workspace_ids: frozenset[str] = frozenset()
+        workspace_id = getattr(principal, "workspace_id", None)
         role: str | None
         if kind in {"root", "legacy_admin"}:
             role = "admin"
@@ -148,6 +161,27 @@ class Actor:
                 "credential-admin": "admin",
             }.get(str(preset or "admin"), "admin")
         else:
+            workspace_roles: dict[str, set[str]] = {}
+            if principal.session and getattr(principal, "user_id", None):
+                try:
+                    from opengateway.control_plane.service import get_control_plane_service
+
+                    service = get_control_plane_service()
+                    _scopes, org_roles_active, workspace_scopes = (
+                        service.authorization_active_roles(principal)
+                    )
+                    org_roles = set(org_roles_active)
+                    for ws_id, ws_scopes in workspace_scopes.items():
+                        if not ws_scopes:
+                            continue
+                        if "roles:write" in ws_scopes:
+                            workspace_roles[ws_id] = {"workspace_admin"}
+                        elif "keys:write" in ws_scopes:
+                            workspace_roles[ws_id] = {"workspace_developer"}
+                        else:
+                            workspace_roles[ws_id] = {"workspace_viewer"}
+                except Exception:
+                    workspace_roles = {}
             if "owner" in org_roles:
                 role = "owner"
             elif "admin" in org_roles:
@@ -156,8 +190,19 @@ class Actor:
                 role = "viewer"
             elif "member" in org_roles:
                 role = "member"
+            elif workspace_roles:
+                flattened = {item for values in workspace_roles.values() for item in values}
+                if "workspace_admin" in flattened:
+                    role = "workspace_admin"
+                elif "workspace_developer" in flattened:
+                    role = "workspace_developer"
+                else:
+                    role = "workspace_viewer"
+                workspace_ids = frozenset(workspace_roles)
+                if workspace_id is None and len(workspace_ids) == 1:
+                    workspace_id = next(iter(workspace_ids))
             else:
-                role = "admin"
+                role = "member"
         user_id = getattr(principal, "user_id", None)
         org_id: str | None = None
         try:
@@ -168,12 +213,13 @@ class Actor:
             org_id = None
         return cls(
             id=str(getattr(principal, "id", "unknown")),
-            role=role or "admin",
+            role=role or "member",
             key_id=None,
             person_id=str(user_id) if user_id else None,
-            workspace_id=getattr(principal, "workspace_id", None),
+            workspace_id=str(workspace_id) if workspace_id else None,
             org_id=org_id,
             groups=(),
+            workspace_ids=workspace_ids,
         )
 
     @classmethod
@@ -228,13 +274,14 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
     role = actor.role
     alert_org = alert.get("org_id")
     alert_workspace = alert.get("workspace_id")
+    workspace_scope = actor.workspace_scope()
     if role in {"owner", "admin", "finance"}:
         if actor.org_id and alert_org and actor.org_id != alert_org:
             return (False, False)
-        if actor.workspace_id is not None:
+        if workspace_scope:
             if alert.get("scope") == "organisation":
                 return (False, False)
-            if alert_workspace != actor.workspace_id:
+            if alert_workspace not in workspace_scope:
                 return (False, False)
         return (True, True)
     if role == "workspace_admin":
@@ -246,11 +293,7 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
             alert.get("scope") == "person"
             and alert.get("person_id") in {actor.person_id, actor.key_id}
         )
-        in_workspace = (
-            alert_workspace is not None
-            and actor.workspace_id is not None
-            and alert_workspace == actor.workspace_id
-        )
+        in_workspace = alert_workspace is not None and alert_workspace in workspace_scope
         if own or in_workspace:
             return (True, True)
         return (False, False)
@@ -260,13 +303,13 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
             and alert.get("person_id") in {actor.person_id, actor.key_id}
         )
         return (own, own)
-    if role in {"viewer", "workspace_viewer"}:
+    if role == "viewer":
         if actor.org_id and alert_org and actor.org_id != alert_org:
             return (False, False)
         if (
-            actor.workspace_id is not None
+            workspace_scope
             and alert.get("scope") != "organisation"
-            and alert_workspace != actor.workspace_id
+            and alert_workspace not in workspace_scope
         ):
             return (False, False)
         if alert_workspace and alert.get("scope") not in {
@@ -275,6 +318,16 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
             "person",
             "model",
         }:
+            return (False, False)
+        return (True, False)
+    if role == "workspace_viewer":
+        if alert.get("scope") == "organisation":
+            return (False, False)
+        if actor.org_id and alert_org and actor.org_id != alert_org:
+            return (False, False)
+        if alert_workspace is None or alert_workspace not in workspace_scope:
+            return (False, False)
+        if alert.get("scope") not in {"workspace", "key", "person", "model"}:
             return (False, False)
         return (True, False)
     own = (alert.get("scope") == "key" and alert.get("key_id") == actor.key_id) or (
@@ -587,19 +640,43 @@ def _normalize_channel_kind(kind: str) -> str:
     return normalized
 
 
-def _config_has_secret(config: dict[str, Any]) -> bool:
-    return any(_is_secret_config_key(str(key)) for key in config)
+def _config_has_secret(config: Any) -> bool:
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if _is_secret_config_key(str(key)):
+                return True
+            if _config_has_secret(value):
+                return True
+    elif isinstance(config, (list, tuple)):
+        return any(_config_has_secret(item) for item in config)
+    return False
+
+
+def _redact_config_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if _is_secret_config_key(key_text):
+                continue
+            result[key_text] = _redact_config_value(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_redact_config_value(item) for item in value]
+    return value
 
 
 def channel_summary(channel: dict[str, Any]) -> dict[str, Any]:
-    """Public channel view. Only allowlisted non-secret fields are returned."""
+    """Public channel view. Only allowlisted, recursively redacted fields."""
     config = channel.get("config") or {}
     allowed = _SAFE_CONFIG_KEYS_BY_KIND.get(str(channel.get("kind") or ""), frozenset())
-    safe_config = {
-        key: value
-        for key, value in config.items()
-        if key in allowed and not _is_secret_config_key(str(key))
-    }
+    safe_config = _redact_config_value(
+        {
+            key: value
+            for key, value in config.items()
+            if key in allowed and not _is_secret_config_key(str(key))
+        }
+    )
     return {
         "id": channel["id"],
         "name": channel["name"],
@@ -649,7 +726,24 @@ def create_channel(
         validate_webhook_destination(str(config["webhook_url"]), get_settings())
     if norm_kind == "slack_app" and (not config.get("bot_token") or not config.get("channel")):
         raise InvalidRequestError("slack_app channel requires bot_token and channel")
-    role = normalize_role(recipient_role) or "admin"
+    if recipient_role is not None:
+        role = normalize_role(recipient_role)
+        if role is None:
+            raise InvalidRequestError(f"invalid recipient_role: {recipient_role}")
+    elif workspace_id is not None:
+        role = "workspace_viewer"
+    else:
+        role = "admin"
+    if workspace_id is not None and role in {"admin", "owner", "finance"}:
+        raise PermissionDeniedError(
+            "workspace-scoped alert channels cannot use an organisation-wide recipient role"
+        )
+    if channel_id is not None:
+        channel_id = str(channel_id).strip()
+        if not channel_id:
+            raise InvalidRequestError("channel id must not be empty")
+        if (store or get_store()).get_channel(channel_id) is not None:
+            raise InvalidRequestError("alert channel id already exists")
     moment = (now or now_utc()).astimezone(UTC)
     timestamp = moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
     record = {
@@ -682,6 +776,20 @@ def update_channel(
     existing = target_store.get_channel(channel_id)
     if existing is None:
         raise GatewayError("alert channel not found", code="not_found")
+    if workspace_id is not None and workspace_id != existing.get("workspace_id"):
+        raise InvalidRequestError("alert channel workspace scope cannot be changed")
+    if org_id is not None and org_id != existing.get("org_id"):
+        raise InvalidRequestError("alert channel organisation scope cannot be changed")
+    if recipient_role is not None:
+        new_role = normalize_role(recipient_role)
+        if new_role is None:
+            raise InvalidRequestError(f"invalid recipient_role: {recipient_role}")
+    else:
+        new_role = str(existing.get("recipient_role") or "admin")
+    if existing.get("workspace_id") is not None and new_role in {"admin", "owner", "finance"}:
+        raise PermissionDeniedError(
+            "workspace-scoped alert channels cannot use an organisation-wide recipient role"
+        )
     merged = dict(existing["config"])
     if config is not None:
         merged.update(config)
@@ -695,13 +803,9 @@ def update_channel(
         **existing,
         "name": name.strip() if name else existing["name"],
         "config": merged,
-        "recipient_role": (
-            normalize_role(recipient_role) or existing["recipient_role"]
-            if recipient_role is not None
-            else existing["recipient_role"]
-        ),
-        "workspace_id": workspace_id if workspace_id is not None else existing["workspace_id"],
-        "org_id": org_id if org_id is not None else existing["org_id"],
+        "recipient_role": new_role,
+        "workspace_id": existing["workspace_id"],
+        "org_id": existing["org_id"],
         "updated_at": timestamp,
     }
     target_store.save_channel(record)
@@ -1156,14 +1260,23 @@ def attempt_delivery(
                 release(delivery_id, claim_token)
 
 
+def _iter_secret_values(config: Any) -> Iterator[str]:
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if _is_secret_config_key(str(key)) and isinstance(value, str) and value:
+                yield value
+            elif isinstance(value, (dict, list, tuple)):
+                yield from _iter_secret_values(value)
+    elif isinstance(config, (list, tuple)):
+        for item in config:
+            yield from _iter_secret_values(item)
+
+
 def scrub_secrets(text: str, config: dict[str, Any] | None) -> str:
     """Replace configured secret values so logs and errors never leak them."""
     cleaned = text
-    for key, value in (config or {}).items():
-        if not _is_secret_config_key(str(key)):
-            continue
-        if isinstance(value, str) and value:
-            cleaned = cleaned.replace(value, "***")
+    for value in _iter_secret_values(config or {}):
+        cleaned = cleaned.replace(value, "***")
     return cleaned
 
 

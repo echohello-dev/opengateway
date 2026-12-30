@@ -1448,7 +1448,7 @@ async function renderKeys(view) {
       const id = button.dataset.keyRotate;
       const result = await mutate('POST', `/admin/v1/keys/${encodeURIComponent(id)}/rotate`, {});
       if (result && result.key && result.key.secret) {
-        showSecret('API key rotated', result.key.secret, 'The previous secret no longer works. Copy this one now.');
+        showSecret('API key rotated', result.key.secret, 'The previous secret remains valid during the grace window. Copy this one now.');
         await renderRoute();
       }
     });
@@ -2567,7 +2567,7 @@ async function renderAdminKeys(view) {
     onClick(button, async () => {
       const result = await mutate('POST', `/admin/v1/admin-keys/${encodeURIComponent(button.dataset.adminKeyRotate)}/rotate`, {});
       if (result && result.admin_key && result.admin_key.secret) {
-        showSecret('Admin key rotated', result.admin_key.secret, 'The previous admin key secret no longer works.');
+        showSecret('Admin key rotated', result.admin_key.secret, 'The previous admin key secret remains valid during the grace window.');
         await renderRoute();
       }
     });

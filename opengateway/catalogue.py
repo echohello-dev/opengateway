@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib
 import os
 import re
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -34,6 +35,7 @@ from opengateway.errors import (
     PermissionDeniedError,
     ProviderNotServedError,
 )
+from opengateway.hotpath import hotpath_generation, invalidate_hotpath_caches
 
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 RETIRING_SOON_DAYS = 14
@@ -195,6 +197,7 @@ _RUNTIME_PROVIDER_ORDER_OVERRIDES: dict[tuple[str, str], tuple[str, ...]] = {}
 def clear_runtime_overrides() -> None:
     """Clear all in-process control-plane overrides (used by tests)."""
     _RUNTIME_PROVIDER_ORDER_OVERRIDES.clear()
+    invalidate_hotpath_caches()
 
 
 def set_provider_order(model_id: str, dialect: str, order: list[str] | None) -> None:
@@ -209,9 +212,11 @@ def set_provider_order(model_id: str, dialect: str, order: list[str] | None) -> 
     key = (entry.id, dialect)
     if order is None:
         _RUNTIME_PROVIDER_ORDER_OVERRIDES.pop(key, None)
+        invalidate_hotpath_caches()
         return
     validated = _validate_order(order, route)
     _RUNTIME_PROVIDER_ORDER_OVERRIDES[key] = validated
+    invalidate_hotpath_caches()
 
 
 def reset_provider_order(model_id: str, dialect: str) -> None:
@@ -221,6 +226,7 @@ def reset_provider_order(model_id: str, dialect: str) -> None:
     if entry is None:
         raise ModelNotFoundError(f"Unknown model: {model_id}")
     _RUNTIME_PROVIDER_ORDER_OVERRIDES.pop((entry.id, dialect), None)
+    invalidate_hotpath_caches()
 
 
 # ── Provider registry ────────────────────────────────────────────────────────
@@ -1143,9 +1149,49 @@ def build_catalogue(settings: Settings | None = None) -> Catalogue:
     )
 
 
+_CATALOGUE_CACHE_LOCK = threading.Lock()
+_CATALOGUE_CACHE: dict[tuple[int, int], tuple[Settings, Catalogue]] = {}
+_CATALOGUE_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def catalogue_cache_info() -> dict[str, int]:
+    with _CATALOGUE_CACHE_LOCK:
+        return {
+            "entries": len(_CATALOGUE_CACHE),
+            "hits": _CATALOGUE_CACHE_STATS["hits"],
+            "misses": _CATALOGUE_CACHE_STATS["misses"],
+        }
+
+
+def reset_catalogue_cache() -> None:
+    with _CATALOGUE_CACHE_LOCK:
+        _CATALOGUE_CACHE.clear()
+        _CATALOGUE_CACHE_STATS["hits"] = 0
+        _CATALOGUE_CACHE_STATS["misses"] = 0
+
+
 def get_catalogue(settings: Settings | None = None) -> Catalogue:
-    """Return a fresh catalogue snapshot for the current settings."""
-    return build_catalogue(settings)
+    """Return a process-cached catalogue snapshot for ``settings``.
+
+    Cache entries are keyed by the settings object identity and the global
+    hot-path generation, which is bumped by ``invalidate_hotpath_caches`` on
+    config reload and control-plane mutations. A strong reference to the
+    settings snapshot prevents identity reuse across ``get_settings`` clears.
+    """
+    settings = settings or get_settings()
+    key = (id(settings), hotpath_generation())
+    with _CATALOGUE_CACHE_LOCK:
+        cached = _CATALOGUE_CACHE.get(key)
+        if cached is not None and cached[0] is settings:
+            _CATALOGUE_CACHE_STATS["hits"] += 1
+            return cached[1]
+    catalogue = build_catalogue(settings)
+    with _CATALOGUE_CACHE_LOCK:
+        if len(_CATALOGUE_CACHE) >= 16:
+            _CATALOGUE_CACHE.clear()
+        _CATALOGUE_CACHE[key] = (settings, catalogue)
+        _CATALOGUE_CACHE_STATS["misses"] += 1
+    return catalogue
 
 
 # ── Request controls ─────────────────────────────────────────────────────────
@@ -1424,7 +1470,7 @@ def resolve_model(
 ) -> ResolvedModel:
     """Resolve a caller model ID to ordered provider attempts for a dialect."""
     settings = settings or get_settings()
-    catalogue = catalogue or build_catalogue(settings)
+    catalogue = catalogue or get_catalogue(settings)
     workspace_info = workspace_policy_for(workspace_id)
     if workspace_info is not None:
         workspace_providers = (workspace_info.get("policy") or {}).get("provider_allowlist")
@@ -1605,7 +1651,7 @@ def test_custom_model(model_id: str, *, settings: Settings | None = None) -> dic
     verifies required provider keys are configured. Never calls the provider.
     """
     settings = settings or get_settings()
-    catalogue = build_catalogue(settings)
+    catalogue = get_catalogue(settings)
     entry = catalogue.find(model_id)
     if entry is None:
         return {"model": model_id, "ok": False, "error": "unknown model", "providers": []}

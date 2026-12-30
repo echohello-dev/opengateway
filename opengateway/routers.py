@@ -7,6 +7,7 @@ They cannot contain other routers. Built-in routers live under the reserved
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -22,6 +23,7 @@ from opengateway.fidelity import (
     WEB_SEARCH_FIELDS,
     WEB_SEARCH_TOOL_TYPES,
 )
+from opengateway.hotpath import hotpath_generation, invalidate_hotpath_caches
 from opengateway.strategies import (
     DEFAULT_METRIC_VERSIONS,
     StrategyDefinition,
@@ -62,6 +64,29 @@ _DELETED_ROUTERS: set[str] = set()
 _DELETED_STRATEGIES: set[str] = set()
 _BUILTIN_STATE: dict[str, dict[str, bool]] = {}
 
+_DEFINITIONS_CACHE_LOCK = threading.Lock()
+_STRATEGY_DEFINITIONS_CACHE: dict[tuple[int, int], tuple[Any, dict[str, StrategyDefinition]]] = {}
+_ROUTER_DEFINITIONS_CACHE: dict[tuple[int, int], tuple[Any, dict[str, RouterDefinition]]] = {}
+_DEFINITIONS_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def router_cache_info() -> dict[str, int]:
+    with _DEFINITIONS_CACHE_LOCK:
+        return {
+            "strategy_entries": len(_STRATEGY_DEFINITIONS_CACHE),
+            "router_entries": len(_ROUTER_DEFINITIONS_CACHE),
+            "hits": _DEFINITIONS_CACHE_STATS["hits"],
+            "misses": _DEFINITIONS_CACHE_STATS["misses"],
+        }
+
+
+def reset_router_cache() -> None:
+    with _DEFINITIONS_CACHE_LOCK:
+        _STRATEGY_DEFINITIONS_CACHE.clear()
+        _ROUTER_DEFINITIONS_CACHE.clear()
+        _DEFINITIONS_CACHE_STATS["hits"] = 0
+        _DEFINITIONS_CACHE_STATS["misses"] = 0
+
 
 def clear_routing_state() -> None:
     """Clear all in-process router/strategy control-plane state (used by tests)."""
@@ -70,6 +95,7 @@ def clear_routing_state() -> None:
     _DELETED_ROUTERS.clear()
     _DELETED_STRATEGIES.clear()
     _BUILTIN_STATE.clear()
+    invalidate_hotpath_caches()
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,13 +271,29 @@ def _strategy_specs(settings: Settings) -> dict[str, dict[str, Any]]:
     return specs
 
 
-def load_strategy_definitions(settings: Settings) -> dict[str, StrategyDefinition]:
+def _load_strategy_definitions_uncached(settings: Settings) -> dict[str, StrategyDefinition]:
     definitions: dict[str, StrategyDefinition] = dict(builtin_strategies())
     for strategy_id, spec in _strategy_specs(settings).items():
         if strategy_id in definitions and definition_source(settings, strategy_id) == "builtin":
             continue
         source = "runtime" if strategy_id in _RUNTIME_STRATEGY_SPECS else "config"
         definitions[strategy_id] = validate_strategy(spec, strategy_id=strategy_id, source=source)
+    return definitions
+
+
+def load_strategy_definitions(settings: Settings) -> dict[str, StrategyDefinition]:
+    key = (id(settings), hotpath_generation())
+    with _DEFINITIONS_CACHE_LOCK:
+        cached = _STRATEGY_DEFINITIONS_CACHE.get(key)
+        if cached is not None and cached[0] is settings:
+            _DEFINITIONS_CACHE_STATS["hits"] += 1
+            return cached[1]
+    definitions = _load_strategy_definitions_uncached(settings)
+    with _DEFINITIONS_CACHE_LOCK:
+        if len(_STRATEGY_DEFINITIONS_CACHE) >= 16:
+            _STRATEGY_DEFINITIONS_CACHE.clear()
+        _STRATEGY_DEFINITIONS_CACHE[key] = (settings, definitions)
+        _DEFINITIONS_CACHE_STATS["misses"] += 1
     return definitions
 
 
@@ -563,7 +605,7 @@ def _parse_router_spec(
     )
 
 
-def load_router_definitions(settings: Settings) -> dict[str, RouterDefinition]:
+def _load_router_definitions_uncached(settings: Settings) -> dict[str, RouterDefinition]:
     strategies = load_strategy_definitions(settings)
     definitions = _builtin_router_definitions(settings)
     config_specs, config_builtin_overrides = _config_router_specs(settings)
@@ -609,6 +651,22 @@ def load_router_definitions(settings: Settings) -> dict[str, RouterDefinition]:
         )
         definitions[definition.id] = definition
     _validate_router_alias_collisions(definitions, settings)
+    return definitions
+
+
+def load_router_definitions(settings: Settings) -> dict[str, RouterDefinition]:
+    key = (id(settings), hotpath_generation())
+    with _DEFINITIONS_CACHE_LOCK:
+        cached = _ROUTER_DEFINITIONS_CACHE.get(key)
+        if cached is not None and cached[0] is settings:
+            _DEFINITIONS_CACHE_STATS["hits"] += 1
+            return cached[1]
+    definitions = _load_router_definitions_uncached(settings)
+    with _DEFINITIONS_CACHE_LOCK:
+        if len(_ROUTER_DEFINITIONS_CACHE) >= 16:
+            _ROUTER_DEFINITIONS_CACHE.clear()
+        _ROUTER_DEFINITIONS_CACHE[key] = (settings, definitions)
+        _DEFINITIONS_CACHE_STATS["misses"] += 1
     return definitions
 
 
@@ -1384,9 +1442,9 @@ def evaluate_router(
 
         settings = get_settings()
     if catalogue is None:
-        from opengateway.catalogue import build_catalogue
+        from opengateway.catalogue import get_catalogue
 
-        catalogue = build_catalogue(settings)
+        catalogue = get_catalogue(settings)
     definitions = load_router_definitions(settings)
     router = find_router_by_id_or_alias(definitions, router_id)
     if router is None:
@@ -1441,9 +1499,9 @@ def _normalise_strategy_spec(
 
 
 def _validate_members_exist(members: Sequence[str], settings: Settings) -> None:
-    from opengateway.catalogue import build_catalogue
+    from opengateway.catalogue import get_catalogue
 
-    catalogue = build_catalogue(settings)
+    catalogue = get_catalogue(settings)
     for member in members:
         if catalogue.find(member) is None:
             raise InvalidRequestError(f"router member is an unknown model: {member}")
@@ -1489,6 +1547,7 @@ def create_strategy(spec: Mapping[str, Any], *, settings: Settings | None = None
     raw = _normalise_strategy_spec(spec, strategy_id=strategy_id)
     _DELETED_STRATEGIES.discard(strategy_id)
     _RUNTIME_STRATEGY_SPECS[strategy_id] = raw
+    invalidate_hotpath_caches()
     return validate_strategy(raw, strategy_id=strategy_id, source="runtime").to_dict()
 
 
@@ -1525,6 +1584,7 @@ def update_strategy(
     raw = _normalise_strategy_spec(merged, strategy_id=strategy_id)
     _DELETED_STRATEGIES.discard(strategy_id)
     _RUNTIME_STRATEGY_SPECS[strategy_id] = raw
+    invalidate_hotpath_caches()
     return validate_strategy(raw, strategy_id=strategy_id, source="runtime").to_dict()
 
 
@@ -1543,6 +1603,7 @@ def delete_strategy(strategy_id: str, *, settings: Settings | None = None) -> di
             raise InvalidRequestError(f"strategy {strategy_id} is in use by router {router.id}")
     _RUNTIME_STRATEGY_SPECS.pop(strategy_id, None)
     _DELETED_STRATEGIES.add(strategy_id)
+    invalidate_hotpath_caches()
     return {"id": strategy_id, "deleted": True}
 
 
@@ -1602,6 +1663,7 @@ def create_router(spec: Mapping[str, Any], *, settings: Settings | None = None) 
         _validate_members_exist(definition.members, settings)
     _DELETED_ROUTERS.discard(router_id)
     _RUNTIME_ROUTER_SPECS[router_id] = raw
+    invalidate_hotpath_caches()
     return definition.to_dict()
 
 
@@ -1632,6 +1694,7 @@ def update_router(
             state["enabled"] = _parse_bool(patch.get("enabled"), existing.enabled)
         if "listed" in patch:
             state["listed"] = _parse_bool(patch.get("listed"), existing.listed)
+        invalidate_hotpath_caches()
         updated = _builtin_router_definitions(settings)[existing.id]
         return updated.to_dict()
     if "id" in patch and patch.get("id") != existing.id:
@@ -1661,6 +1724,7 @@ def update_router(
     if definition.members is not None:
         _validate_members_exist(definition.members, settings)
     _RUNTIME_ROUTER_SPECS[existing.id] = merged
+    invalidate_hotpath_caches()
     return definition.to_dict()
 
 
@@ -1677,6 +1741,7 @@ def delete_router(router_id: str, *, settings: Settings | None = None) -> dict[s
         raise InvalidRequestError(f"built-in router cannot be deleted: {existing.id}")
     _RUNTIME_ROUTER_SPECS.pop(existing.id, None)
     _DELETED_ROUTERS.add(existing.id)
+    invalidate_hotpath_caches()
     return {"id": existing.id, "deleted": True}
 
 

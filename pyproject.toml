@@ -30,6 +30,7 @@ dependencies = [
     "python-dotenv>=1.0,<2.0",
     "PyYAML>=6.0,<7.0",
     "brotli>=1.1,<2.0",
+    "cryptography>=43,<47",
 ]
 
 [project.optional-dependencies]

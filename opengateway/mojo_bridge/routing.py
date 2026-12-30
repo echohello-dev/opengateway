@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncGenerator, Sequence
+import threading
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -27,7 +28,7 @@ import httpx
 from opengateway.catalogue import (
     PREFIX_TO_MODULE,
     ProviderTarget,
-    build_catalogue,
+    get_catalogue,
     order_route_offers,
     prefix_to_module,
     provider_id_for,
@@ -36,13 +37,27 @@ from opengateway.config import RouteRule, get_settings
 from opengateway.errors import ProviderNotConfiguredError
 from opengateway.failover import (
     CONTINUATION_MAX_RETRIES,
+    attempt_failure_class,
     classify_failure,
     effective_targets,
     is_continuation_request,
     is_fallback_error,
     validate_max_attempts,
 )
+from opengateway.health import (
+    classify_failure_attribution,
+    deployment_key,
+    get_health_tracker,
+)
+from opengateway.hotpath import hotpath_generation
 from opengateway.providers.base import BaseProvider
+from opengateway.retry import (
+    RetryController,
+    RetryPlan,
+    RetryPolicy,
+    parse_retry_after,
+    wait_for_retry,
+)
 
 logger = logging.getLogger("opengateway.mojo_bridge.routing")
 
@@ -88,6 +103,27 @@ def resolve_provider_module(model: str) -> str:
     return module
 
 
+_ROUTE_CACHE_LOCK = threading.Lock()
+_ROUTE_CACHE: dict[tuple[str, str, int, int], tuple[Any, tuple[RouteRule | None, str]]] = {}
+_ROUTE_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def route_cache_info() -> dict[str, int]:
+    with _ROUTE_CACHE_LOCK:
+        return {
+            "entries": len(_ROUTE_CACHE),
+            "hits": _ROUTE_CACHE_STATS["hits"],
+            "misses": _ROUTE_CACHE_STATS["misses"],
+        }
+
+
+def reset_route_cache() -> None:
+    with _ROUTE_CACHE_LOCK:
+        _ROUTE_CACHE.clear()
+        _ROUTE_CACHE_STATS["hits"] = 0
+        _ROUTE_CACHE_STATS["misses"] = 0
+
+
 def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | None, str]:
     """Return the ``RouteRule`` for ``model`` (or ``None``) and provider module.
 
@@ -95,9 +131,35 @@ def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | Non
     from ``ROUTES_JSON`` / ``MODELS_JSON`` resolve canonical IDs and aliases;
     built-in/prefix models keep the legacy ``(None, module)`` shape so the
     dollar cap is skipped when no explicit pricing rule exists.
+
+    Resolution is cached per process keyed by model/default module, settings
+    object identity and the hot-path generation.
     """
     settings = get_settings()
-    catalogue = build_catalogue(settings)
+    cache_key = (
+        model if isinstance(model, str) else str(model),
+        default_module,
+        id(settings),
+        hotpath_generation(),
+    )
+    with _ROUTE_CACHE_LOCK:
+        cached = _ROUTE_CACHE.get(cache_key)
+        if cached is not None and cached[0] is settings:
+            _ROUTE_CACHE_STATS["hits"] += 1
+            return cached[1]
+    result = _resolve_route_uncached(model, default_module, settings)
+    with _ROUTE_CACHE_LOCK:
+        if len(_ROUTE_CACHE) >= 2048:
+            _ROUTE_CACHE.clear()
+        _ROUTE_CACHE[cache_key] = (settings, result)
+        _ROUTE_CACHE_STATS["misses"] += 1
+    return result
+
+
+def _resolve_route_uncached(
+    model: str, default_module: str, settings: Any
+) -> tuple[RouteRule | None, str]:
+    catalogue = get_catalogue(settings)
     try:
         from opengateway.routers import evaluate_router, lookup_router
 
@@ -343,7 +405,11 @@ class _RetryableError(RuntimeError):
         self.original = original
 
 
-def _resolve_dispatch(provider_module: str, workspace_id: str | None = None) -> Any:
+def _resolve_dispatch(
+    provider_module: str,
+    workspace_id: str | None = None,
+    affinity_key: str | None = None,
+) -> Any:
     """Resolve dispatch credentials, enforcing missing-key rules.
 
     Returns a ``ResolvedDispatch`` (possibly with an empty key for custom
@@ -357,6 +423,7 @@ def _resolve_dispatch(provider_module: str, workspace_id: str | None = None) -> 
         provider_module,
         workspace_id=workspace_id,
         advance=True,
+        affinity_key=affinity_key,
     )
     if dispatch is None:
         try:
@@ -424,6 +491,7 @@ async def _provider_chat(
     body: dict[str, Any],
     *,
     workspace_id: str | None = None,
+    affinity_key: str | None = None,
 ) -> _OpenAIEnvelope:
     """Run a single non-streaming provider call, mapping transient
     failures to ``_RetryableError`` so ``chat_with_fallback`` can pick them
@@ -447,7 +515,7 @@ async def _provider_chat(
     last_exc: BaseException | None = None
     while True:
         try:
-            dispatch = _resolve_dispatch(provider_module, workspace_id)
+            dispatch = _resolve_dispatch(provider_module, workspace_id, affinity_key)
         except ProviderNotConfiguredError:
             if last_exc is not None and is_retryable_error(last_exc):
                 raise _RetryableError(last_exc) from last_exc
@@ -464,6 +532,8 @@ async def _provider_chat(
                     dispatch.pool_provider,
                     dispatch.pool_entry_id,
                     retryable=retryable_credential,
+                    affinity_key=affinity_key,
+                    workspace_id=workspace_id,
                 )
                 tried.add(dispatch.pool_entry_id)
                 if retryable_credential and service.pool_has_eligible_other(
@@ -486,7 +556,12 @@ async def _provider_chat(
             raise
         else:
             if dispatch.pool_provider and dispatch.pool_entry_id:
-                service.report_pool_success(dispatch.pool_provider, dispatch.pool_entry_id)
+                service.report_pool_success(
+                    dispatch.pool_provider,
+                    dispatch.pool_entry_id,
+                    affinity_key=affinity_key,
+                    workspace_id=workspace_id,
+                )
             return _to_openai_response(response)
         finally:
             await _close_provider(provider)
@@ -506,10 +581,12 @@ def _note_attempt(
     started: float,
     error: BaseException | None = None,
     failure_class: str | None = None,
-) -> None:
+    attempt_number: int | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Append one provider attempt to a trace recorder's list."""
     if attempts is None:
-        return
+        return None
     import time
 
     entry: dict[str, Any] = {
@@ -518,6 +595,8 @@ def _note_attempt(
         "outcome": outcome,
         "duration_ms": round((time.perf_counter() - started) * 1000.0, 3),
     }
+    if attempt_number is not None:
+        entry["attempt"] = attempt_number
     if error is not None:
         entry["error_code"] = (
             error.code
@@ -527,7 +606,53 @@ def _note_attempt(
         entry["error"] = (f"{type(error).__name__}: {error}")[:300]
     if failure_class is not None:
         entry["failure_class"] = failure_class
+    if error is not None:
+        hint, header = parse_retry_after(error)
+        if hint is not None:
+            entry["retry_after_seconds"] = round(hint, 6)
+        if header is not None:
+            entry["retry_after_header"] = header
+    if extra:
+        entry.update(extra)
     attempts.append(entry)
+    return entry
+
+
+def _affinity_key_for_body(body: Mapping[str, Any]) -> str | None:
+    """Derive a bounded session/prompt-cache affinity key from the request."""
+    for field in ("previous_response_id", "conversation_id", "_og_session_id", "session_id"):
+        value = body.get(field)
+        if isinstance(value, str) and value.strip():
+            return f"{field}:{value.strip()[:128]}"
+    return None
+
+
+def _record_attempt_retry(
+    entry: dict[str, Any] | None,
+    plan: RetryPlan,
+    *,
+    same_target: bool,
+) -> None:
+    if entry is None:
+        return
+    entry.update(plan.to_metadata())
+    entry["same_target_retry"] = same_target
+
+
+def _preferred_target_index(
+    targets: Sequence[ProviderTarget],
+    start_index: int,
+    tracker: Any,
+    requested_model: str,
+) -> int:
+    """Return the first target whose breaker is not open, as a hint only."""
+    for index in range(start_index, len(targets)):
+        target = targets[index]
+        key = deployment_key(target.module, target.upstream_model or requested_model)
+        state = tracker.peek_state(key)
+        if state != "open":
+            return index
+    return start_index
 
 
 def _targets_from_legacy(
@@ -593,10 +718,17 @@ async def chat_with_fallback(
     supplied, each provider attempt is appended for the trace store. The
     response ``model`` is always the caller's model ID (ADR-006), while each
     provider receives its own upstream model name.
+
+    Retry policy: transient same-target retries use exponential backoff with
+    jitter (or an honoured upstream ``Retry-After``/``retry-after-ms`` hint)
+    bounded by a per-request time budget. Non-continuation requests only
+    retry the final remaining target so fallback is not amplified; when an
+    alternate target remains the request moves to it immediately.
     """
     import time
 
     settings = get_settings()
+    retry_policy = RetryPolicy.from_settings(settings)
     cap = validate_max_attempts(
         max_attempts if max_attempts is not None else settings.max_native_attempts
     )
@@ -611,6 +743,9 @@ async def chat_with_fallback(
     is_cont = is_continuation_request(body) if continuation is None else continuation
     model = body.get("model")
     requested = str(model) if isinstance(model, str) else ""
+    affinity_key = _affinity_key_for_body(body)
+    controller = RetryController(retry_policy)
+    tracker = get_health_tracker()
 
     attempts_used = 0
     target_index = 0
@@ -621,12 +756,33 @@ async def chat_with_fallback(
 
     while target_index < len(targets) and attempts_used < cap:
         target = targets[target_index]
+        health_key = deployment_key(target.module, target.upstream_model or requested)
+        allowed, health_reason = tracker.allow_request(health_key)
+        if not allowed:
+            next_index = _preferred_target_index(targets, target_index + 1, tracker, requested)
+            if next_index > target_index and next_index < len(targets):
+                next_target = targets[next_index]
+                next_key = deployment_key(
+                    next_target.module, next_target.upstream_model or requested
+                )
+                if tracker.peek_state(next_key) != "open":
+                    target_index = next_index
+                    same_provider_retries = 0
+                    continue
+            if attempts_used == 0:
+                health_reason = "last-resort"
+            else:
+                break
         started = time.perf_counter()
         try:
             result = await _provider_chat(
-                target.module, _body_for_target(body, target), workspace_id=workspace_id
+                target.module,
+                _body_for_target(body, target),
+                workspace_id=workspace_id,
+                affinity_key=affinity_key,
             )
         except ProviderNotConfiguredError as missing_key:
+            attempts_used += 1
             _note_attempt(
                 attempts,
                 provider=target.module,
@@ -634,8 +790,10 @@ async def chat_with_fallback(
                 outcome="error",
                 started=started,
                 error=missing_key,
+                attempt_number=attempts_used,
+                extra={"health_state": health_reason},
             )
-            attempts_used += 1
+            tracker.record_failure(health_key, attribution="credential", failure_class="credential")
             if target_index == 0 and same_provider_retries == 0 and primary_error is None:
                 raise
             # A provider after an earlier failure with no key is still an
@@ -644,7 +802,8 @@ async def chat_with_fallback(
             raise failure from (primary_error or missing_key)
         except _RetryableError as retry_exc:
             failure_class = classify_failure(retry_exc.original)
-            _note_attempt(
+            attempts_used += 1
+            entry = _note_attempt(
                 attempts,
                 provider=target.module,
                 model=model,
@@ -652,29 +811,46 @@ async def chat_with_fallback(
                 started=started,
                 error=retry_exc.original,
                 failure_class=str(failure_class) if failure_class is not None else None,
+                attempt_number=attempts_used,
+                extra={"health_state": health_reason},
             )
-            attempts_used += 1
+            attribution = classify_failure_attribution(retry_exc.original)
+            tracker.record_failure(
+                health_key,
+                attribution=attribution,
+                failure_class=str(failure_class) if failure_class is not None else None,
+            )
             last_module = target.module
             last_error = retry_exc.original
             if target_index == 0 and primary_error is None:
                 primary_error = retry_exc.original
+            retry_limit = CONTINUATION_MAX_RETRIES if is_cont else retry_policy.same_target_attempts
+            same_target_allowed = is_cont or target_index == len(targets) - 1
             if (
-                is_cont
-                and failure_class is not None
-                and same_provider_retries < CONTINUATION_MAX_RETRIES
+                failure_class is not None
+                and same_target_allowed
+                and same_provider_retries < retry_limit
                 and attempts_used < cap
             ):
-                same_provider_retries += 1
-                logger.info(
-                    "continuation provider failed; retrying same provider",
-                    extra={
-                        "provider": target.module,
-                        "retry": same_provider_retries,
-                        "failure_class": failure_class,
-                    },
-                    exc_info=retry_exc.original,
-                )
-                continue
+                plan = controller.plan(retry_exc.original)
+                if plan.should_wait:
+                    _record_attempt_retry(entry, plan, same_target=True)
+                    if plan.delay_seconds > 0:
+                        await wait_for_retry(plan.delay_seconds)
+                    same_provider_retries += 1
+                    logger.info(
+                        "provider failed; retrying same provider after backoff",
+                        extra={
+                            "provider": target.module,
+                            "retry": same_provider_retries,
+                            "failure_class": failure_class,
+                            "retry_wait_ms": round(plan.delay_seconds * 1000.0, 3),
+                            "retry_wait_source": plan.source,
+                        },
+                        exc_info=retry_exc.original,
+                    )
+                    continue
+                _record_attempt_retry(entry, plan, same_target=True)
             target_index += 1
             same_provider_retries = 0
             if target_index < len(targets) and attempts_used < cap:
@@ -690,6 +866,11 @@ async def chat_with_fallback(
                 continue
             break
         except Exception as exc:
+            attempts_used += 1
+            tracker.record_failure(
+                health_key,
+                attribution=classify_failure_attribution(exc),
+            )
             _note_attempt(
                 attempts,
                 provider=target.module,
@@ -697,10 +878,13 @@ async def chat_with_fallback(
                 outcome="error",
                 started=started,
                 error=exc,
+                attempt_number=attempts_used,
+                extra={"health_state": health_reason},
             )
-            attempts_used += 1
             raise
         else:
+            attempts_used += 1
+            tracker.record_success(health_key)
             if requested:
                 result["model"] = requested
             _note_attempt(
@@ -709,6 +893,8 @@ async def chat_with_fallback(
                 model=model,
                 outcome="success",
                 started=started,
+                attempt_number=attempts_used,
+                extra={"health_state": health_reason},
             )
             return result, target.module
 
@@ -754,8 +940,10 @@ async def chat_stream_with_fallback(
     """Yield SSE frames from providers in order before the first frame only.
 
     Mid-stream errors are never retried. Fallback follows the ADR-007
-    failure classes, honours the native attempt cap and retries the same
-    provider up to three times for continuation requests before moving on.
+    failure classes, honours the native attempt cap and applies the bounded
+    retry policy (backoff + jitter + Retry-After, clipped by the retry time
+    budget) only before the first frame. Continuation requests retry the
+    same provider up to three times for prompt-cache affinity.
     """
     import time
 
@@ -764,6 +952,7 @@ async def chat_stream_with_fallback(
 
     service = get_credential_service()
     settings = get_settings()
+    retry_policy = RetryPolicy.from_settings(settings)
     cap = validate_max_attempts(
         max_attempts if max_attempts is not None else settings.max_native_attempts
     )
@@ -778,6 +967,9 @@ async def chat_stream_with_fallback(
     is_cont = is_continuation_request(body) if continuation is None else continuation
     model = body.get("model")
     requested = str(model) if isinstance(model, str) else ""
+    affinity_key = _affinity_key_for_body(body)
+    controller = RetryController(retry_policy)
+    tracker = get_health_tracker()
     last_primary_error: BaseException | None = None
     attempts_used = 0
     target_index = 0
@@ -786,6 +978,23 @@ async def chat_stream_with_fallback(
     while target_index < len(targets) and attempts_used < cap:
         target = targets[target_index]
         on_fallback = target_index > 0
+        health_key = deployment_key(target.module, target.upstream_model or requested)
+        allowed, health_reason = tracker.allow_request(health_key)
+        if not allowed:
+            next_index = _preferred_target_index(targets, target_index + 1, tracker, requested)
+            if next_index > target_index and next_index < len(targets):
+                next_target = targets[next_index]
+                next_key = deployment_key(
+                    next_target.module, next_target.upstream_model or requested
+                )
+                if tracker.peek_state(next_key) != "open":
+                    target_index = next_index
+                    same_provider_retries = 0
+                    continue
+            if attempts_used == 0:
+                health_reason = "last-resort"
+            else:
+                break
         started_at = time.perf_counter()
         attempt_noted = False
         try:
@@ -793,9 +1002,15 @@ async def chat_stream_with_fallback(
                 target.module,
                 _body_for_target(body, target),
                 workspace_id=workspace_id,
+                affinity_key=affinity_key,
             )
         except Exception as exc:
             attempts_used += 1
+            tracker.record_failure(
+                health_key,
+                attribution=classify_failure_attribution(exc),
+                failure_class=attempt_failure_class(exc),
+            )
             _note_attempt(
                 attempts,
                 provider=target.module,
@@ -803,6 +1018,8 @@ async def chat_stream_with_fallback(
                 outcome="error",
                 started=started_at,
                 error=exc,
+                attempt_number=attempts_used,
+                extra={"health_state": health_reason},
             )
             if target_index == 0 and same_provider_retries == 0 and last_primary_error is None:
                 raise
@@ -813,8 +1030,13 @@ async def chat_stream_with_fallback(
                 and same_provider_retries < CONTINUATION_MAX_RETRIES
                 and attempts_used < cap
             ):
-                same_provider_retries += 1
-                continue
+                plan = controller.plan(exc)
+                if plan.should_wait:
+                    waited = await wait_for_retry(plan.delay_seconds, cancel=cancel)
+                    if not waited:
+                        raise StreamFallbackError(exc, on_fallback=on_fallback) from exc
+                    same_provider_retries += 1
+                    continue
             raise StreamFallbackError(exc, on_fallback=on_fallback) from (last_primary_error or exc)
 
         provider_iter: AsyncGenerator[str, None] | None = None
@@ -823,8 +1045,16 @@ async def chat_stream_with_fallback(
             request = _to_chat_request(_body_for_target(body, target), stream=True)
             provider_iter = provider.chat_stream(request)
             first = await _anext_or_none(provider_iter)
+            if first is not None:
+                started = True
+            tracker.record_success(health_key)
             if dispatch.pool_provider and dispatch.pool_entry_id:
-                service.report_pool_success(dispatch.pool_provider, dispatch.pool_entry_id)
+                service.report_pool_success(
+                    dispatch.pool_provider,
+                    dispatch.pool_entry_id,
+                    affinity_key=affinity_key,
+                    workspace_id=workspace_id,
+                )
             if first is None:
                 attempts_used += 1
                 _note_attempt(
@@ -833,56 +1063,74 @@ async def chat_stream_with_fallback(
                     model=model,
                     outcome="success",
                     started=started_at,
+                    attempt_number=attempts_used,
+                    extra={"health_state": health_reason},
                 )
                 attempt_noted = True
                 return
-            started = True
             yield _rewrite_stream_chunk_model(first, requested)
             if cancel.is_set():
                 if not attempt_noted:
+                    attempts_used += 1
                     _note_attempt(
                         attempts,
                         provider=target.module,
                         model=model,
                         outcome="success",
                         started=started_at,
+                        attempt_number=attempts_used,
+                        extra={"health_state": health_reason},
                     )
                     attempt_noted = True
                 return
             async for chunk in provider_iter:
                 if cancel.is_set():
                     if not attempt_noted:
+                        attempts_used += 1
                         _note_attempt(
                             attempts,
                             provider=target.module,
                             model=model,
                             outcome="success",
                             started=started_at,
+                            attempt_number=attempts_used,
+                            extra={"health_state": health_reason},
                         )
                         attempt_noted = True
                     return
                 yield _rewrite_stream_chunk_model(chunk, requested)
             if not attempt_noted:
+                attempts_used += 1
                 _note_attempt(
                     attempts,
                     provider=target.module,
                     model=model,
                     outcome="success",
                     started=started_at,
+                    attempt_number=attempts_used,
+                    extra={"health_state": health_reason},
                 )
                 attempt_noted = True
             return
         except Exception as exc:
             attempts_used += 1
+            tracker.record_failure(
+                health_key,
+                attribution=classify_failure_attribution(exc),
+                failure_class=attempt_failure_class(exc),
+            )
             if dispatch.pool_provider and dispatch.pool_entry_id:
                 service.report_pool_failure(
                     dispatch.pool_provider,
                     dispatch.pool_entry_id,
                     retryable=is_credential_failure(exc),
+                    affinity_key=affinity_key,
+                    workspace_id=workspace_id,
                 )
             failure_class = classify_failure(exc)
+            entry: dict[str, Any] | None = None
             if not attempt_noted:
-                _note_attempt(
+                entry = _note_attempt(
                     attempts,
                     provider=target.module,
                     model=model,
@@ -890,6 +1138,8 @@ async def chat_stream_with_fallback(
                     started=started_at,
                     error=exc,
                     failure_class=str(failure_class) if failure_class is not None else None,
+                    attempt_number=attempts_used,
+                    extra={"health_state": health_reason},
                 )
                 attempt_noted = True
             if started or not is_fallback_error(exc):
@@ -900,23 +1150,36 @@ async def chat_stream_with_fallback(
                 )
             if target_index == 0 and last_primary_error is None:
                 last_primary_error = exc
+            retry_limit = CONTINUATION_MAX_RETRIES if is_cont else retry_policy.same_target_attempts
+            same_target_allowed = is_cont or target_index == len(targets) - 1
             if (
-                is_cont
-                and failure_class is not None
-                and same_provider_retries < CONTINUATION_MAX_RETRIES
+                failure_class is not None
+                and same_target_allowed
+                and same_provider_retries < retry_limit
                 and attempts_used < cap
             ):
-                same_provider_retries += 1
-                logger.info(
-                    "streaming continuation failed before first frame; retrying same provider",
-                    extra={
-                        "provider": target.module,
-                        "retry": same_provider_retries,
-                        "failure_class": failure_class,
-                    },
-                    exc_info=exc,
-                )
-                continue
+                plan = controller.plan(exc)
+                if plan.should_wait:
+                    _record_attempt_retry(entry, plan, same_target=True)
+                    waited = await wait_for_retry(plan.delay_seconds, cancel=cancel)
+                    if not waited:
+                        raise StreamFallbackError(exc, on_fallback=on_fallback) from (
+                            last_primary_error or exc
+                        )
+                    same_provider_retries += 1
+                    logger.info(
+                        "streaming provider failed before first frame; retrying same provider",
+                        extra={
+                            "provider": target.module,
+                            "retry": same_provider_retries,
+                            "failure_class": failure_class,
+                            "retry_wait_ms": round(plan.delay_seconds * 1000.0, 3),
+                            "retry_wait_source": plan.source,
+                        },
+                        exc_info=exc,
+                    )
+                    continue
+                _record_attempt_retry(entry, plan, same_target=True)
             target_index += 1
             same_provider_retries = 0
             if target_index < len(targets) and attempts_used < cap:
@@ -946,10 +1209,11 @@ def _instantiate_provider_with_dispatch(
     body: dict[str, Any],
     *,
     workspace_id: str | None = None,
+    affinity_key: str | None = None,
 ) -> tuple[BaseProvider, Any]:
     from opengateway.mojo_bridge.chat import _load_provider_class
 
-    dispatch = _resolve_dispatch(provider_module, workspace_id)
+    dispatch = _resolve_dispatch(provider_module, workspace_id, affinity_key)
     provider_cls = _load_provider_class(provider_module)
     instance: BaseProvider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
     return instance, dispatch

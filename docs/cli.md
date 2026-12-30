@@ -38,8 +38,11 @@ og gateway run --env-file /secure/path/gateway.env
 | — | `OG_TOKEN` | unset | One-off bearer token; overrides the profile token for that invocation and is never persisted. |
 | — | `OG_CONFIG_DIR` | `~/.config/opengateway` (or `$XDG_CONFIG_HOME/opengateway`) | Profile directory. |
 
-URLs containing credentials, query strings or fragments are rejected. The
-CLI never follows redirects, so a token is not forwarded to another host.
+URLs containing credentials, query strings or fragments are rejected. A
+base URL path prefix (for example `https://gateway.example/og`) is preserved
+when building request paths. The CLI never follows redirects, so a token is
+not forwarded to another host. Profile storage tightens existing credential
+files to `0600` and the config directory to `0700` on load.
 
 ## JSON envelope and exit codes
 
@@ -137,20 +140,23 @@ still require a dashboard session).
 Masking runs on every envelope before output (`opengateway/cli/masking.py`):
 
 - Sensitive field names (`secret`, `token`, `password`, `authorization`,
-  `api_key`, `session_token`, `webhook_url`, `value`, `*_secret`,
-  `*_token`, `*_api_key`, etc.) are replaced with `***` at any depth.
+  `api_key`, `session_token`, `webhook_url`, `value`, camelCase variants
+  such as `scimToken`, and any key containing `token`, `secret`, `password`,
+  `webhook` or `credential` — excluding counters such as `total_tokens`) are
+  replaced with `***` at any depth.
 - Values that look like OpenGateway/provider credentials (`sk-...`,
-  `sk-og-...`, `sk-admin-og-...`, `sess_...`, `Bearer ...`, JWTs, GitHub,
-  Slack, AWS and Google key formats), private-key PEM blocks, URL query
-  secret parameters and database DSN passwords are replaced with `***`
-  even under unknown field names.
+  `sk-og-...`, `sk-admin-og-...`, `sess_...`, `scim_...`, `inv_...`,
+  `Bearer ...`, JWTs, GitHub, Slack, AWS and Google key formats), private-key
+  PEM blocks, URL query secret parameters and database DSN passwords are
+  replaced with `***` even under unknown field names or in free text.
 - Unknown non-JSON objects fail closed as `***`.
 - `og api` always masks output and has no reveal option. Dedicated one-time
   secret commands (`keys create`, `keys rotate`, `admin-keys create`,
-  `admin-keys rotate`, `invites create`) mask by default; pass
-  `--show-secret` only when the returned inference key/secret must be stored.
-  The flag reveals only the one-time `secret`/`token` field, never other
-  credentials.
+  `admin-keys rotate`, `invites create`, `scim-tokens create`) mask by
+  default; pass `--show-secret` only when the returned inference key/secret
+  must be stored. The flag reveals only the exact allowlisted one-time field
+  (`data.key.secret`, `data.admin_key.secret`, `data.invite.token`,
+  `data.scim_token.token`), never other secrets/tokens.
 
 Provider credential commands never return secret values (`--value-env VAR`
 reads a provider key from the environment so it need not appear in argv or

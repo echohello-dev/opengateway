@@ -6,9 +6,20 @@ names resolved through the same store-over-environment precedence as a
 single provider key.
 
 Selection is workspace-aware and strategy-driven:
+
 - ``fill-first``: use the first eligible entry, falling through while an
   entry is cooling down.
 - ``rotate``: round-robin across eligible entries.
+- ``weighted``: weighted random selection over eligible entries using each
+  entry's configured finite non-negative ``weight`` (zero-weight entries are
+  used only when no positive-weight entry remains; all-zero falls back to
+  uniform).
+- ``health-aware``: weighted selection where each entry's weight is scaled
+  by its recent success rate so failing entries receive less traffic.
+
+Optional ``affinity_key`` (scoped to the caller workspace) keeps
+prompt-cache/session continuations on the same healthy pool entry until the
+binding expires or the entry fails.
 
 Health state is process-local and deliberately small: a retryable
 credential failure starts a cooldown for that entry and bumps the pool's
@@ -20,8 +31,10 @@ cached resolution state without coupling to the pool internals.
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -122,7 +135,9 @@ class _EntryHealth:
     cooldown_until: float = 0.0
     failures: int = 0
     successes: int = 0
+    consecutive_failures: int = 0
     generation: int = 0
+    samples: deque[tuple[float, bool]] = field(default_factory=deque)
 
 
 @dataclass
@@ -131,13 +146,20 @@ class _PoolState:
     cursor: int = 0
     generation: int = 0
     entries: dict[str, _EntryHealth] = field(default_factory=dict)
+    affinity: dict[str, tuple[str, float]] = field(default_factory=dict)
 
 
 class KeyPoolManager:
     """Process-local key-pool selector and health tracker."""
 
-    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        clock: Callable[[], float] | None = None,
+        *,
+        rng: random.Random | None = None,
+    ) -> None:
         self._clock = clock or time.monotonic
+        self._rng = rng
         self._lock = threading.Lock()
         self._states: dict[str, _PoolState] = {}
 
@@ -162,6 +184,29 @@ class KeyPoolManager:
                 health.cooldown_until = 0.0
                 health.generation += 1
                 state.generation += 1
+
+    def _prune_samples(self, pool: KeyPool, health: _EntryHealth, now: float) -> None:
+        if pool.failure_window_seconds <= 0:
+            return
+        cutoff = now - pool.failure_window_seconds
+        while health.samples and health.samples[0][0] < cutoff:
+            health.samples.popleft()
+
+    def _failure_rate(self, pool: KeyPool, health: _EntryHealth, now: float) -> float:
+        self._prune_samples(pool, health, now)
+        total = len(health.samples)
+        if total == 0:
+            return 0.0
+        failures = sum(1 for _ts, ok in health.samples if not ok)
+        return failures / total
+
+    def _health_factor(self, pool: KeyPool, health: _EntryHealth, now: float) -> float:
+        failure_rate = self._failure_rate(pool, health, now)
+        if failure_rate <= 0:
+            return 1.0
+        if failure_rate >= pool.failure_rate_threshold:
+            return 0.05
+        return max(0.05, 1.0 - failure_rate)
 
     def _eligible_entries(
         self,
@@ -188,6 +233,40 @@ class KeyPoolManager:
             eligible.append((index, entry))
         return eligible
 
+    def _affinity_binding_key(self, workspace_id: str | None, affinity_key: str) -> str:
+        return f"{workspace_id or '-'}:{affinity_key}"
+
+    def _select_weighted(
+        self,
+        pool: KeyPool,
+        state: _PoolState,
+        eligible: list[tuple[int, KeyPoolEntry]],
+        *,
+        health_aware: bool,
+        now: float,
+        rng: random.Random | None = None,
+    ) -> tuple[int, KeyPoolEntry]:
+        generator = rng or self._rng or random
+        weights: list[float] = []
+        for _index, entry in eligible:
+            weight = max(0.0, float(entry.weight))
+            if health_aware:
+                factor = self._health_factor(pool, state.entries[entry.id], now)
+                weight *= factor
+            weights.append(weight)
+        total = sum(weights)
+        if total <= 0:
+            return generator.choice(eligible)
+        target = generator.random() * total
+        cumulative = 0.0
+        for candidate, weight in zip(eligible, weights, strict=True):
+            if weight <= 0:
+                continue
+            cumulative += weight
+            if target <= cumulative:
+                return candidate
+        return eligible[-1]
+
     def select(
         self,
         pool: KeyPool,
@@ -196,6 +275,8 @@ class KeyPoolManager:
         credential_available: Callable[[str], bool],
         advance: bool = True,
         exclude_ids: set[str] | None = None,
+        affinity_key: str | None = None,
+        rng: random.Random | None = None,
     ) -> KeyPoolEntry | None:
         """Return the next eligible entry, or ``None`` when none are healthy."""
         with self._lock:
@@ -209,8 +290,30 @@ class KeyPoolManager:
             )
             if not eligible:
                 return None
+            now = self._clock()
+            if affinity_key:
+                binding_key = self._affinity_binding_key(workspace_id, affinity_key)
+                binding = state.affinity.get(binding_key)
+                if binding is not None:
+                    entry_id, expires_at = binding
+                    if expires_at <= now:
+                        state.affinity.pop(binding_key, None)
+                    else:
+                        for _index, entry in eligible:
+                            if entry.id == entry_id:
+                                return entry
+                        state.affinity.pop(binding_key, None)
             if pool.strategy == "fill-first":
                 return eligible[0][1]
+            if pool.strategy in {"weighted", "health-aware"}:
+                return self._select_weighted(
+                    pool,
+                    state,
+                    eligible,
+                    health_aware=pool.strategy == "health-aware",
+                    now=now,
+                    rng=rng,
+                )[1]
             # rotate
             count = len(pool.entries)
             start = state.cursor % count
@@ -255,6 +358,8 @@ class KeyPoolManager:
         entry_id: str,
         *,
         retryable: bool = True,
+        affinity_key: str | None = None,
+        workspace_id: str | None = None,
     ) -> None:
         """Record an entry failure. Retryable failures start a cooldown."""
         with self._lock:
@@ -262,8 +367,19 @@ class KeyPoolManager:
             health = state.entries.get(entry_id)
             if health is None:
                 return
-            health.failures += 1
             now = self._clock()
+            health.failures += 1
+            health.consecutive_failures += 1
+            health.samples.append((now, False))
+            self._prune_samples(pool, health, now)
+            if affinity_key:
+                binding_key = self._affinity_binding_key(workspace_id, affinity_key)
+                binding = state.affinity.get(binding_key)
+                if binding is not None and binding[0] == entry_id:
+                    state.affinity.pop(binding_key, None)
+            for key, (bound_entry, _expires) in list(state.affinity.items()):
+                if bound_entry == entry_id:
+                    state.affinity.pop(key, None)
             if retryable and pool.cooldown_seconds > 0:
                 new_until = now + pool.cooldown_seconds
                 if new_until > health.cooldown_until:
@@ -274,13 +390,30 @@ class KeyPoolManager:
                 health.generation += 1
                 state.generation += 1
 
-    def record_success(self, pool: KeyPool, entry_id: str) -> None:
+    def record_success(
+        self,
+        pool: KeyPool,
+        entry_id: str,
+        *,
+        affinity_key: str | None = None,
+        workspace_id: str | None = None,
+    ) -> None:
         with self._lock:
             state = self._state_for(pool)
             health = state.entries.get(entry_id)
             if health is None:
                 return
+            now = self._clock()
             health.successes += 1
+            health.consecutive_failures = 0
+            health.samples.append((now, True))
+            self._prune_samples(pool, health, now)
+            if affinity_key and pool.affinity_ttl_seconds > 0:
+                binding_key = self._affinity_binding_key(workspace_id, affinity_key)
+                state.affinity[binding_key] = (
+                    entry_id,
+                    now + pool.affinity_ttl_seconds,
+                )
             if health.cooldown_until:
                 health.cooldown_until = 0.0
                 health.generation += 1
@@ -308,6 +441,7 @@ class KeyPoolManager:
                             "id": entry.id,
                             "credential": entry.credential,
                             "availability": entry.availability,
+                            "weight": entry.weight,
                             "available_for_workspace": entry.allows_workspace(workspace_id),
                             "cooling_down": cooling,
                             "cooldown_remaining_seconds": (
@@ -315,6 +449,8 @@ class KeyPoolManager:
                             ),
                             "failures": health.failures,
                             "successes": health.successes,
+                            "consecutive_failures": health.consecutive_failures,
+                            "failure_rate": round(self._failure_rate(pool, health, now), 4),
                             "health_generation": health.generation,
                         }
                     )
@@ -323,6 +459,9 @@ class KeyPoolManager:
                         "provider": pool.provider,
                         "strategy": pool.strategy,
                         "cooldown_seconds": pool.cooldown_seconds,
+                        "failure_rate_threshold": pool.failure_rate_threshold,
+                        "min_requests": pool.min_requests,
+                        "affinity_ttl_seconds": pool.affinity_ttl_seconds,
                         "health_generation": state.generation,
                         "entries": entries,
                     }

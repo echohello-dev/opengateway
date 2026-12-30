@@ -213,10 +213,11 @@ class SQLiteAuditStore:
     kind = "sqlite"
 
     def __init__(self, path: str, retention: AuditRetentionPolicy | None = None) -> None:
-        self.path = path
-        self.retention = retention or AuditRetentionPolicy()
+        from opengateway.secure_storage import secure_sqlite_connection
         from opengateway.storage_permissions import prepare_private_sqlite_path
 
+        self.path = path
+        self.retention = retention or AuditRetentionPolicy()
         prepare_private_sqlite_path(path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(
@@ -232,6 +233,8 @@ class SQLiteAuditStore:
             self._conn.execute(_SQLITE_SCHEMA)
             for index in _SQLITE_INDEXES:
                 self._conn.execute(index)
+            if path != ":memory:":
+                secure_sqlite_connection(path)
 
     def insert(self, event: Mapping[str, Any]) -> None:
         created_at, timestamp, actor, action, target, outcome, workspace_id, request_id, details = (
@@ -649,6 +652,28 @@ def record_audit_event(
     return True
 
 
+def sweep_retention(
+    *,
+    now: float | None = None,
+    store: AuditStore | None = None,
+    settings: Settings | None = None,
+) -> int:
+    """Run an audit retention sweep independent of request writes."""
+    settings = settings or get_settings()
+    try:
+        target_store = store or get_audit_store(settings)
+        sweep_fn = getattr(target_store, "sweep", None)
+        if sweep_fn is None:
+            return 0
+        deleted = int(sweep_fn(now))
+    except Exception as exc:
+        _mark_degraded(exc)
+        logger.warning("audit_retention_sweep_failed error_type=%s", type(exc).__name__)
+        return 0
+    _mark_ok()
+    return deleted
+
+
 def list_audit_events(
     *,
     limit: int = 100,
@@ -671,6 +696,15 @@ def list_audit_events(
         _mark_degraded(exc)
         logger.warning("audit_store_read_failed error_type=%s", type(exc).__name__)
         raise
+    max_age_days = float(settings.audit_retention_days)
+    if max_age_days > 0:
+        cutoff = time.time() - max_age_days * 86400.0
+        events = [
+            event
+            for event in events
+            if not isinstance(event.get("created_at"), (int, float))
+            or float(event["created_at"]) >= cutoff
+        ]
     _mark_ok()
     return events
 

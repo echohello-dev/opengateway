@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +8,7 @@ import structlog
 from fastapi import Request
 
 from opengateway.errors import InvalidApiKeyError
+from opengateway.key_hashes import constant_time_equals, hash_secret
 from opengateway.traces import mask_key
 
 logger = structlog.get_logger()
@@ -61,8 +61,8 @@ class AuthService:
 
     @staticmethod
     def _hash_key(key: str) -> str:
-        """Hash a key for storage and lookup comparison."""
-        return hashlib.sha256(key.encode()).hexdigest()[:32]
+        """Hash a key with the versioned peppered HMAC for storage/lookup."""
+        return hash_secret(key)
 
     def _extract_bearer(self, request: Request) -> str | None:
         auth = request.headers.get("authorization", "")
@@ -133,9 +133,9 @@ class AuthService:
             raise InvalidApiKeyError("missing or malformed authorization header")
 
         key_hash = self._hash_key(token)
-        # Root key stays a local compare so the key this service was
-        # constructed with is the one FastAPI accepts, with no store I/O.
-        if key_hash == self._hash_key(self.root_key):
+        # Root key stays a local constant-time compare so the key this service
+        # was constructed with is the one FastAPI accepts, with no store I/O.
+        if constant_time_equals(token, self.root_key):
             if self._records_auth_success(request):
                 self._audit_auth(
                     actor="root",

@@ -23,6 +23,7 @@ from typing import Any, Protocol, TypeVar
 from opengateway.async_utils import run_sync
 from opengateway.config import Settings, get_settings
 from opengateway.control_plane.errors import ControlPlaneStoreError
+from opengateway.secure_storage import secure_sqlite_connection
 
 DEFAULT_CONTROL_PLANE_DB_PATH = ".opengateway/control-plane.sqlite3"
 STATE_VERSION = 1
@@ -155,6 +156,7 @@ class SQLiteControlPlaneStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        secure_sqlite_connection(self.path)
         return conn
 
     def _ensure_schema(self) -> None:

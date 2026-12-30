@@ -23,7 +23,7 @@ Set these environment variables (also listed in
 | `SSO_ISSUER` | _(unset)_ | OIDC issuer URL. Discovery uses `<issuer>/.well-known/openid-configuration`. |
 | `SSO_CLIENT_ID` | _(unset)_ | OIDC client id. |
 | `SSO_CLIENT_SECRET` | _(unset)_ | OIDC client secret. Never returned by the API. |
-| `SSO_REDIRECT_URI` | derived from request | Registered redirect URI, normally `https://<gateway>/admin/v1/sso/callback`. |
+| `SSO_REDIRECT_URI` | `PUBLIC_URL` + callback | Registered redirect URI, normally `https://<gateway>/admin/v1/sso/callback`. Must be configured explicitly (or via `PUBLIC_URL`); the login endpoint rejects any caller-supplied override that does not exactly match it. |
 | `SSO_SCOPES` | `openid profile email` | Space-separated scopes. |
 | `SSO_GROUPS_CLAIM` | `groups` | Claim carrying group names (ID token or userinfo). |
 | `SSO_GROUP_ROLE_MAP_JSON` | `{}` | Group-to-role mapping, see below. |
@@ -33,7 +33,7 @@ Set these environment variables (also listed in
 | `SSO_ACCOUNT_LINKING` | `verified_email` | `verified_email` links an existing user by verified email; `disabled` refuses linking. |
 | `SSO_AUTO_PROVISION` | `true` | Create a user on first successful SSO login. Set `false` when users must be pre-provisioned/SCIM-managed. |
 | `SSO_SESSION_TTL_HOURS` | `12` | Dashboard session lifetime for SSO logins (1–720). |
-| `SSO_POST_LOGIN_REDIRECT` | _(unset)_ | Optional dashboard URL to redirect to after callback (`#session_token=...`). When unset callback returns JSON. |
+| `SSO_POST_LOGIN_REDIRECT` | _(unset)_ | Optional dashboard URL/path to redirect to after callback (`#session_token=...`). Must be same-origin with `SSO_REDIRECT_URI`/`PUBLIC_URL` or a local `/path`; external origins are rejected. When unset callback returns JSON. |
 | `SSO_AUTHORIZATION_ENDPOINT` | from discovery | Optional explicit endpoint override. |
 | `SSO_TOKEN_ENDPOINT` | from discovery | Optional explicit endpoint override. |
 | `SSO_JWKS_URI` | from discovery | Optional explicit JWKS URL override. |
@@ -66,17 +66,20 @@ group-scoped budgets use.
 
 | Method | Path | Behaviour |
 |---|---|---|
-| `GET` | `/admin/v1/sso/config` | Public non-secret provider metadata and presets. |
-| `GET` | `/admin/v1/sso/login` | Builds discovery, PKCE verifier/challenge, state and nonce; stores the one-time request and redirects (`302`) to the IdP. Use `?format=json` for `{authorization_url, state, expires_at}`. |
-| `GET` | `/admin/v1/sso/callback` | Validates `state`, exchanges `code` at the token endpoint with the PKCE verifier, verifies ID token signature/issuer/audience/expiry/nonce, merges userinfo, links or provisions the user, reconciles mapped roles, creates a dashboard session. Returns `{session_token, session, user, org_roles, workspace_roles, identity, ...}` or redirects to `SSO_POST_LOGIN_REDIRECT`. |
-| `GET` | `/admin/v1/sso/settings` | Effective settings (secret-free). Requires `roles:read`. |
+| `GET` | `/admin/v1/sso/config` | Public non-secret provider metadata and presets (org role mapping and domain policy are admin-only). |
+| `GET` | `/admin/v1/sso/login` | Builds discovery, PKCE verifier/challenge, state and nonce; stores the one-time request, sets the HttpOnly `og_sso_state` browser-binding cookie and redirects (`302`) to the IdP. Use `?format=json` for `{authorization_url, state, expires_at}`. Any `redirect_uri` query parameter must exactly match the configured callback URI. |
+| `GET` | `/admin/v1/sso/callback` | Requires the matching `og_sso_state` cookie and validates/consumes `state`, exchanges `code` at the token endpoint with the PKCE verifier, verifies ID token signature/issuer/audience/expiry/nonce, merges userinfo, links or provisions the user, reconciles mapped roles, creates a dashboard session and clears the state cookie. Returns `{session_token, session, user, org_roles, workspace_roles, identity, ...}` or redirects to same-origin `SSO_POST_LOGIN_REDIRECT`. |
+| `GET` | `/admin/v1/sso/settings` | Effective settings (secret-free). Requires `roles:read` and an organisation-wide principal. |
 | `PUT` | `/admin/v1/sso/settings` | Update `require_sso`, `group_role_map`, `allowed_email_domains`, `default_org_role`, `groups_claim`. Requires a dashboard session with org `owner`/`admin` role and confirmation, see below. |
 | `GET` | `/admin/v1/sso/identities` | List linked OIDC identities. |
 | `DELETE` | `/admin/v1/sso/identities/{id}` | Unlink an identity (dashboard session required). |
 | `POST` | `/admin/v1/sso/recovery` | Break-glass recovery session, see below. |
 
 Authorization requests are stored hashed and single-use, expire after
-`SSO_STATE_TTL_SECONDS`, and carry a nonce and S256 PKCE challenge. Callback
+`SSO_STATE_TTL_SECONDS`, and carry a nonce and S256 PKCE challenge. The
+authorization `state` is also bound to the initiating browser through an
+HttpOnly, SameSite=Lax cookie scoped to `/admin/v1/sso`; callbacks without a
+matching cookie are rejected before the state is consumed. Callback
 errors use the stable gateway error codes (`400 invalid_request` for invalid
 state/code/token, `403 permission_denied` for domain/disabled-user policy,
 `409 email_taken` for refused account linking).
@@ -160,8 +163,10 @@ endpoint. OIDC logins and existing sessions continue to work.
 - ID tokens are verified with the provider JWKS using RS256/RS384/RS512
   (`alg: none` and unsupported algorithms are rejected), plus issuer,
   audience, expiry/`nbf`, nonce and subject checks.
-- CSRF protection uses single-use hashed `state`; PKCE binds the authorization
-  code to the initiating browser.
+- CSRF protection uses single-use hashed `state` bound to an HttpOnly
+  SameSite=Lax browser cookie; PKCE binds the authorization code to the
+  initiating browser. Redirect URIs are derived only from configuration and
+  post-login redirects must be same-origin.
 - `state`, authorization codes and tokens are never logged or audited. Audit
   events record link/login/settings changes with identity id, issuer and group
   names only.

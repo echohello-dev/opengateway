@@ -58,10 +58,13 @@ alerts) are hidden from scoped principals by default. Alert-delivery list
 and retry endpoints enforce the same workspace boundary; cross-workspace
 retry requests return `404 not_found`.
 Control-plane dashboard sessions map active organisation roles (`owner`,
-`admin`, `viewer`, `member`). Inference keys inherit their owning user's
-active organisation/workspace role from the control-plane key lookup;
-otherwise non-admin virtual-key rows may carry a `role` column or default
-to `workspace_developer`.
+`admin`, `viewer`, `member`). Sessions with no organisation role map to their
+workspace roles (`workspace_admin`, `workspace_developer`,
+`workspace_viewer`) and never default to `admin`; `workspace_viewer` sees
+metadata only for its own workspace and never organisation-scoped alerts.
+Inference keys inherit their owning user's active organisation/workspace role
+from the control-plane key lookup; otherwise non-admin virtual-key rows may
+carry a `role` column or default to `workspace_developer`.
 
 ## Delivery channels and environment
 
@@ -96,6 +99,15 @@ recipients without amount access receive a redacted message. Email
 channels accept `to` (string/list) or `recipients` (list of addresses or
 `{"address", "role", ...}` objects).
 
+Channel administration is scope-aware: workspace-scoped principals may only
+create/update channels in their own workspace(s), cannot create org-wide
+channels (`workspace_id: null`), and cannot assign `admin`/`owner`/`finance`
+to workspace-scoped channels (default is `workspace_viewer`). Channel
+workspace/org scope is immutable after creation and duplicate caller-chosen
+`channel_id`s are rejected. Channel summaries use an allowlist of non-secret
+fields per channel kind and recursively omit nested secret keys (for example
+`headers.Authorization`, `password`, `token`), reporting `has_secrets: true`.
+
 ### Webhook destination security
 
 Outbound alert webhooks are validated on channel create/update, test send and
@@ -106,10 +118,9 @@ only to globally routable addresses. Loopback, private, link-local, metadata
 validated IP is pinned for the outbound connection to prevent DNS rebinding,
 and redirects are not followed. Workspace-scoped principals cannot test-send
 arbitrary URLs; they must use a stored channel. Channel secrets
-(`webhook_url`, `bot_token`, passwords and token-like fields) are encrypted at
-rest with the credential KEK (or a key derived from `ROOT_KEY` when no KEK is
-configured), and channel responses expose only an allowlist of non-secret
-fields per channel kind.
+(`webhook_url`, `bot_token`, passwords and token-like fields, including nested
+secret values) are encrypted at rest with the credential KEK (or a key
+derived from `ROOT_KEY` when no KEK is configured).
 
 ### Local test sinks
 

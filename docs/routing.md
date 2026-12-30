@@ -281,3 +281,41 @@ against known context windows using the gateway's prompt-token estimate:
   `file_id`) or unknown windows skip pre-filtering.
 - A single-model route still reports context overflow through fidelity
   negotiation (`422 unsupported` / `context_window_exceeded`).
+
+## Retry policy and provider health
+
+Transient failures use a bounded retry policy instead of immediate hammering:
+
+- Exponential backoff with 250 ms base, 8 s cap and ±25% jitter
+  (`RETRY_BACKOFF_BASE_SECONDS`, `RETRY_BACKOFF_MAX_SECONDS`,
+  `RETRY_JITTER_FRACTION`).
+- Upstream `retry-after-ms`, `x-ms-retry-after-ms` and `Retry-After` (seconds
+  or HTTP date) are honoured and clipped by a per-request retry time budget
+  (`RETRY_TIME_BUDGET_SECONDS`, default 30 s). If a provider asks for longer
+  than the remaining budget the retry is skipped and the attempt records the
+  skipped hint and reason rather than sleeping past the caller's patience.
+- Non-continuation requests only retry the final remaining target (default one
+  attempt, `RETRY_SAME_TARGET_ATTEMPTS`), so provider fallback is not amplified
+  by duplicate primary calls. Continuation requests retry the same provider up
+  to 3 times for prompt-cache affinity with the same backoff policy.
+- Streaming retries and fallbacks happen only before the first frame; a
+  mid-stream failure is surfaced as an error frame and never triggers a retry.
+- Attempt entries in traces expose `attempt`, `failure_class`,
+  `retry_wait_ms`, `retry_wait_source`, `retry_after_seconds`,
+  `retry_after_header`, `retry_skipped_ms`, `retry_skipped_reason`,
+  `same_target_retry` and `health_state`.
+
+Provider/deployment health is tracked in a shared process-wide circuit breaker
+(`closed` → `open` → `half-open`). Failure attribution never inspects message
+text: caller errors (400/404/422, policy and context-length errors) are
+ignored, retryable credential failures cool key-pool entries rather than
+opening a deployment breaker, and deployment failures (429, 5xx, timeouts and
+transport errors) update a sliding window. The breaker opens on a failure-rate
+threshold with a minimum sample volume (`HEALTH_FAILURE_RATE_THRESHOLD`,
+`HEALTH_MIN_REQUESTS`, `HEALTH_WINDOW_SECONDS`) or on consecutive failures
+(`HEALTH_CONSECUTIVE_FAILURE_THRESHOLD`), cools down for
+`HEALTH_COOLDOWN_SECONDS` with exponential escalation capped by
+`HEALTH_MAX_COOLDOWN_SECONDS`, admits one half-open probe, and closes on
+success. An open sole target remains selectable as a last resort rather than
+making a route permanently unavailable. `GET /admin/v1/provider-health` returns
+the secret-free snapshot.

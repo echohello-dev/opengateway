@@ -183,7 +183,8 @@ def test_unknown_virtual_key_stays_401(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert response.status_code == 401
     assert response.json()["error"]["message"] == "invalid virtual key"
-    assert store.calls == 1
+    # Lookup tries the current peppered hash and the legacy SHA-256 fallback.
+    assert store.calls == 2
 
 
 def test_missing_store_stays_root_key_only(monkeypatch: pytest.MonkeyPatch) -> None:

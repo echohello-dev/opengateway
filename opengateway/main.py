@@ -565,6 +565,31 @@ def _stream_provider(trace: TraceContext) -> str | None:
 
 _alert_worker_task: asyncio.Task[None] | None = None
 _response_purge_task: asyncio.Task[None] | None = None
+_retention_task: asyncio.Task[None] | None = None
+
+
+def run_retention_sweep(now: float | None = None) -> dict[str, int]:
+    """Sweep trace and audit stores regardless of whether new writes arrive."""
+    from opengateway.audit import sweep_retention as sweep_audit_retention
+    from opengateway.traces import sweep_retention as sweep_trace_retention
+
+    return {
+        "traces": sweep_trace_retention(now=now),
+        "audit": sweep_audit_retention(now=now),
+    }
+
+
+async def _retention_loop() -> None:
+    while True:
+        settings = get_settings()
+        interval = max(1.0, float(settings.retention_sweep_interval_seconds))
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(run_retention_sweep)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("retention sweep tick failed", exc_info=True)
 
 
 async def _response_purge_loop() -> None:
@@ -584,9 +609,13 @@ async def _response_purge_loop() -> None:
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    global _alert_worker_task, _response_purge_task
+    global _alert_worker_task, _response_purge_task, _retention_task
     settings = get_settings()
     validate_startup_security(settings)
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(run_retention_sweep)
+    if settings.retention_sweep_interval_seconds > 0:
+        _retention_task = asyncio.create_task(_retention_loop())
     if settings.alert_eval_interval_seconds > 0:
         _alert_worker_task = asyncio.create_task(_alert_worker_loop())
     if settings.response_store_purge_interval_seconds > 0:
@@ -598,7 +627,7 @@ async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
-        for attr in ("_alert_worker_task", "_response_purge_task"):
+        for attr in ("_alert_worker_task", "_response_purge_task", "_retention_task"):
             task = globals().get(attr)
             globals()[attr] = None
             if task is not None:
@@ -1500,10 +1529,16 @@ async def audit_log(
     return {"events": events, "count": len(events)}
 
 
+def _require_org_scope(principal: AdminPrincipal) -> None:
+    if _accessible_workspaces(principal) is not None:
+        raise PermissionDeniedError("organisation owner or admin role required")
+
+
 @app.get("/admin/v1/provider-credentials")
 async def list_provider_credentials(
     _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
+    _require_org_scope(_principal)
     service = _credential_service()
     try:
         credentials = [item.to_dict() for item in service.list_credentials()]
@@ -1517,6 +1552,7 @@ async def get_provider_credential(
     name: str,
     _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
+    _require_org_scope(_principal)
     service = _credential_service()
     try:
         summary = service.get_credential(name)
@@ -1532,6 +1568,7 @@ async def create_provider_credential(
     body: CredentialCreateRequest,
     _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> JSONResponse:
+    _require_org_scope(_principal)
     service = _credential_service()
     try:
         summary = service.save_credential(
@@ -1558,6 +1595,7 @@ async def put_provider_credential(
     body: CredentialUpsertRequest,
     _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> dict[str, Any]:
+    _require_org_scope(_principal)
     service = _credential_service()
     try:
         summary = service.save_credential(
@@ -1578,11 +1616,47 @@ async def put_provider_credential(
     return {"credential": summary.to_dict()}
 
 
+@app.post("/admin/v1/provider-credentials/reseal")
+async def reseal_provider_credentials(
+    request: Request,
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
+) -> dict[str, Any]:
+    """Re-encrypt stored provider credential envelopes to the current AEAD format/KEK."""
+    raw = await request.body()
+    body: dict[str, Any] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise InvalidRequestError("request body must be a JSON object") from exc
+        if not isinstance(parsed, dict):
+            raise InvalidRequestError("request body must be a JSON object")
+        body = parsed
+    service = _credential_service()
+    try:
+        result: dict[str, Any] = service.reseal_credentials(force=bool(body.get("force", False)))
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.reseal",
+        "provider-credentials",
+        details={
+            "resealed": result["resealed"],
+            "total": result["total"],
+            "remaining_legacy": result["remaining_legacy"],
+            "force": bool(body.get("force", False)),
+        },
+    )
+    return result
+
+
 @app.delete("/admin/v1/provider-credentials/{name}")
 async def delete_provider_credential(
     name: str,
     _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> dict[str, Any]:
+    _require_org_scope(_principal)
     service = _credential_service()
     try:
         deleted = service.delete_credential(name)
@@ -1613,6 +1687,15 @@ async def list_provider_key_pools(
     except Exception as exc:
         raise _management_error(exc) from exc
     return {"pools": pools}
+
+
+@app.get("/admin/v1/provider-health")
+async def list_provider_health(
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
+) -> dict[str, Any]:
+    from opengateway.health import get_health_tracker
+
+    return {"providers": get_health_tracker().snapshot()}
 
 
 @app.get("/admin/v1/workload-identities")
@@ -2064,11 +2147,15 @@ async def admin_create_alert_channel(
     if body.channel is not None:
         config["channel"] = body.channel
     scoped_ws = getattr(principal, "workspace_id", None)
+    allowed = _accessible_workspaces(principal)
     workspace_id = body.workspace_id
     if scoped_ws:
         if workspace_id and workspace_id != scoped_ws:
             raise PermissionDeniedError("admin credential is scoped to another workspace")
         workspace_id = str(scoped_ws)
+    elif allowed is not None:
+        if workspace_id is None or workspace_id not in allowed:
+            raise PermissionDeniedError("alert channel is outside this principal's workspace scope")
     summary = create_channel(
         name=body.name,
         kind=body.kind,
@@ -2234,12 +2321,18 @@ async def admin_retry_delivery(
 
     allowed = _accessible_workspaces(principal)
     if allowed is not None:
-        existing = governance_store().get_delivery(delivery_id)
+        store = governance_store()
+        existing = store.get_delivery(delivery_id)
         if existing is None:
             raise GatewayError("delivery not found", code="not_found")
-        alert = governance_store().get_alert(str(existing.get("alert_id") or ""))
+        alert = store.get_alert(str(existing.get("alert_id") or ""))
         if alert is None or alert.get("workspace_id") not in allowed:
             raise GatewayError("delivery not found", code="not_found")
+        channel_id = existing.get("channel_id")
+        if channel_id:
+            channel = store.get_channel(str(channel_id))
+            if channel is None or channel.get("workspace_id") not in allowed:
+                raise GatewayError("delivery not found", code="not_found")
     delivery = attempt_delivery(delivery_id)
     alert_id = delivery.get("alert_id")
     alert = governance_store().get_alert(str(alert_id)) if alert_id else None
