@@ -267,6 +267,31 @@ curl -s -X PUT http://localhost:8080/admin/v1/workspaces/$WS/policy \
   -d '{"model_allowlist":["openai/gpt-4o-mini"],"rpm_limit":30,"acknowledge":"<digest>"}'
 ```
 
+## Device login and admin model read endpoints (#144)
+
+`og auth login` uses browser-approved device login so the CLI never reads the
+root/master key:
+
+| Method | Path | Auth | Behaviour |
+|---|---|---|---|
+| `POST` | `/admin/v1/device/codes` | none | Create a short-code device request (`client_name`, `preset`). Returns `device_code` (secret, poll only), `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`, `interval`. |
+| `GET` | `/admin/v1/device/verify` | none (HTML page) | Browser approval page; the user enters their own root key or `sess_...` credential locally in the page. |
+| `POST` | `/admin/v1/device/approve` | root key or org owner/admin dashboard session | Approve `{user_code, preset?, scopes?, name?}` and mint a personal admin key. |
+| `POST` | `/admin/v1/device/deny` | root key or dashboard session | Deny a pending request. |
+| `POST` | `/admin/v1/device/token` | none | Poll `{device_code}`; returns pending/approved/consumed/expired/denied. The minted token is returned once and then cleared. |
+
+Device codes are persisted hashed with a 10-minute TTL; approval creates an
+audited admin key (`device_login: true`) whose preset/scopes cannot exceed the
+requested preset unless the approver selects another valid preset. Admin keys
+cannot approve device login; the root key or a dashboard owner/admin session
+is required.
+
+For CLI model/pricing discovery without an inference key, `GET /admin/v1/models`
+and `GET /admin/v1/models/{model_id}` return the same catalogue rows (routes,
+availability, capabilities and pricing) to principals with `providers:read`.
+See [cli.md](cli.md) for the full `og` command map, envelopes, exit codes and
+masking contract.
+
 ## Pagination and filter semantics
 
 All list endpoints use the same cursor scheme: results are sorted

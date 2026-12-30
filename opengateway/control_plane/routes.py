@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from opengateway.control_plane.auth import require_admin, require_dashboard, require_scope
 from opengateway.control_plane.errors import (
@@ -796,6 +796,166 @@ async def revoke_admin_key(
         return {"admin_key": service.revoke_admin_key(principal, admin_key_id)}
     except Exception as exc:
         raise _handle(exc) from exc
+
+
+# ── Device login (ADR-011 / issue #144) ──────────────────────────────────────
+
+
+def _base_url(request: Request) -> str:
+    try:
+        return str(request.base_url).rstrip("/")
+    except Exception:
+        return ""
+
+
+@router.post("/device/codes")
+async def create_device_code(request: Request) -> JSONResponse:
+    body = await _read_object(request, allow_empty=True)
+    service = _service()
+    try:
+        result = service.create_device_code(
+            client_name=str(body.get("client_name") or "og CLI"),
+            preset=str(body.get("preset") or "operator"),
+        )
+    except Exception as exc:
+        raise _handle(exc) from exc
+    base = _base_url(request)
+    verify = f"{base}/admin/v1/device/verify"
+    result["verification_uri"] = verify
+    result["verification_uri_complete"] = f"{verify}?user_code={result['user_code']}"
+    return JSONResponse(status_code=201, content=result)
+
+
+@router.get("/device/verify", response_class=HTMLResponse)
+async def device_verify_page(user_code: str = "") -> HTMLResponse:
+    import html
+
+    code = html.escape(user_code)
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenGateway device login</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}}
+input,select,button{{display:block;width:100%;padding:.6rem;margin:.5rem 0;font:inherit}}
+button{{cursor:pointer}}pre{{background:#f4f4f4;padding:1rem;overflow:auto}}</style>
+</head><body>
+<h1>Approve OpenGateway CLI login</h1>
+<p>Enter the code shown by <code>og auth login</code>. You approve with your own
+master key or dashboard session; the CLI never reads it.</p>
+<form id="approve-form">
+<label>Device code<input id="user_code" name="user_code" value="{code}" autocomplete="off" required></label>
+<label>Admin credential (root key or <code>sess_...</code> session)
+<input id="credential" name="credential" type="password" autocomplete="off" required></label>
+<label>Token preset
+<select id="preset" name="preset">
+<option value="">Use requested preset</option>
+<option value="operator">operator</option>
+<option value="admin">admin</option>
+<option value="viewer">viewer</option>
+<option value="finance">finance</option>
+<option value="credential-admin">credential-admin</option>
+<option value="workspace-admin">workspace-admin</option>
+</select></label>
+<button type="submit">Approve</button>
+</form>
+<pre id="result" hidden></pre>
+<script>
+document.getElementById('approve-form').addEventListener('submit', async (event) => {{
+  event.preventDefault();
+  const code = document.getElementById('user_code').value;
+  const credential = document.getElementById('credential').value;
+  const preset = document.getElementById('preset').value;
+  const body = {{user_code: code}};
+  if (preset) body.preset = preset;
+  const response = await fetch('/admin/v1/device/approve', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json', 'Authorization': 'Bearer ' + credential}},
+    body: JSON.stringify(body)
+  }});
+  const text = await response.text();
+  const out = document.getElementById('result');
+  out.hidden = false;
+  try {{ out.textContent = JSON.stringify(JSON.parse(text), null, 2); }}
+  catch (_) {{ out.textContent = text; }}
+}});
+</script></body></html>"""
+    return HTMLResponse(content=page)
+
+
+@router.post("/device/approve")
+async def approve_device_code(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> dict[str, Any]:
+    body = await _read_object(request)
+    service = _service()
+    try:
+        return service.approve_device_code(
+            principal,
+            user_code=str(body.get("user_code") or ""),
+            preset=body.get("preset"),
+            scopes=body.get("scopes"),
+            name=body.get("name"),
+        )
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.post("/device/deny")
+async def deny_device_code(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> dict[str, Any]:
+    body = await _read_object(request)
+    service = _service()
+    try:
+        return service.deny_device_code(
+            principal,
+            user_code=str(body.get("user_code") or ""),
+        )
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.post("/device/token")
+async def poll_device_token(request: Request) -> dict[str, Any]:
+    body = await _read_object(request)
+    service = _service()
+    try:
+        return service.poll_device_code(str(body.get("device_code") or ""))
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+# ── Models (admin read view for CLI) ────────────────────────────────────────
+
+
+@router.get("/models")
+async def list_admin_models(
+    include_unavailable: bool = False,
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
+) -> dict[str, Any]:
+    from opengateway.model_discovery import list_model_rows
+
+    rows = list_model_rows(
+        key_models=None,
+        include_unavailable=include_unavailable,
+    )
+    return {"models": rows, "count": len(rows)}
+
+
+@router.get("/models/{model_id:path}")
+async def get_admin_model(
+    model_id: str,
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
+) -> dict[str, Any]:
+    from opengateway.model_discovery import get_model_row
+
+    try:
+        row = get_model_row(model_id, key_models=None)
+    except Exception as exc:
+        raise _handle(exc) from exc
+    return {"model": row}
 
 
 # ── Authz documentation and audit ───────────────────────────────────────────

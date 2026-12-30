@@ -68,6 +68,7 @@ def _default_state() -> dict[str, Any]:
         "keys": {},
         "admin_keys": {},
         "sessions": {},
+        "device_codes": {},
         "audit": [],
     }
 
@@ -94,6 +95,7 @@ def normalise_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         "keys",
         "admin_keys",
         "sessions",
+        "device_codes",
     ):
         if not isinstance(state.get(collection), dict):
             state[collection] = {}
