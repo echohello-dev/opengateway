@@ -21,7 +21,9 @@ class Router:
     def __init__(self, registry: dict[str, BaseProvider] | None = None) -> None:
         self._providers: dict[str, BaseProvider] = registry or {}
 
-    def resolve_modules(self, model: str) -> tuple[str, str | None] | None:
+    def resolve_modules(
+        self, model: str, *, workspace_id: str | None = None
+    ) -> tuple[str, str | None] | None:
         """Return ``(primary_module, fallback_module)`` for ``model``, or ``None``.
 
         Raises :class:`ProviderNotConfiguredError` when a route matches
@@ -30,7 +32,8 @@ class Router:
         """
         from opengateway.mojo_bridge.routing import (
             _module_name_for,
-            _provider_call_kwargs,
+            _provider_requires_credential,
+            preflight_provider_credential,
             resolve_route,
         )
 
@@ -38,8 +41,12 @@ class Router:
         if not primary_module:
             return None
 
-        # Raises ProviderNotConfiguredError when the primary has no API key.
-        _provider_call_kwargs(primary_module, {})
+        # Raises ProviderNotConfiguredError when the primary has no API key;
+        # side-effect-free so a rotate pool does not advance twice per request.
+        if _provider_requires_credential(primary_module) and not preflight_provider_credential(
+            primary_module, workspace_id=workspace_id
+        ):
+            raise ProviderNotConfiguredError(primary_module)
 
         fallback_module = (
             _module_name_for(rule.fallback) if rule is not None and rule.fallback else None

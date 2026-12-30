@@ -4,12 +4,12 @@ import asyncio
 import json
 import threading
 from collections.abc import AsyncGenerator, Callable
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from opengateway.auth import AuthService, VirtualKey
@@ -61,6 +61,19 @@ class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class CredentialUpsertRequest(BaseModel):
+    provider: str
+    kind: Literal["key", "companion", "bearer-token", "slot"] | None = None
+    value: str
+    companion: dict[str, str] | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CredentialCreateRequest(CredentialUpsertRequest):
+    name: str = Field(min_length=1)
+
+
 # --- Dependencies ---
 
 
@@ -78,6 +91,45 @@ async def get_virtual_key(
     auth: AuthService = Depends(get_auth_service),
 ) -> VirtualKey:
     return await auth.authenticate(request)
+
+
+async def get_admin_key(
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> VirtualKey:
+    """Management endpoints accept admin/root keys only, never inference keys."""
+    if not virtual_key.is_admin:
+        raise PermissionDeniedError("admin key required")
+    return virtual_key
+
+
+def _credential_service() -> Any:
+    from opengateway.credentials.service import get_credential_service
+
+    return get_credential_service()
+
+
+def _management_error(exc: Exception) -> GatewayError:
+    from opengateway.credentials.crypto import (
+        CredentialConfigurationError,
+        CredentialCryptoError,
+    )
+    from opengateway.credentials.pools import KeyPoolConfigurationError
+    from opengateway.credentials.service import CredentialValidationError
+    from opengateway.credentials.store import CredentialStoreError
+
+    if isinstance(exc, CredentialValidationError):
+        return InvalidRequestError(str(exc))
+    if isinstance(
+        exc,
+        (
+            CredentialConfigurationError,
+            CredentialCryptoError,
+            CredentialStoreError,
+            KeyPoolConfigurationError,
+        ),
+    ):
+        return GatewayError(str(exc), code="provider_not_configured")
+    raise exc
 
 
 async def _relay_chat_stream(
@@ -227,7 +279,7 @@ async def chat_completions(
     _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
 
     try:
-        modules = router.resolve_modules(body.model)
+        modules = router.resolve_modules(body.model, workspace_id=virtual_key.workspace_id)
     except ProviderNotConfiguredError as exc:
         raise to_gateway_error(exc) from exc
     if modules is None:
@@ -243,6 +295,7 @@ async def chat_completions(
             primary_module=primary_module,
             fallback_module=fallback_module,
             cancel=cancel,
+            workspace_id=virtual_key.workspace_id,
         )
         try:
             first_chunk = await _anext_or_none(stream)
@@ -288,6 +341,7 @@ async def chat_completions(
             request_body,
             primary_module=primary_module,
             fallback_module=fallback_module,
+            workspace_id=virtual_key.workspace_id,
         )
     except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
         raise to_gateway_error(exc) from exc
@@ -313,6 +367,115 @@ async def chat_completions(
     record_usage_for(virtual_key.key_id, total_tokens)
     observe_tokens(body.model, total_tokens)
     return JSONResponse(content=envelope)
+
+
+@app.get("/admin/v1/provider-credentials")
+async def list_provider_credentials(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    service = _credential_service()
+    try:
+        credentials = [item.to_dict() for item in service.list_credentials()]
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    return {"credentials": credentials, "providers": service.provider_specs()}
+
+
+@app.get("/admin/v1/provider-credentials/{name}")
+async def get_provider_credential(
+    name: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    service = _credential_service()
+    try:
+        summary = service.get_credential(name)
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    if summary is None:
+        raise GatewayError("credential not found", code="not_found")
+    return {"credential": summary.to_dict()}
+
+
+@app.post("/admin/v1/provider-credentials")
+async def create_provider_credential(
+    body: CredentialCreateRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    service = _credential_service()
+    try:
+        summary = service.save_credential(
+            name=body.name,
+            provider=body.provider,
+            kind=body.kind,
+            value=body.value,
+            companion=body.companion,
+        )
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    return JSONResponse(status_code=201, content={"credential": summary.to_dict()})
+
+
+@app.put("/admin/v1/provider-credentials/{name}")
+async def put_provider_credential(
+    name: str,
+    body: CredentialUpsertRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    service = _credential_service()
+    try:
+        summary = service.save_credential(
+            name=name,
+            provider=body.provider,
+            kind=body.kind,
+            value=body.value,
+            companion=body.companion,
+        )
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    return {"credential": summary.to_dict()}
+
+
+@app.delete("/admin/v1/provider-credentials/{name}")
+async def delete_provider_credential(
+    name: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    service = _credential_service()
+    try:
+        deleted = service.delete_credential(name)
+        summary = service.get_credential(name)
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    return {
+        "name": name,
+        "deleted": deleted,
+        "source": summary.source if summary is not None else "unset",
+    }
+
+
+@app.get("/admin/v1/provider-key-pools")
+async def list_provider_key_pools(
+    workspace_id: str | None = None,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    service = _credential_service()
+    try:
+        pools = service.key_pool_snapshots(workspace_id=workspace_id)
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    return {"pools": pools}
+
+
+@app.get("/admin/v1/workload-identities")
+async def list_workload_identities(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    service = _credential_service()
+    try:
+        principals = service.workload_identity_summaries()
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    return {"principals": principals}
 
 
 def _upstream_error() -> GatewayError:

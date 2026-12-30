@@ -6,6 +6,12 @@ from functools import lru_cache
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from opengateway.credentials.models import (
+    KeyPool,
+    WorkloadIdentityPrincipal,
+    validate_workload_identities,
+)
+
 
 class RouteRule(BaseSettings):
     """One per-model routing rule.
@@ -82,6 +88,21 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("ROUTES_JSON", "routes"),
     )
 
+    # Provider credential store (ADR-012 / issue #137)
+    credential_store_path: str = Field(default="provider-credentials.json")
+    credential_kek_file: str | None = Field(default=None)
+    credential_kms_key_id: str | None = Field(default=None)
+    credential_kms_region: str | None = Field(default=None)
+    provider_key_pools_file: str | None = Field(default=None)
+    provider_key_pools: list[KeyPool] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("PROVIDER_KEY_POOLS_JSON", "provider_key_pools"),
+    )
+    workload_identities: list[WorkloadIdentityPrincipal] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("WORKLOAD_IDENTITIES_JSON", "workload_identities"),
+    )
+
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
@@ -102,6 +123,61 @@ class Settings(BaseSettings):
                 raise ValueError("ROUTES_JSON must be a JSON array of route objects")
             return parsed
         return value
+
+    @field_validator("provider_key_pools", mode="before")
+    @classmethod
+    def _parse_key_pools(cls, value: object) -> object:
+        """Accept ``PROVIDER_KEY_POOLS_JSON`` as JSON text or a parsed list."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"PROVIDER_KEY_POOLS_JSON is not valid JSON: {exc}") from exc
+            if isinstance(parsed, dict):
+                parsed = parsed.get("key_pools", parsed.get("pools"))
+            if not isinstance(parsed, list):
+                raise ValueError("PROVIDER_KEY_POOLS_JSON must be a JSON array of key pools")
+            return parsed
+        return value
+
+    @field_validator("provider_key_pools", mode="after")
+    @classmethod
+    def _unique_key_pool_providers(cls, value: list[KeyPool]) -> list[KeyPool]:
+        seen: set[str] = set()
+        for pool in value:
+            if pool.provider in seen:
+                raise ValueError(f"duplicate key pool for provider: {pool.provider}")
+            seen.add(pool.provider)
+        return value
+
+    @field_validator("workload_identities", mode="before")
+    @classmethod
+    def _parse_workload_identities(cls, value: object) -> object:
+        """Accept ``WORKLOAD_IDENTITIES_JSON`` as JSON text or a parsed list."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"WORKLOAD_IDENTITIES_JSON is not valid JSON: {exc}") from exc
+            if isinstance(parsed, dict):
+                parsed = parsed.get("workload_identities")
+            if not isinstance(parsed, list):
+                raise ValueError("WORKLOAD_IDENTITIES_JSON must be a JSON array of principals")
+            return parsed
+        return value
+
+    @field_validator("workload_identities", mode="after")
+    @classmethod
+    def _validate_principals(
+        cls, value: list[WorkloadIdentityPrincipal]
+    ) -> list[WorkloadIdentityPrincipal]:
+        return validate_workload_identities(value)
 
     @property
     def database_url_str(self) -> str | None:

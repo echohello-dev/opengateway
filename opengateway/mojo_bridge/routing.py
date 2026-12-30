@@ -124,24 +124,73 @@ def _prefix_to_module(model: str) -> str:
     return ""
 
 
-def resolve_provider_api_key(provider_module: str) -> str | None:
-    """Return the configured API key for ``provider_module``, or ``None``."""
-    settings = get_settings()
-    field = _PROVIDER_MODULE_TO_SETTINGS_API_KEY.get(provider_module)
-    if field is None:
+def resolve_provider_api_key(
+    provider_module: str, *, workspace_id: str | None = None
+) -> str | None:
+    """Return the configured API key for ``provider_module``, or ``None``.
+
+    Uses the credential store precedence (workload identity > key pool >
+    stored credential > environment), without consuming a rotate-pool
+    cursor or advancing health state.
+    """
+    from opengateway.credentials.service import get_credential_service
+
+    service = get_credential_service()
+    dispatch = service.resolve_provider_credential(
+        provider_module,
+        workspace_id=workspace_id,
+        advance=False,
+    )
+    if dispatch is None:
         return None
-    value = getattr(settings, field, None)
-    return str(value) if value else None
+    return dispatch.api_key
 
 
 def resolve_provider_base_url(provider_module: str) -> str | None:
     """Return the configured base URL override for ``provider_module``."""
-    settings = get_settings()
-    field = _PROVIDER_MODULE_TO_SETTINGS_BASE_URL.get(provider_module)
-    if field is None:
-        return None
-    value = getattr(settings, field, None)
-    return str(value) if value else None
+    from opengateway.credentials.service import get_credential_service
+
+    service = get_credential_service()
+    provider = provider_module.rsplit(".", 1)[-1]
+    return service._base_url_for(provider_module, provider)
+
+
+def _provider_requires_credential(provider_module: str) -> bool:
+    if provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
+        return True
+    from opengateway.credentials.service import get_credential_service
+
+    service = get_credential_service()
+    provider = provider_module.rsplit(".", 1)[-1]
+    try:
+        if service.find_pool(provider) is not None:
+            return True
+        return service._principal_for(provider) is not None
+    except Exception:
+        return False
+
+
+def preflight_provider_credential(
+    provider_module: str, *, workspace_id: str | None = None
+) -> str | None:
+    from opengateway.credentials.service import get_credential_service
+
+    return get_credential_service().preflight_provider_credential(
+        provider_module, workspace_id=workspace_id
+    )
+
+
+def is_credential_failure(exc: BaseException) -> bool:
+    """True when a provider failure should cool a key-pool entry.
+
+    Covers authentication/quota answers (401, 403, 429), 5xx, and
+    transport-level connection/timeout failures. A malformed request
+    (400/404/422) does not blame the credential.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status in (401, 403, 429) or status >= 500
+    return is_retryable_error(exc)
 
 
 def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
@@ -221,18 +270,51 @@ class _RetryableError(RuntimeError):
         self.original = original
 
 
-def _provider_call_kwargs(provider_module: str, body: dict[str, Any]) -> tuple[str, str | None]:
+def _resolve_dispatch(provider_module: str, workspace_id: str | None = None) -> Any:
+    """Resolve dispatch credentials, enforcing missing-key rules.
+
+    Returns a ``ResolvedDispatch`` (possibly with an empty key for custom
+    test adapters) or raises ``ProviderNotConfiguredError``.
+    """
+    from opengateway.credentials.service import ResolvedDispatch, get_credential_service
+
+    service = get_credential_service()
+    provider = provider_module.rsplit(".", 1)[-1]
+    dispatch = service.resolve_provider_credential(
+        provider_module,
+        workspace_id=workspace_id,
+        advance=True,
+    )
+    if dispatch is None:
+        if (
+            provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
+            or service.find_pool(provider) is not None
+        ):
+            raise ProviderNotConfiguredError(provider_module)
+        return ResolvedDispatch(
+            api_key="",
+            base_url=resolve_provider_base_url(provider_module),
+            source="unset",
+        )
+    return dispatch
+
+
+def _provider_call_kwargs(
+    provider_module: str,
+    body: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> tuple[str, str | None]:
     """Resolve the API key + base URL for ``provider_module``.
 
     Only enforces "API key configured" for modules with a registered
-    key field (``openai``, ``anthropic``). Custom adapters and test
-    stubs that don't need a real key are passed through; their
-    provider class can decide what to do with ``""``.
+    key field (``openai``, ``anthropic``) or a configured key pool /
+    workload identity principal. Custom adapters and test stubs that
+    don't need a real key are passed through; their provider class can
+    decide what to do with ``""``.
     """
-    api_key = resolve_provider_api_key(provider_module)
-    if not api_key and provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
-        raise ProviderNotConfiguredError(provider_module)
-    return api_key or "", resolve_provider_base_url(provider_module)
+    dispatch = _resolve_dispatch(provider_module, workspace_id)
+    return dispatch.api_key, dispatch.base_url
 
 
 async def _close_provider(provider: Any) -> None:
@@ -242,41 +324,77 @@ async def _close_provider(provider: Any) -> None:
         await close()
 
 
-async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIEnvelope:
+async def _provider_chat(
+    provider_module: str,
+    body: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> _OpenAIEnvelope:
     """Run a single non-streaming provider call, mapping transient
     failures to ``_RetryableError`` so ``chat_with_fallback`` can pick them
     up, and mapping non-retryable upstream HTTP errors to a plain
     ``RuntimeError`` so the bridge surfaces them as 502 (the
     conventional OpenAI-shaped upstream-error code).
+
+    When the provider uses a key pool, a retryable credential failure
+    cools the selected entry and retries another healthy entry once
+    before surfacing the failure.
     """
+    from opengateway.credentials.service import get_credential_service
     from opengateway.mojo_bridge.chat import (
         _load_provider_class,
         _to_chat_request,
         _to_openai_response,
     )
 
-    api_key, base_url = _provider_call_kwargs(provider_module, body)
-    provider_cls = _load_provider_class(provider_module)
-    provider = provider_cls(api_key=api_key, base_url=base_url)
-    try:
-        request = _to_chat_request(body)
-        response = await provider.chat(request)
-    except Exception as exc:
-        if is_retryable_error(exc):
-            raise _RetryableError(exc) from exc
-        if isinstance(exc, httpx.HTTPStatusError):
-            # Non-retryable upstream HTTP error (4xx other than 429):
-            # the bridge should return 502 upstream_error, not 500
-            # internal_error, since this is the provider failing, not
-            # us.
-            raise RuntimeError(
-                f"upstream provider {provider_module} returned {exc.response.status_code}"
-            ) from exc
-        raise
-    finally:
-        await _close_provider(provider)
-
-    return _to_openai_response(response)
+    service = get_credential_service()
+    tried: set[str] = set()
+    last_exc: BaseException | None = None
+    while True:
+        try:
+            dispatch = _resolve_dispatch(provider_module, workspace_id)
+        except ProviderNotConfiguredError:
+            if last_exc is not None and is_retryable_error(last_exc):
+                raise _RetryableError(last_exc) from last_exc
+            raise
+        provider_cls = _load_provider_class(provider_module)
+        provider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+        try:
+            request = _to_chat_request(body)
+            response = await provider.chat(request)
+        except Exception as exc:
+            if dispatch.pool_provider and dispatch.pool_entry_id:
+                retryable_credential = is_credential_failure(exc)
+                service.report_pool_failure(
+                    dispatch.pool_provider,
+                    dispatch.pool_entry_id,
+                    retryable=retryable_credential,
+                )
+                tried.add(dispatch.pool_entry_id)
+                if retryable_credential and service.pool_has_eligible_other(
+                    dispatch.pool_provider,
+                    workspace_id=workspace_id,
+                    exclude_ids=tried,
+                ):
+                    last_exc = exc
+                    continue
+            if is_retryable_error(exc):
+                raise _RetryableError(exc) from exc
+            if isinstance(exc, httpx.HTTPStatusError):
+                # Non-retryable upstream HTTP error (4xx other than 429):
+                # the bridge should return 502 upstream_error, not 500
+                # internal_error, since this is the provider failing, not
+                # us.
+                raise RuntimeError(
+                    f"upstream provider {provider_module} returned {exc.response.status_code}"
+                ) from exc
+            raise
+        else:
+            if dispatch.pool_provider and dispatch.pool_entry_id:
+                service.report_pool_success(dispatch.pool_provider, dispatch.pool_entry_id)
+            return _to_openai_response(response)
+        finally:
+            await _close_provider(provider)
 
 
 async def chat_with_fallback(
@@ -284,6 +402,7 @@ async def chat_with_fallback(
     *,
     primary_module: str,
     fallback_module: str | None,
+    workspace_id: str | None = None,
 ) -> tuple[_OpenAIEnvelope, str]:
     """Run the primary provider, falling back to ``fallback_module`` once
     on a retryable failure.
@@ -292,7 +411,7 @@ async def chat_with_fallback(
     caller log which path actually served the request.
     """
     try:
-        result = await _provider_chat(primary_module, body)
+        result = await _provider_chat(primary_module, body, workspace_id=workspace_id)
         return result, primary_module
     except _RetryableError as primary_exc:
         if fallback_module is None or fallback_module == primary_module:
@@ -304,7 +423,7 @@ async def chat_with_fallback(
             exc_info=primary_exc.original,
         )
         try:
-            result = await _provider_chat(fallback_module, body)
+            result = await _provider_chat(fallback_module, body, workspace_id=workspace_id)
             return result, fallback_module
         except ProviderNotConfiguredError as missing_key:
             # The primary already failed. A fallback with no key is still
@@ -343,6 +462,7 @@ async def chat_stream_with_fallback(
     primary_module: str,
     fallback_module: str | None,
     cancel: Any,
+    workspace_id: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE frames from the primary provider, transparently
     retrying on the fallback *before the first frame is emitted*.
@@ -352,13 +472,21 @@ async def chat_stream_with_fallback(
     provider, and silently swapping mid-flight would corrupt the SSE
     shape. The caller logs the failure and emits the dialect-native
     in-stream error event (``data: {"error": ...}`` then ``[DONE]``).
+
+    Key-pool entry failures are reported to the pool health tracker on
+    both the primary and fallback paths.
     """
+    from opengateway.credentials.service import get_credential_service
     from opengateway.mojo_bridge.chat import (
         _to_chat_request,
     )
 
+    service = get_credential_service()
+
     # ── Primary attempt ─────────────────────────────────────────────────
-    primary = _instantiate_provider(primary_module, body)
+    primary, primary_dispatch = _instantiate_provider_with_dispatch(
+        primary_module, body, workspace_id=workspace_id
+    )
     primary_failed: BaseException | None = None
     primary_started = False
     primary_iter: AsyncGenerator[str, None] | None = None
@@ -366,6 +494,10 @@ async def chat_stream_with_fallback(
         request = _to_chat_request(body, stream=True)
         primary_iter = primary.chat_stream(request)
         first = await _anext_or_none(primary_iter)
+        if primary_dispatch.pool_provider and primary_dispatch.pool_entry_id:
+            service.report_pool_success(
+                primary_dispatch.pool_provider, primary_dispatch.pool_entry_id
+            )
         if first is None:
             return
         primary_started = True
@@ -378,6 +510,12 @@ async def chat_stream_with_fallback(
             yield chunk
         return
     except Exception as exc:
+        if primary_dispatch.pool_provider and primary_dispatch.pool_entry_id:
+            service.report_pool_failure(
+                primary_dispatch.pool_provider,
+                primary_dispatch.pool_entry_id,
+                retryable=is_credential_failure(exc),
+            )
         if primary_started or not is_retryable_error(exc):
             raise StreamFallbackError(exc, on_fallback=False) from exc
         primary_failed = exc
@@ -402,7 +540,9 @@ async def chat_stream_with_fallback(
         extra={"primary": primary_module, "fallback": fallback_module},
     )
     try:
-        fallback = _instantiate_provider(fallback_module, body)
+        fallback, fallback_dispatch = _instantiate_provider_with_dispatch(
+            fallback_module, body, workspace_id=workspace_id
+        )
     except Exception as exc:
         raise StreamFallbackError(exc, on_fallback=True) from primary_failed
 
@@ -411,6 +551,10 @@ async def chat_stream_with_fallback(
         request = _to_chat_request(body, stream=True)
         fallback_iter = fallback.chat_stream(request)
         first = await _anext_or_none(fallback_iter)
+        if fallback_dispatch.pool_provider and fallback_dispatch.pool_entry_id:
+            service.report_pool_success(
+                fallback_dispatch.pool_provider, fallback_dispatch.pool_entry_id
+            )
         if first is None:
             return
         yield first
@@ -421,6 +565,12 @@ async def chat_stream_with_fallback(
                 return
             yield chunk
     except Exception as exc:
+        if fallback_dispatch.pool_provider and fallback_dispatch.pool_entry_id:
+            service.report_pool_failure(
+                fallback_dispatch.pool_provider,
+                fallback_dispatch.pool_entry_id,
+                retryable=is_credential_failure(exc),
+            )
         raise StreamFallbackError(exc, on_fallback=True) from primary_failed
     finally:
         if fallback_iter is not None:
@@ -428,12 +578,22 @@ async def chat_stream_with_fallback(
         await _close_provider(fallback)
 
 
-def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:
+def _instantiate_provider_with_dispatch(
+    provider_module: str,
+    body: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+) -> tuple[BaseProvider, Any]:
     from opengateway.mojo_bridge.chat import _load_provider_class
 
-    api_key, base_url = _provider_call_kwargs(provider_module, body)
+    dispatch = _resolve_dispatch(provider_module, workspace_id)
     provider_cls = _load_provider_class(provider_module)
-    instance: BaseProvider = provider_cls(api_key=api_key, base_url=base_url)
+    instance: BaseProvider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+    return instance, dispatch
+
+
+def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:
+    instance, _dispatch = _instantiate_provider_with_dispatch(provider_module, body)
     return instance
 
 

@@ -1,0 +1,145 @@
+"""File-backed encrypted store for provider credential records.
+
+The on-disk file contains only metadata and encrypted envelopes. It is
+written atomically with owner-only permissions and is safe to include in
+a database/file backup as long as the KEK is backed up separately.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class CredentialStoreError(Exception):
+    """The encrypted credential store file is unreadable or corrupt."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCredentialRecord:
+    name: str
+    provider: str
+    kind: str
+    envelope: dict[str, Any]
+    created_at: str
+    updated_at: str
+    companion_keys: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "provider": self.provider,
+            "kind": self.kind,
+            "envelope": self.envelope,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "companion_keys": list(self.companion_keys),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StoredCredentialRecord:
+        if not isinstance(data, dict) or not isinstance(data.get("envelope"), dict):
+            raise CredentialStoreError("malformed credential record")
+        name = data.get("name")
+        provider = data.get("provider")
+        kind = data.get("kind")
+        if not isinstance(name, str) or not name:
+            raise CredentialStoreError("malformed credential record metadata")
+        if not isinstance(provider, str) or not provider:
+            raise CredentialStoreError("malformed credential record metadata")
+        if not isinstance(kind, str) or not kind:
+            raise CredentialStoreError("malformed credential record metadata")
+        companion_keys = data.get("companion_keys") or []
+        if not isinstance(companion_keys, list):
+            raise CredentialStoreError("malformed companion keys in credential record")
+        return cls(
+            name=name,
+            provider=provider,
+            kind=kind,
+            envelope=dict(data["envelope"]),
+            created_at=str(data.get("created_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+            companion_keys=tuple(str(key) for key in companion_keys),
+        )
+
+
+class EncryptedFileCredentialStore:
+    """JSON file store keyed by credential name."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _read_all(self) -> dict[str, StoredCredentialRecord]:
+        if not self.path.exists():
+            return {}
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CredentialStoreError(f"credential store is not readable: {self.path}") from exc
+        if not raw.strip():
+            return {}
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CredentialStoreError(f"credential store is not valid JSON: {self.path}") from exc
+        if not isinstance(payload, dict):
+            raise CredentialStoreError("credential store must be a JSON object")
+        records = payload.get("credentials", {})
+        if not isinstance(records, dict):
+            raise CredentialStoreError("credential store credentials must be an object")
+        return {
+            str(name): StoredCredentialRecord.from_dict(record) for name, record in records.items()
+        }
+
+    def _write_all(self, records: dict[str, StoredCredentialRecord]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "credentials": {name: records[name].to_dict() for name in sorted(records)},
+        }
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.",
+            dir=str(self.path.parent),
+        )
+        try:
+            os.chmod(temp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, self.path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+            raise
+
+    def list_records(self) -> list[StoredCredentialRecord]:
+        with self._lock:
+            return sorted(self._read_all().values(), key=lambda record: record.name)
+
+    def get_record(self, name: str) -> StoredCredentialRecord | None:
+        with self._lock:
+            return self._read_all().get(name)
+
+    def put_record(self, record: StoredCredentialRecord) -> None:
+        with self._lock:
+            records = self._read_all()
+            records[record.name] = record
+            self._write_all(records)
+
+    def delete_record(self, name: str) -> bool:
+        with self._lock:
+            records = self._read_all()
+            if name not in records:
+                return False
+            del records[name]
+            self._write_all(records)
+            return True

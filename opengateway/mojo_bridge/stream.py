@@ -238,11 +238,11 @@ def start_streaming_chat(
     # allowed to operate without one. Their own ``chat_stream``
     # implementations can decide how to handle a missing key.
     from opengateway.mojo_bridge.routing import (
-        _PROVIDER_MODULE_TO_SETTINGS_API_KEY,
-        resolve_provider_api_key,
+        _provider_requires_credential,
+        preflight_provider_credential,
     )
 
-    if resolved_primary in _PROVIDER_MODULE_TO_SETTINGS_API_KEY and not resolve_provider_api_key(
+    if _provider_requires_credential(resolved_primary) and not preflight_provider_credential(
         resolved_primary
     ):
         raise ProviderNotConfiguredError(resolved_primary)
@@ -252,8 +252,8 @@ def start_streaming_chat(
     )
     if (
         fallback_module is not None
-        and fallback_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
-        and not resolve_provider_api_key(fallback_module)
+        and _provider_requires_credential(fallback_module)
+        and not preflight_provider_credential(fallback_module)
     ):
         raise RuntimeError(f"no API key configured for fallback provider {fallback_module}")
 

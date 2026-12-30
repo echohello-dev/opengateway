@@ -80,6 +80,8 @@ dialects.
 Upstream failures always use the fixed message `upstream provider error`.
 Provider detail goes to the logs only.
 
+`provider_not_configured` (503 `configuration_error`) also covers a configured workload identity principal whose token exchange fails (`workload identity unavailable for provider <module>: ...`) and a stored credential that cannot be decrypted; workload identity never falls back to a stored or environment key. See [docs/provider-credentials.md](provider-credentials.md).
+
 ## Retry contract
 
 - **`x-should-retry`** is on every error, `true` or `false` as shown in

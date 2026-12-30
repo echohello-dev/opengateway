@@ -30,6 +30,7 @@ class VirtualKey:
     tpm_limit: int | None
     rpm_limit: int | None
     metadata: dict[str, Any]
+    workspace_id: str | None = None
 
     def has_model_access(self, model: str) -> bool:
         if self.models is None:

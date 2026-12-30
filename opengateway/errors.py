@@ -397,6 +397,34 @@ class ProviderNotConfiguredError(Exception):
         super().__init__(f"no API key configured for provider {provider_module}")
 
 
+class WorkloadIdentityError(ProviderNotConfiguredError):
+    """A configured workload identity principal could not be exchanged.
+
+    Workload identity takes precedence over stored/environment credentials;
+    this error deliberately never triggers fallback to a stored key.
+    """
+
+    def __init__(self, provider_module: str, reason: str) -> None:
+        self.provider_module = provider_module
+        self.reason = reason
+        Exception.__init__(
+            self,
+            f"workload identity unavailable for provider {provider_module}: {reason}",
+        )
+
+
+class ProviderCredentialError(ProviderNotConfiguredError):
+    """A provider credential exists but could not be resolved/decrypted."""
+
+    def __init__(self, provider_module: str, reason: str) -> None:
+        self.provider_module = provider_module
+        self.reason = reason
+        Exception.__init__(
+            self,
+            f"provider credential unavailable for provider {provider_module}: {reason}",
+        )
+
+
 def to_gateway_error(exc: BaseException) -> GatewayError:
     """Classify any exception raised on the chat path into a ``GatewayError``.
 

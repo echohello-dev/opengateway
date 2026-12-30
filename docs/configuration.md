@@ -19,8 +19,17 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
+| `CREDENTIAL_STORE_PATH` | `provider-credentials.json` | Encrypted provider credential store file. |
+| `CREDENTIAL_KEK_FILE` | _(unset)_ | File KEK path for credential encryption. Mutually exclusive with KMS. |
+| `CREDENTIAL_KMS_KEY_ID` | _(unset)_ | Optional AWS KMS key id/ARN for credential encryption (requires `boto3`). |
+| `CREDENTIAL_KMS_REGION` | _(unset)_ | AWS region for the KMS client. |
+| `PROVIDER_KEY_POOLS_FILE` | _(unset)_ | YAML/JSON provider key-pool config file. |
+| `PROVIDER_KEY_POOLS_JSON` | _(unset)_ | Inline JSON provider key-pool config. |
+| `WORKLOAD_IDENTITIES_JSON` | _(unset)_ | JSON array of workload identity principals. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
+
+Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md).
 
 ## Error responses
 

@@ -18,6 +18,8 @@ from pathlib import Path
 import pytest
 
 from opengateway.config import get_settings
+from opengateway.credentials.pools import reset_pool_manager
+from opengateway.credentials.workload import reset_workload_cache
 
 _GATEWAY_ENV_VARS = (
     "ROOT_KEY",
@@ -30,6 +32,13 @@ _GATEWAY_ENV_VARS = (
     "DATABASE_URL",
     "REDIS_URL",
     "ENABLE_METRICS",
+    "CREDENTIAL_STORE_PATH",
+    "CREDENTIAL_KEK_FILE",
+    "CREDENTIAL_KMS_KEY_ID",
+    "CREDENTIAL_KMS_REGION",
+    "PROVIDER_KEY_POOLS_FILE",
+    "PROVIDER_KEY_POOLS_JSON",
+    "WORKLOAD_IDENTITIES_JSON",
 )
 
 
@@ -39,5 +48,9 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     for var in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()
+    reset_pool_manager()
+    reset_workload_cache()
     yield
     get_settings.cache_clear()
+    reset_pool_manager()
+    reset_workload_cache()
