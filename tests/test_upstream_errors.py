@@ -50,6 +50,8 @@ class Upstream:
             return httpx.Response(200, text="<html>not json</html>")
         if mode == "unreadable":
             return httpx.Response(200, text="data: <html>\n\n")
+        if mode in ("empty", "done-only"):
+            return httpx.Response(200, text="" if mode == "empty" else "data: [DONE]\n\n")
         if mode == "midstream":
             return httpx.Response(200, stream=_Broken())
         if streaming:
@@ -224,5 +226,20 @@ def test_unreadable_anthropic_reply_is_an_invalid_response(
     get_settings.cache_clear()
     upstream.modes = {"api.anthropic.com": "unreadable"}
     status, text = send(stream)
+    assert status == 502, text
+    assert json.loads(text)["error"]["code"] == "upstream_invalid_response"
+
+
+@PATHS
+@pytest.mark.parametrize("mode", ["empty", "done-only"])
+@pytest.mark.parametrize("on", ["primary", "fallback"])
+def test_stream_with_no_data_is_an_invalid_response(
+    on: str, mode: str, send: Any, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route(monkeypatch, "groq" if on == "fallback" else None)
+    upstream.modes = (
+        {PRIMARY_HOST: mode} if on == "primary" else {PRIMARY_HOST: 500, FALLBACK_HOST: mode}
+    )
+    status, text = send(True)
     assert status == 502, text
     assert json.loads(text)["error"]["code"] == "upstream_invalid_response"

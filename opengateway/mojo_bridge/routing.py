@@ -414,9 +414,7 @@ async def chat_stream_with_fallback(
     try:
         request = _to_chat_request(body, stream=True)
         primary_iter = primary.chat_stream(request)
-        first = await _anext_or_none(primary_iter)
-        if first is None:
-            return
+        first = await _first_chunk(primary_iter)
         primary_started = True
         yield first
         if cancel.is_set():
@@ -459,9 +457,7 @@ async def chat_stream_with_fallback(
     try:
         request = _to_chat_request(body, stream=True)
         fallback_iter = fallback.chat_stream(request)
-        first = await _anext_or_none(fallback_iter)
-        if first is None:
-            return
+        first = await _first_chunk(fallback_iter)
         yield first
         if cancel.is_set():
             return
@@ -475,6 +471,16 @@ async def chat_stream_with_fallback(
         if fallback_iter is not None:
             await fallback_iter.aclose()
         await _close_provider(fallback)
+
+
+async def _first_chunk(iterator: AsyncGenerator[str, None]) -> str:
+    """Pull the first frame. A stream that ends without one is a failure,
+    not an empty success.
+    """
+    first = await _anext_or_none(iterator)
+    if first is None:
+        raise UpstreamError("upstream stream ended with no data", "upstream_invalid_response")
+    return first
 
 
 def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:
