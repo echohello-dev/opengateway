@@ -938,6 +938,60 @@ test("core router retries ordered routes, honours Retry-After and AllRoutesFaile
   assert.equal(failingB.calls.length, 3);
 });
 
+test("retry deadline bounds server-directed waits with fake clock", async () => {
+  const defaults = resolveRetryPolicy();
+  assert.equal(defaults.maxElapsedMs, 30000);
+  assert.throws(() => resolveRetryPolicy({ maxElapsedMs: -1 }));
+
+  for (const [delayMs, shouldRetry] of [
+    [1500, true],
+    [2000, true],
+    [2500, false],
+  ] as Array<[number, boolean]>) {
+    let now = 0;
+    const sleeps: number[] = [];
+    const error = new GatewayError("maintenance", {
+      status: 429,
+      code: "rate_limited",
+      retryable: true,
+      retryAfterSeconds: delayMs / 1000,
+    });
+    const client = new FakeClient({ provider: "a", failures: [error] });
+    const core = new CoreRouter(
+      [new Route({ client: client as unknown as ProviderClient, model: "m1", name: "primary" })],
+      {
+        retryPolicy: { maxAttempts: 2, maxElapsedMs: 2000 },
+        sleep: (ms) => {
+          sleeps.push(ms);
+          now += ms;
+        },
+        clock: () => now,
+        random: () => 0.5,
+      },
+    );
+    if (shouldRetry) {
+      const completion = await core.complete("hi");
+      assert.equal(completion.text, "ok:m1");
+      assert.equal(client.calls.length, 2);
+      assert.deepEqual(sleeps, [delayMs]);
+    } else {
+      await assert.rejects(
+        () => core.complete("hi"),
+        (caught: unknown) => {
+          assert.ok(caught instanceof AllRoutesFailedError);
+          assert.equal(client.calls.length, 1);
+          assert.deepEqual(sleeps, []);
+          const last = caught.lastError;
+          assert.equal(last?.code, "rate_limited");
+          assert.equal(last?.retryable, true);
+          assert.equal(last?.retryAfterSeconds, delayMs / 1000);
+          return true;
+        },
+      );
+    }
+  }
+});
+
 test("observers and sinks only receive metadata; hooks run", async () => {
   const memory = new MemorySink();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "og-sdk-"));
