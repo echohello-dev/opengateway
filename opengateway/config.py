@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, AnyHttpUrl, BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,6 +32,20 @@ class RouteRule(BaseSettings):
     input_price_per_1k: float = 0.0
     output_price_per_1k: float = 0.0
     max_output_tokens: int | None = None
+
+
+class HostedProvider(BaseModel):
+    api_key: SecretStr
+    base_url: AnyHttpUrl | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_endpoint(cls, url: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if url and (
+            url.scheme != "https" or url.username or url.password or url.query or url.fragment
+        ):
+            raise ValueError("Expected an HTTPS base URL without credentials, query or fragment")
+        return url
 
 
 class Settings(BaseSettings):
@@ -64,6 +78,7 @@ class Settings(BaseSettings):
     redis_url: str | None = Field(default=None)
 
     # Providers
+    hosted_providers: dict[str, HostedProvider] = Field(default_factory=dict)
     openai_api_key: str | None = Field(default=None)
     anthropic_api_key: str | None = Field(default=None)
     openai_base_url: str | None = Field(default=None)
@@ -82,6 +97,20 @@ class Settings(BaseSettings):
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
+
+    @field_validator("hosted_providers")
+    @classmethod
+    def validate_hosted_providers(
+        cls, entries: dict[str, HostedProvider]
+    ) -> dict[str, HostedProvider]:
+        from opengateway.providers.registry import HOSTED_BASE_URLS
+
+        for name, entry in entries.items():
+            if name in HOSTED_BASE_URLS:
+                continue
+            if not name.startswith("hosted_") or not name.isidentifier() or not entry.base_url:
+                raise ValueError("Custom hosted providers require a hosted_ name and base_url")
+        return entries
 
     @field_validator("routes", mode="before")
     @classmethod

@@ -288,17 +288,15 @@ def start_streaming_chat(
     # key error. The bridge maps ``ProviderNotConfiguredError`` to 503.
     #
     # Only enforced for modules with a registered API key field
-    # (``openai``, ``anthropic``); custom adapters and test stubs are
+    # or hosted registry entry; custom adapters and test stubs are
     # allowed to operate without one. Their own ``chat_stream``
     # implementations can decide how to handle a missing key.
     from opengateway.mojo_bridge.routing import (
-        _PROVIDER_MODULE_TO_SETTINGS_API_KEY,
+        requires_api_key,
         resolve_provider_api_key,
     )
 
-    if resolved_primary in _PROVIDER_MODULE_TO_SETTINGS_API_KEY and not resolve_provider_api_key(
-        resolved_primary
-    ):
+    if requires_api_key(resolved_primary) and not resolve_provider_api_key(resolved_primary):
         raise ProviderNotConfiguredError(resolved_primary)
 
     fallback_module = (
@@ -306,7 +304,7 @@ def start_streaming_chat(
     )
     if (
         fallback_module is not None
-        and fallback_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
+        and requires_api_key(fallback_module)
         and not resolve_provider_api_key(fallback_module)
     ):
         raise RuntimeError(f"no API key configured for fallback provider {fallback_module}")

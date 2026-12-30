@@ -9,6 +9,7 @@ Configure the gateway with environment variables or a `.env` file. The default M
 | `ROOT_KEY` | `sk-root-change-me` | Admin key with full access. **Replace before deploying.** |
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
+| `HOSTED_PROVIDERS` | `{}` | JSON object with [hosted chat keys and endpoints](providers.md). |
 | `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection URL for virtual key lookups and token usage recording. |
 | `REDIS_URL` | _(unset)_ | Redis connection URL for per-key request and token limits (RPM and TPM). |
@@ -77,7 +78,7 @@ Both servers return a failed chat as one JSON object. The body is not a framewor
 | 502 | `upstream_error` | The provider call failed. |
 | 503 | `configuration_error` | The route matched, but the provider cannot be called. Both servers: that provider has no API key, or the primary adapter module is not installed. |
 
-A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
+A missing API key on a shipped primary adapter is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
 
 A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `configuration_error` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response. This is separate from a missing API key on a shipped adapter.
 
