@@ -10,7 +10,13 @@ import importlib
 import logging
 from typing import Any
 
-from opengateway.errors import ProviderAdapterMissingError
+from opengateway.errors import (
+    BudgetExceededError,
+    InvalidRequestError,
+    PermissionDeniedError,
+    ProviderAdapterMissingError,
+    RateLimitedError,
+)
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
@@ -45,8 +51,8 @@ def chat_completion(
         OpenAI-compatible response dict.
 
     Raises:
-        PermissionError: missing/invalid auth, model not allowed, budget exceeded.
-        ValueError: unknown model or invalid request shape.
+        GatewayError: coded refusal (auth, validation, access, budget,
+            rate limit); see ``opengateway.errors.ERROR_CODES``.
         RuntimeError: upstream provider failure.
     """
     auth = authenticate_authorization(authorization)
@@ -104,21 +110,21 @@ def _module_name_for(provider: str) -> str:
 def _validate_request(body: dict[str, Any]) -> None:
     model = body.get("model")
     if not isinstance(model, str) or not model:
-        raise ValueError("missing or empty field: model")
+        raise InvalidRequestError("missing or empty field: model")
     messages = body.get("messages")
     if not isinstance(messages, list) or len(messages) == 0:
-        raise ValueError("missing or empty field: messages")
+        raise InvalidRequestError("missing or empty field: messages")
 
 
 def _enforce_model_access(auth: AuthResult, model: str) -> None:
     if auth.models is not None and model not in auth.models:
-        raise PermissionError(f"model not allowed for this key: {model}")
+        raise PermissionDeniedError(f"model not allowed for this key: {model}")
 
 
 def _enforce_budget(auth: AuthResult) -> None:
     """Token-denominated budget check (ADR-003 §166)."""
     if auth.max_budget is not None and auth.budget_used >= auth.max_budget:
-        raise PermissionError("budget exceeded")
+        raise BudgetExceededError("budget exceeded")
 
 
 def _enforce_cost_cap(max_cost_usd: float | None, route: Any, body: dict[str, Any]) -> None:
@@ -128,16 +134,15 @@ def _enforce_cost_cap(max_cost_usd: float | None, route: Any, body: dict[str, An
     has no pricing data) or when the key has no cap. Over-estimation
     is the right bias here: better to reject than to overspend.
 
-    The raised message contains the word ``budget`` so the bridge's
-    exception mapper routes it to HTTP 429 / ``rate_limit_error``,
-    matching the token-budget rejection shape. FastAPI calls the same
-    helper so both servers share the estimate and the message.
+    Raises ``budget_exceeded`` (HTTP 402, ``x-should-retry: false``),
+    matching the token-budget rejection (ADR-005). FastAPI calls the
+    same helper so both servers share the estimate and the message.
     """
     if max_cost_usd is None or route is None:
         return
     estimated = estimate_request_cost_usd(route, body)
     if estimated > max_cost_usd:
-        raise PermissionError(
+        raise BudgetExceededError(
             f"cost budget exceeded: estimated ${estimated:.4f} > max_cost_usd ${max_cost_usd:.4f}"
         )
 
@@ -148,9 +153,8 @@ def _enforce_rate_limit(key_id: str, rpm_limit: int | None) -> None:
     No-op when the key has no ``rpm_limit`` or no limiter is
     configured. Fails open on Redis errors (see ratelimit.py).
 
-    The raised message contains ``rate limit`` so the bridge's
-    exception mapper routes it to HTTP 429 / ``rate_limit_error``.
-    FastAPI calls the same helper, after the cost cap and before
+    Raises ``rate_limited`` (HTTP 429) with ``retry-after`` set to the
+    time left in the current one-minute window. FastAPI calls the same helper, after the cost cap and before
     provider resolution, so both servers share the check.
     """
     if rpm_limit is None:
@@ -161,7 +165,17 @@ def _enforce_rate_limit(key_id: str, rpm_limit: int | None) -> None:
     if limiter is None:
         return
     if not limiter.allow(key_id, rpm_limit):
-        raise PermissionError(f"rate limit exceeded: {rpm_limit} rpm")
+        raise RateLimitedError(
+            f"rate limit exceeded: {rpm_limit} rpm",
+            retry_after_s=_seconds_until_next_window(),
+        )
+
+
+def _seconds_until_next_window() -> float:
+    """Seconds until the limiter's current one-minute bucket rolls over."""
+    import time
+
+    return 60.0 - (time.time() % 60.0)
 
 
 def _to_chat_request(body: dict[str, Any], *, stream: bool = False) -> ChatRequest:

@@ -132,7 +132,7 @@ def test_disabled_metrics_return_404_and_record_nothing(
     disabled = client.get("/metrics")
 
     assert disabled.status_code == 404
-    assert disabled.content == b""
+    assert disabled.json()["error"]["code"] == "not_found"
     text, _content_type = render_metrics()
     samples = _samples(text.decode())
     assert (

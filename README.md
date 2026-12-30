@@ -189,6 +189,7 @@ A few principles we hold ourselves to. They're non-negotiable.
 | [docs/roadmap.md](docs/roadmap.md) | Delivery roadmap, ADR map and issue phases |
 | [docs/architecture.md](docs/architecture.md) | Runtime layout, dual-server design, Mojo to Python boundary |
 | [docs/configuration.md](docs/configuration.md) | Env vars, routing table, cost caps, fallbacks, TLS, mock upstream |
+| [docs/errors.md](docs/errors.md) | Stable error codes, retry headers, streaming errors, request ids |
 | [docs/release-process.md](docs/release-process.md) | release-please flow, conventional commits, PyPI trusted publisher |
 | [docs/mojo-python-ai-gateway.md](docs/mojo-python-ai-gateway.md) | Original design sketch (historical rationale) |
 | [docs/assets/logo-explore](docs/assets/logo-explore/) | Brand assets: mark and lockup SVGs, banner source, logo animation |

@@ -6,7 +6,9 @@ from typing import Any
 
 import redis.asyncio as redis
 import structlog
-from fastapi import HTTPException, Request
+from fastapi import Request
+
+from opengateway.errors import InvalidApiKeyError
 
 logger = structlog.get_logger()
 
@@ -75,10 +77,7 @@ class AuthService:
 
         token = self._extract_bearer(request)
         if not token:
-            raise HTTPException(
-                status_code=401,
-                detail="missing or malformed authorization header",
-            )
+            raise InvalidApiKeyError("missing or malformed authorization header")
 
         key_hash = self._hash_key(token)
         # Root key stays a local compare so the key this service was
@@ -100,10 +99,8 @@ class AuthService:
                 metadata={},
             )
 
-        try:
-            result = authenticate_authorization(request.headers.get("authorization"))
-        except PermissionError as exc:
-            raise HTTPException(status_code=401, detail="invalid virtual key") from exc
+        # Raises InvalidApiKeyError (401 invalid_api_key) on failure.
+        result = authenticate_authorization(request.headers.get("authorization"))
 
         models = list(result.models) if result.models is not None else None
         return VirtualKey(

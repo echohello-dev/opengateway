@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import pytest
 
+from opengateway.errors import upstream_stream_error_frame
 from opengateway.mojo_bridge import handle_chat, handle_chat_stream
 from opengateway.mojo_bridge.auth import _hash_key
 from opengateway.mojo_bridge.routing import (
@@ -600,7 +601,10 @@ def test_stream_falls_back_only_before_first_frame(
         provider_module="opengateway.providers.openai",
     )
     assert envelope["status"] == 200
-    assert _drain_stream(envelope["handle"]) == [f"data: {expected_frame}\n\n", "data: [DONE]\n\n"]
+    # A primary that dies after its first frame cannot fall back; the
+    # failure is reported in-stream in the Chat Completions shape (#127).
+    tail = upstream_stream_error_frame() if primary_frames else "data: [DONE]\n\n"
+    assert _drain_stream(envelope["handle"]) == [f"data: {expected_frame}\n\n", tail]
 
 
 def test_stream_does_not_swallow_non_retryable_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -889,7 +893,8 @@ def test_fastapi_stream_falls_back_only_before_first_frame(
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
     assert response.headers["x-accel-buffering"] == "no"
-    assert response.text == f"data: {expected_frame}\n\ndata: [DONE]\n\n"
+    tail = upstream_stream_error_frame() if primary_frames else "data: [DONE]\n\n"
+    assert response.text == f"data: {expected_frame}\n\n{tail}"
     assert fallback_calls == expected_fallback_calls
     assert closed == expected_closed
 

@@ -10,7 +10,8 @@ Lookup order:
    no I/O.
 2. Virtual key store (Postgres, when ``database_url`` is configured) —
    looked up by key hash, cached in-process for ``_CACHE_TTL_S``.
-3. Anything else raises ``PermissionError``.
+3. Anything else raises ``InvalidApiKeyError`` (a ``PermissionError``,
+   code ``invalid_api_key``, HTTP 401).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from opengateway.config import get_settings
+from opengateway.errors import InvalidApiKeyError
 
 _CACHE_TTL_S = 60.0
 
@@ -53,13 +55,13 @@ def authenticate_authorization(authorization: str | None) -> AuthResult:
 
     Returns the root AuthResult when the bearer matches the configured
     root key; otherwise consults the virtual key store (when
-    configured). Raises PermissionError for any failure.
+    configured). Raises ``InvalidApiKeyError`` for any failure.
     """
     settings = get_settings()
 
     token = _extract_bearer(authorization)
     if token is None:
-        raise PermissionError("missing or malformed authorization header")
+        raise InvalidApiKeyError("missing or malformed authorization header")
 
     key_hash = _hash_key(token)
 
@@ -77,7 +79,7 @@ def authenticate_authorization(authorization: str | None) -> AuthResult:
 
     record = _lookup_virtual_key(key_hash)
     if record is None:
-        raise PermissionError("invalid virtual key")
+        raise InvalidApiKeyError("invalid virtual key")
     return record
 
 

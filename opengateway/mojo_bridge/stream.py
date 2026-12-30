@@ -23,7 +23,7 @@ import threading
 import time
 from typing import Any
 
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.errors import ProviderNotConfiguredError, upstream_stream_error_frame
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -171,16 +171,16 @@ class StreamHandle:
                 },
                 exc_info=exc.original,
             )
-            # We've already committed to a stream response, so we
-            # can't switch to a JSON error envelope. Close the stream
-            # cleanly with the canonical terminator and let the
-            # client surface the truncation.
+            # We've already committed to a 200 stream, so the failure
+            # goes out as the dialect-native in-stream error event
+            # (``data: {"error": ...}`` then ``[DONE]``), after any text
+            # already sent (ADR-005 §6).
             if not self._cancel.is_set():
-                self._offer(_DONE_FRAME)
+                self._offer(upstream_stream_error_frame())
         except Exception:
             logger.exception("upstream streaming failure")
             if not self._cancel.is_set():
-                self._offer(_DONE_FRAME)
+                self._offer(upstream_stream_error_frame())
         finally:
             if not self._cancel.is_set():
                 record_usage_for(self._key_id, total_tokens)
@@ -269,7 +269,7 @@ def start_streaming_chat(
         key_id=auth.key_id,
     )
     handle.start()
-    return {"status": 200, "handle": handle}
+    return {"status": 200, "handle": handle, "headers": []}
 
 
 def _routing_module_name(provider: str) -> str:

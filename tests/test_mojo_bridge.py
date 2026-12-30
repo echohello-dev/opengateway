@@ -174,6 +174,8 @@ def test_handle_chat_anthropic_no_api_key_returns_configuration_error(
     assert json.loads(envelope["body"])["error"] == {
         "type": "configuration_error",
         "message": ("no API key configured for provider opengateway.providers.anthropic"),
+        "param": None,
+        "code": "provider_not_configured",
     }
 
 
@@ -554,8 +556,9 @@ def test_budget_enforcement_uses_recorded_spend(monkeypatch: pytest.MonkeyPatch)
         authorization="Bearer sk-og-tenant",
         provider_module="opengateway.providers.openai",
     )
-    assert envelope["status"] == 429
-    assert "budget" in envelope["body"]
+    assert envelope["status"] == 402
+    assert json.loads(envelope["body"])["error"]["code"] == "budget_exceeded"
+    assert dict(envelope["headers"])["x-should-retry"] == "false"
 
 
 # ── Mojo import surface ──────────────────────────────────────────────────────
@@ -566,6 +569,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
     import opengateway.mojo_bridge as bridge
 
     expected = {
+        "handle_chat_completions",
         "handle_chat",
         "handle_chat_stream",
         "health_check",

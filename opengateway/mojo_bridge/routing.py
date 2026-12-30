@@ -350,8 +350,8 @@ async def chat_stream_with_fallback(
     Mid-stream errors (after frames have started) are not retried: the
     client already committed to receiving a stream from the primary
     provider, and silently swapping mid-flight would corrupt the SSE
-    shape. The caller (``StreamHandle._run``) logs the failure and
-    emits ``data: [DONE]`` so the client gets a clean terminator.
+    shape. The caller logs the failure and emits the dialect-native
+    in-stream error event (``data: {"error": ...}`` then ``[DONE]``).
     """
     from opengateway.mojo_bridge.chat import (
         _to_chat_request,
