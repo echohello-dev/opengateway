@@ -326,8 +326,9 @@ def chat_completions(req: Request) raises -> Response:
     share one error taxonomy (ADR-005).
     """
     var auth_header = req.headers.get("authorization")
+    var fidelity_header = req.headers.get("x-og-fidelity")
     var bridge = _import_bridge()
-    var envelope = bridge.handle_chat_completions(req.text(), auth_header)
+    var envelope = bridge.handle_chat_completions(req.text(), auth_header, fidelity_header)
     var status = Int(py=envelope["status"])
 
     if status == 200 and _has_key(envelope, "handle"):

@@ -10,12 +10,20 @@ import importlib
 import logging
 from typing import Any
 
+from opengateway.capabilities import capabilities_for
 from opengateway.errors import (
     BudgetExceededError,
     InvalidRequestError,
     PermissionDeniedError,
     ProviderAdapterMissingError,
     RateLimitedError,
+)
+from opengateway.fidelity import (
+    check_response_structured_output,
+    negotiate_request,
+    parse_fidelity_policy,
+    structured_output_error,
+    structured_output_requirement,
 )
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
@@ -38,6 +46,7 @@ def chat_completion(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously.
 
@@ -46,41 +55,71 @@ def chat_completion(
         authorization: Raw Authorization header value (may be None).
         provider_module: Fully-qualified Python module path that exposes a
             ``BaseProvider`` subclass for the requested model.
+        fidelity_header: Raw ``x-og-fidelity`` header value (may be None).
 
     Returns:
         OpenAI-compatible response dict.
 
     Raises:
         GatewayError: coded refusal (auth, validation, access, budget,
-            rate limit); see ``opengateway.errors.ERROR_CODES``.
+            rate limit, fidelity); see ``opengateway.errors.ERROR_CODES``.
         RuntimeError: upstream provider failure.
+    """
+    result, _headers = chat_completion_with_headers(
+        body, authorization, provider_module, fidelity_header
+    )
+    return result
+
+
+def chat_completion_with_headers(
+    body: dict[str, Any],
+    authorization: str | None,
+    provider_module: str,
+    fidelity_header: str | None = None,
+) -> tuple[dict[str, Any], list[list[str]]]:
+    """Like :func:`chat_completion`, also returning response headers.
+
+    The headers list is the Mojo bridge's ``[[name, value], ...]`` shape
+    and carries ``x-og-degradation`` when best_effort changed the request.
     """
     auth = authenticate_authorization(authorization)
     _validate_request(body)
+    policy = parse_fidelity_policy(fidelity_header)
     route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_model_access(auth, body["model"])
     _enforce_budget(auth)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
+    capabilities = capabilities_for(str(body["model"]), resolved_primary)
+    negotiation = negotiate_request(body, capabilities, policy)
+    effective_body = negotiation.body
+
     fallback_module = (
         _module_name_for(route.fallback) if route is not None and route.fallback else None
     )
     result, used_module = _run_with_fallback(
-        body,
+        effective_body,
         primary_module=resolved_primary,
         fallback_module=fallback_module,
     )
     if used_module != resolved_primary and route is not None:
         logger.info(
             "chat served by fallback provider",
-            extra={"model": body["model"], "fallback": used_module},
+            extra={"model": effective_body["model"], "fallback": used_module},
         )
     usage = result.get("usage") or {}
     total_tokens = int(usage.get("total_tokens", 0) or 0)
     record_usage_for(auth.key_id, total_tokens)
-    observe_bridge_tokens(str(body["model"]), total_tokens)
-    return result
+    observe_bridge_tokens(str(effective_body["model"]), total_tokens)
+
+    structured_output = structured_output_requirement(effective_body)
+    failure = check_response_structured_output(structured_output, result)
+    if failure is not None:
+        raise structured_output_error(failure)
+
+    headers = [[name, value] for name, value in negotiation.headers().items()]
+    return result, headers
 
 
 def _run_with_fallback(

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from opengateway.auth import AuthService, VirtualKey
+from opengateway.capabilities import capabilities_for
 from opengateway.config import get_settings
 from opengateway.errors import (
     BudgetExceededError,
@@ -25,8 +26,20 @@ from opengateway.errors import (
     code_for_status,
     openai_error_body,
     retry_headers,
+    stream_error_frame,
     to_gateway_error,
     upstream_stream_error_frame,
+)
+from opengateway.fidelity import (
+    FIDELITY_HEADER,
+    StructuredOutputRequirement,
+    check_response_structured_output,
+    check_structured_output,
+    extract_stream_delta_content,
+    negotiate_request,
+    parse_fidelity_policy,
+    structured_output_error,
+    structured_output_requirement,
 )
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
@@ -88,6 +101,7 @@ async def _relay_chat_stream(
     model: str,
     cancel: threading.Event,
     on_mid_stream_error: Callable[[StreamFallbackError], None],
+    structured_output: StructuredOutputRequirement | None = None,
 ) -> AsyncGenerator[str, None]:
     """Forward upstream chunks as SSE and record usage when the stream finishes.
 
@@ -96,6 +110,7 @@ async def _relay_chat_stream(
     """
     total_tokens = 0
     client_gone = False
+    content_parts: list[str] = []
 
     def note(chunk: str | None) -> None:
         nonlocal total_tokens
@@ -109,9 +124,15 @@ async def _relay_chat_stream(
         try:
             if first_chunk is not None:
                 note(first_chunk)
+                piece = extract_stream_delta_content(first_chunk)
+                if piece:
+                    content_parts.append(piece)
                 yield format_data_event(first_chunk)
                 async for chunk in stream:
                     note(chunk)
+                    piece = extract_stream_delta_content(chunk)
+                    if piece:
+                        content_parts.append(piece)
                     yield format_data_event(chunk)
         except StreamFallbackError as exc:
             on_mid_stream_error(exc)
@@ -122,6 +143,10 @@ async def _relay_chat_stream(
         except (GeneratorExit, asyncio.CancelledError):
             client_gone = True
             raise
+        failure = check_structured_output(structured_output, "".join(content_parts))
+        if failure is not None:
+            yield stream_error_frame(structured_output_error(failure))
+            return
         yield "data: [DONE]\n\n"
     finally:
         if not client_gone:
@@ -212,6 +237,7 @@ async def chat_completions(
         body = ChatCompletionRequest.model_validate(payload)
     except ValidationError as exc:
         raise InvalidRequestError("invalid request body") from exc
+    policy = parse_fidelity_policy(request.headers.get(FIDELITY_HEADER))
 
     if not virtual_key.has_model_access(body.model):
         raise PermissionDeniedError(f"model not allowed for this key: {body.model}")
@@ -222,9 +248,18 @@ async def chat_completions(
     # Same estimate and per-key RPM check as the Mojo bridge, and before
     # provider resolution, so a capped (402) or rate-limited (429) key is
     # refused rather than 503 when the upstream key is unset.
-    route, _resolved_module = resolve_route(body.model)
-    _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
+    route, resolved_module = resolve_route(body.model)
+    requested_body = body.model_dump()
+    _enforce_cost_cap(virtual_key.max_cost_usd, route, requested_body)
     _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
+
+    # Fidelity negotiation runs before provider dispatch, so strict
+    # refusals (422) and invalid policy headers (400) are plain JSON even
+    # for streaming requests.
+    capabilities = capabilities_for(body.model, resolved_module)
+    negotiation = negotiate_request(requested_body, capabilities, policy)
+    request_body = negotiation.body
+    degradation_headers = negotiation.headers()
 
     try:
         modules = router.resolve_modules(body.model)
@@ -234,7 +269,7 @@ async def chat_completions(
         raise ModelNotFoundError(f"Unknown model: {body.model}")
 
     primary_module, fallback_module = modules
-    request_body = body.model_dump()
+    structured_output = structured_output_requirement(request_body)
 
     if body.stream:
         cancel = threading.Event()
@@ -278,9 +313,14 @@ async def chat_completions(
                 model=body.model,
                 cancel=cancel,
                 on_mid_stream_error=_log_mid_stream,
+                structured_output=structured_output,
             ),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                **degradation_headers,
+            },
         )
 
     try:
@@ -312,7 +352,10 @@ async def chat_completions(
     total_tokens = int(usage.get("total_tokens") or 0)
     record_usage_for(virtual_key.key_id, total_tokens)
     observe_tokens(body.model, total_tokens)
-    return JSONResponse(content=envelope)
+    failure = check_response_structured_output(structured_output, envelope)
+    if failure is not None:
+        raise structured_output_error(failure)
+    return JSONResponse(content=envelope, headers=degradation_headers)
 
 
 def _upstream_error() -> GatewayError:
