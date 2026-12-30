@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from typing import Any
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -32,6 +33,10 @@ class RouteRule(BaseSettings):
     input_price_per_1k: float = 0.0
     output_price_per_1k: float = 0.0
     max_output_tokens: int | None = None
+    # Optional capability overrides for the model route. Keys match
+    # ``opengateway.capabilities.ModelCapabilities`` fields, e.g.
+    # ``{"tools": false, "structured_output": true}``.
+    capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
 class Settings(BaseSettings):
