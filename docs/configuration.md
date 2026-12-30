@@ -173,7 +173,7 @@ The reservation is an upper bound, the same bias as the cost cap. Prompt tokens 
 
 ## Provider fallback
 
-When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
+When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. A stream that closes with no data is retried the same way. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
 That single fallback attempt is the only retry. The primary provider is not retried or backed off, and a route without a `fallback` returns the failure straight away.
 
