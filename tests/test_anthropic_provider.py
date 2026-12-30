@@ -10,15 +10,18 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from opengateway.config import get_settings
 from opengateway.main import app
 from opengateway.mojo_bridge import handle_chat
-from opengateway.mojo_bridge.chat import _load_provider_class
+from opengateway.mojo_bridge.chat import _load_provider_class, _to_chat_request
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     chat_stream_with_fallback,
     chat_with_fallback,
+    estimate_request_tokens,
+    resolve_route,
 )
-from opengateway.providers.anthropic import AnthropicProvider
+from opengateway.providers.anthropic import AnthropicProvider, _payload
 from opengateway.providers.base import ChatRequest
 from opengateway.providers.openai import OpenAIProvider
 
@@ -352,3 +355,45 @@ async def test_mixed_response(reason: str, finish: str, monkeypatch: pytest.Monk
     assert choice["message"]["content"] == "onetwo"
     assert choice["message"]["tool_calls"][0]["id"] == "b"
     assert result["usage"]["total_tokens"] == 10
+
+
+@pytest.mark.parametrize(
+    ("fields", "route_limit", "sent"),
+    [
+        ({}, 512, 512),
+        ({}, None, 4096),
+        ({"max_completion_tokens": 8192}, 512, 8192),
+        ({"max_tokens": 64}, 512, 64),
+        ({"max_completion_tokens": None}, 512, 512),
+    ],
+)
+def test_admission_reserves_the_output_limit_sent_upstream(
+    fields: dict[str, int | None],
+    route_limit: int | None,
+    sent: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rule = {"model": "claude-test", "primary": "anthropic", "max_output_tokens": route_limit}
+    monkeypatch.setenv("ROUTES_JSON", json.dumps([rule]))
+    get_settings.cache_clear()
+    body = {"model": "claude-test", "messages": [{"role": "user", "content": "hi"}], **fields}
+    route, _ = resolve_route("claude-test")
+
+    payload = _payload(_to_chat_request(body), False)
+
+    assert payload["max_tokens"] == sent
+    assert _reserved(route, body) == sent
+
+
+def _reserved(route: Any, body: dict[str, Any]) -> int:
+    """Output tokens an admission check reserves for ``body``."""
+    bare = {"messages": body["messages"], "max_tokens": 1}
+    prompt = estimate_request_tokens(route, bare) - 1
+    return estimate_request_tokens(route, body) - prompt
+
+
+def test_admission_reserves_the_larger_of_two_client_limits() -> None:
+    messages = [{"role": "user", "content": "hi"}]
+    body = {"messages": messages, "max_tokens": 64, "max_completion_tokens": 8192}
+    assert _reserved(None, body) == 8192
+    assert _reserved(None, {"messages": messages, "max_completion_tokens": "lots"}) == 4096

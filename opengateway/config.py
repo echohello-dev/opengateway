@@ -61,6 +61,23 @@ class RouteRule(BaseSettings):
     max_output_tokens: int | None = None
 
 
+DEFAULT_OUTPUT_TOKENS = 4096
+
+
+def output_token_limit(rule: RouteRule | None, *requested: object) -> object:
+    """The output limit for a request: the first of ``requested`` that was
+    sent, else the route's ``max_output_tokens``, else the gateway default.
+
+    Admission checks and adapters that must send a limit both use this, so
+    the reservation covers what the provider is asked for.
+    """
+    route_limit = rule.max_output_tokens if rule is not None else None
+    for value in (*requested, route_limit):
+        if value is not None:
+            return value
+    return DEFAULT_OUTPUT_TOKENS
+
+
 class HostedProvider(BaseModel):
     api_key: SecretStr
     base_url: AnyHttpUrl | None = None

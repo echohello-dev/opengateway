@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from opengateway.config import get_settings, output_token_limit
 from opengateway.errors import UpstreamError
 from opengateway.providers.base import BaseProvider, ChatRequest, ChatResponse
 
@@ -116,9 +117,11 @@ def _payload(request: ChatRequest, stream: bool) -> Object:
     try:
         body: Object = {
             "model": request.model.removeprefix("anthropic/"),
-            "max_tokens": request.max_tokens
-            if request.max_tokens is not None
-            else extra.get("max_completion_tokens", 4096),
+            "max_tokens": output_token_limit(
+                next((r for r in get_settings().routes if r.model == request.model), None),
+                request.max_tokens,
+                extra.get("max_completion_tokens"),
+            ),
             "stream": stream,
             **_messages(request.messages),
             **_tools(extra),

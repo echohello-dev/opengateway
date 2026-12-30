@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from opengateway.config import RouteRule, get_settings
+from opengateway.config import RouteRule, get_settings, output_token_limit
 from opengateway.errors import ProviderNotConfiguredError, UpstreamError, upstream_error_code
 from opengateway.providers.base import BaseProvider
 from opengateway.providers.registry import HOSTED_BASE_URLS, hosted_name
@@ -171,16 +171,26 @@ def _prompt_tokens(body: dict[str, Any]) -> int:
 def _completion_ceiling(rule: RouteRule | None, body: dict[str, Any]) -> int:
     """Worst-case completion tokens for a cap.
 
-    Prefer the request ``max_tokens``, then the route
-    ``max_output_tokens``. 4096 is the last resort so a missing ceiling
-    cannot make the estimate silently zero.
+    Both ``max_tokens`` and ``max_completion_tokens`` count. When a client
+    sends both, the larger is reserved, since providers differ on which one
+    wins. With neither, the limit is :func:`output_token_limit`.
     """
-    max_completion = body.get("max_tokens")
-    if max_completion is None and rule is not None:
-        max_completion = rule.max_output_tokens
-    if max_completion is None:
-        max_completion = 4096
-    return int(max_completion)
+    requested = [
+        limit
+        for key in ("max_tokens", "max_completion_tokens")
+        if (limit := _as_int(body.get(key))) is not None
+    ]
+    if requested:
+        return max(requested)
+    return int(str(output_token_limit(rule)))
+
+
+def _as_int(value: Any) -> int | None:
+    """A client limit as an int. Anything else is left for the provider to reject."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def estimate_request_tokens(rule: RouteRule | None, body: dict[str, Any]) -> int:

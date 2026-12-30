@@ -34,7 +34,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 By default, `claude-*` goes upstream unchanged and `anthropic/*` loses the
 prefix. Choose a model available to your account. Set an explicit output
 limit for your workload. The adapter uses `max_tokens`, then
-`max_completion_tokens`, then 4096. It forwards `temperature` and `top_p`
+`max_completion_tokens`, then the route's `max_output_tokens`, then 4096. It forwards `temperature` and `top_p`
 when provided and converts `stop` to `stop_sequences`. Sampling options
 depend on the model. Unmapped extra fields are omitted.
 
