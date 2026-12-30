@@ -37,6 +37,11 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `TRACE_RETENTION_BYTES` | `536870912` | Trace retention max total payload bytes (512 MiB). |
 | `TRACE_RETENTION_MAX_COUNT` | _(unset)_ | Optional trace retention max record count. |
 | `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
+| `RESPONSE_STORE_TTL_SECONDS` | `86400` | TTL for OpenAI Responses state used by `previous_response_id`. |
+| `RESPONSE_STORE_PATH` | `.opengateway/responses.sqlite3` | Embedded SQLite response store when Redis/Postgres are unset. |
+| `GEMINI_FILES_MAX_FILE_BYTES` | `20971520` | Gemini Files per-file upload limit in bytes. |
+| `GEMINI_FILES_MAX_BYTES` | `104857600` | Gemini Files total stored bytes per key. |
+| `GEMINI_FILES_MAX_COUNT` | `100` | Gemini Files maximum stored files per key. |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
@@ -80,6 +85,16 @@ metadata; single-model lookup is `GET /v1/models/{model}`. Request headers
 narrow or reorder providers per request. See
 [docs/models.md](models.md) for the `MODELS_JSON`/`PROVIDERS_JSON` schema,
 ordering rules, availability states, custom model flow and examples.
+
+## Multi-dialect endpoints
+
+Besides `POST /v1/chat/completions`, the gateway serves the OpenAI Responses
+dialect (`POST /v1/responses`), native Anthropic Messages
+(`POST /v1/messages`, `/v1/messages/count_tokens`) and Gemini GenerateContent
+(`/v1/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`,
+`:countTokens`) plus limited Gemini Files endpoints. Auth headers, supported
+fields, streaming event lifecycles, stored response TTL and file limits are
+documented in [docs/dialects.md](dialects.md).
 
 ## Fidelity (`x-og-fidelity`)
 

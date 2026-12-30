@@ -15,6 +15,7 @@ from opengateway.errors import (
     GatewayError,
     InvalidApiKeyError,
     ModelNotFoundError,
+    gemini_error_body,
     openai_error_body,
     retry_headers,
     to_gateway_error,
@@ -33,6 +34,8 @@ def _authenticate_discovery(
 ) -> tuple[AuthResult, bool]:
     """Authenticate discovery using Gemini or Bearer credentials."""
     if x_goog_api_key:
+        if authorization and authorization.strip():
+            raise InvalidApiKeyError("send x-goog-api-key only; Authorization is not allowed")
         result = authenticate_authorization(f"Bearer {x_goog_api_key.strip()}")
         return result, True
     if not authorization:
@@ -41,16 +44,17 @@ def _authenticate_discovery(
     return result, False
 
 
-def _error_envelope(error: GatewayError) -> dict[str, Any]:
+def _error_envelope(error: GatewayError, *, gemini: bool = False) -> dict[str, Any]:
+    body = gemini_error_body(error) if gemini else openai_error_body(error)
     return {
         "status": error.status,
-        "body": json.dumps(openai_error_body(error)),
+        "body": json.dumps(body),
         "headers": [[name, value] for name, value in retry_headers(error).items()],
     }
 
 
-def _map_exception(exc: Exception) -> dict[str, Any]:
-    return _error_envelope(to_gateway_error(exc))
+def _map_exception(exc: Exception, *, gemini: bool = False) -> dict[str, Any]:
+    return _error_envelope(to_gateway_error(exc), gemini=gemini)
 
 
 def _success(body: dict[str, Any]) -> dict[str, Any]:
@@ -71,7 +75,7 @@ def handle_list_models(
         )
         return _success(list_models_payload(rows, gemini_shape=gemini_shape))
     except Exception as exc:
-        return _map_exception(exc)
+        return _map_exception(exc, gemini=bool(x_goog_api_key))
 
 
 def handle_get_model(
@@ -86,7 +90,7 @@ def handle_get_model(
         row = get_model_row(model_id, key_models=auth.models)
         return _success(get_model_payload(row, gemini_shape=gemini_shape))
     except Exception as exc:
-        return _map_exception(exc)
+        return _map_exception(exc, gemini=bool(x_goog_api_key))
 
 
 def handle_models_request(

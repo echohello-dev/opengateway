@@ -35,6 +35,7 @@ class OpenAIProvider(BaseProvider):
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                **request.headers,
             },
             json=payload,
         )
@@ -90,6 +91,7 @@ class OpenAIProvider(BaseProvider):
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                **request.headers,
             },
             json=payload,
         ) as response:

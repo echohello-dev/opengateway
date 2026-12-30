@@ -221,6 +221,27 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
             return Optional[List[UInt8]](_string_to_bytes(frame))
 
 
+def _serve_bridge_envelope(req: Request, envelope: PythonObject) raises -> Response:
+    """Turn a bridge envelope into a JSON or streaming SSE response."""
+    var status = Int(py=envelope["status"])
+    if status == 200 and _has_key(envelope, "handle"):
+        var source = PythonQueueSource(envelope["handle"])
+        var resp = stream_response[PythonQueueSource](source^, 200)
+        resp.headers.set("Content-Type", "text/event-stream")
+        resp.headers.set("Cache-Control", "no-cache")
+        resp.headers.set("X-Accel-Buffering", "no")
+        _apply_headers(resp, envelope)
+        return resp^
+    var body_json = String(py=envelope["body"])
+    if status == 200:
+        var ok_resp = _ok_json_from_string(body_json)
+        _apply_headers(ok_resp, envelope)
+        return ok_resp^
+    var err = _build_error(status, body_json)
+    _apply_headers(err, envelope)
+    return err^
+
+
 # ── App shell (/metrics interception + typed stack alias) ───────────────────
 
 
@@ -269,22 +290,52 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
             return _internal_error_response()
 
     def _serve(self, req: Request) raises -> Response:
-        if req.url == "/v1/models" or req.url.startswith("/v1/models/") or req.url.startswith("/v1/models?"):
-            var bridge = _import_bridge()
+        var bridge = _import_bridge()
+        if (
+            req.url == "/v1/responses"
+            or req.url.startswith("/v1/responses/")
+            or req.url == "/v1/messages"
+            or req.url.startswith("/v1/messages/")
+            or req.url.startswith("/v1/messages?")
+            or req.url.startswith("/upload/")
+            or req.url == "/v1/files"
+            or req.url.startswith("/v1/files/")
+            or req.url.startswith("/v1/files?")
+            or (req.url.startswith("/v1/models/") and req.method != "GET")
+            or (req.method != "GET" and (req.url == "/v1/models" or req.url.startswith("/v1/models?")))
+        ):
+            var envelope = bridge.handle_http_request_mojo(
+                req.method,
+                req.url,
+                req.text(),
+                req.headers.get("authorization"),
+                req.headers.get("x-api-key"),
+                req.headers.get("x-goog-api-key"),
+                req.headers.get("anthropic-version"),
+                req.headers.get("anthropic-beta"),
+                req.headers.get("x-og-fidelity"),
+                req.headers.get("content-type"),
+                req.headers.get("x-request-id"),
+                req.headers.get("x-og-trace"),
+                req.headers.get("x-og-trace-text"),
+                req.headers.get("x-og-session-id"),
+                req.headers.get("x-og-project"),
+                req.headers.get("x-og-tags"),
+                req.headers.get("x-og-provider"),
+                req.headers.get("x-og-provider-order"),
+            )
+            return _serve_bridge_envelope(req, envelope)
+        if req.method == "GET" and (
+            req.url == "/v1/models"
+            or req.url.startswith("/v1/models/")
+            or req.url.startswith("/v1/models?")
+        ):
             var envelope = bridge.handle_models_request(
                 req.url,
                 req.headers.get("authorization"),
                 req.headers.get("x-goog-api-key"),
             )
-            var status = Int(py=envelope["status"])
-            var body_json = String(py=envelope["body"])
-            if status == 200:
-                var ok_resp = _ok_json_from_string(body_json)
-                _apply_headers(ok_resp, envelope)
-                return ok_resp^
-            var err_resp = _build_error(status, body_json)
-            _apply_headers(err_resp, envelope)
-            return err_resp^
+            return _serve_bridge_envelope(req, envelope)
         if req.url == "/metrics":
             var body = self.inner.render()
             # Token totals are recorded in the bridge so the unary and

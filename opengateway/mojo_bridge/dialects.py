@@ -1,0 +1,750 @@
+"""Synchronous dialect entry points called by Mojo and reusable testable bridge.
+
+These mirror ``handle_chat_completions`` for the OpenAI Responses,
+Anthropic Messages and Gemini GenerateContent dialects. Each handler
+authenticates before parsing the body, validates its dialect rules,
+translates to the canonical request, and delegates to the shared
+:mod:`opengateway.dialects.pipeline`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import queue
+import threading
+import time
+from collections.abc import Mapping
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+from opengateway.dialects import anthropic as anthropic_dialect
+from opengateway.dialects import gemini as gemini_dialect
+from opengateway.dialects import responses as responses_dialect
+from opengateway.dialects.auth import (
+    authenticate_anthropic,
+    authenticate_gemini,
+    authenticate_openai,
+    parse_anthropic_beta,
+    validate_anthropic_version,
+)
+from opengateway.dialects.pipeline import (
+    PreparedDialect,
+    count_input_tokens,
+    dialect_stream_frames,
+    execute_unary,
+    format_gateway_error,
+    prepare_dialect_request,
+    record_count_tokens_trace,
+    save_responses_history,
+)
+from opengateway.errors import (
+    GatewayError,
+    InvalidRequestError,
+    to_gateway_error,
+)
+from opengateway.gemini_files import (
+    delete_file,
+    get_file,
+    list_files,
+    parse_upload,
+    store_file,
+)
+from opengateway.traces import TraceContext, new_trace
+
+logger = logging.getLogger("opengateway.mojo_bridge.dialects")
+
+_DATA = 0
+_EOF = 2
+_QUEUE_MAXSIZE = 64
+
+
+def _parse_json_object(body_text: str | bytes | dict[str, Any]) -> dict[str, Any]:
+    from opengateway.mojo_bridge import _parse_json_object as parse_body
+
+    if isinstance(body_text, dict):
+        return dict(body_text)
+    if isinstance(body_text, bytes):
+        try:
+            body_text = body_text.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InvalidRequestError("request body must be valid UTF-8") from exc
+    return parse_body(body_text)
+
+
+def _build_headers(
+    headers: Mapping[str, str] | None = None,
+    *,
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+    x_goog_api_key: str | None = None,
+    anthropic_version: str | None = None,
+    anthropic_beta: str | None = None,
+    content_type: str | None = None,
+) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if headers:
+        for raw_name, raw_value in headers.items():
+            if raw_value is not None:
+                result[str(raw_name).lower()] = str(raw_value)
+    for header_name, header_value in (
+        ("authorization", authorization),
+        ("x-api-key", x_api_key),
+        ("x-goog-api-key", x_goog_api_key),
+        ("anthropic-version", anthropic_version),
+        ("anthropic-beta", anthropic_beta),
+        ("content-type", content_type),
+    ):
+        if header_value is not None:
+            result[header_name] = str(header_value)
+    return result
+
+
+def _trace_headers(
+    request_id: str | None,
+    trace_header: str | None,
+    trace_text_header: str | None,
+    session_header: str | None,
+    project_header: str | None,
+    tags_header: str | None,
+) -> tuple[str, dict[str, str]]:
+    headers: dict[str, str] = {}
+    for name, value in (
+        ("x-request-id", request_id),
+        ("x-og-trace", trace_header),
+        ("x-og-trace-text", trace_text_header),
+        ("x-og-session-id", session_header),
+        ("x-og-project", project_header),
+        ("x-og-tags", tags_header),
+    ):
+        if value:
+            headers[name] = value
+    return request_id or f"req-{time.perf_counter_ns()}", headers
+
+
+def _make_trace(
+    auth: Any,
+    *,
+    request_id: str,
+    headers: dict[str, str],
+    authorization: str | None,
+) -> TraceContext:
+    return new_trace(
+        request_id=request_id,
+        headers=headers,
+        key_id=auth.key_id,
+        authorization=authorization,
+    )
+
+
+class DialectStreamHandle:
+    """Bounded queue pump for a dialect-native SSE stream."""
+
+    def __init__(
+        self,
+        prepared: PreparedDialect,
+        translator: Any,
+        trace: TraceContext,
+    ) -> None:
+        self._prepared = prepared
+        self._translator = translator
+        self._trace = trace
+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+        self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._pump,
+            name="opengateway-dialect-stream",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def next_chunk(self, timeout_s: float) -> tuple[int, str]:
+        try:
+            item = self._queue.get(timeout=timeout_s)
+        except queue.Empty:
+            return (_DATA, "")
+        if item is None:
+            return (_EOF, "")
+        return (_DATA, item)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _pump(self) -> None:
+        try:
+            asyncio.run(self._run())
+        except Exception:
+            logger.exception("dialect streaming pump crashed")
+        finally:
+            self._offer(None)
+
+    async def _run(self) -> None:
+        try:
+            async for frame in dialect_stream_frames(
+                self._prepared, self._translator, self._trace, opened=None
+            ):
+                if self._cancel.is_set():
+                    return
+                self._offer(frame)
+        except Exception as exc:
+            error = to_gateway_error(exc)
+            self._offer(self._translator.error(error))
+
+    def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
+        deadline = time.monotonic() + deadline_s
+        while time.monotonic() < deadline:
+            if self._cancel.is_set() and item is not None:
+                return
+            try:
+                self._queue.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
+
+# ── OpenAI Responses ────────────────────────────────────────────────────────
+
+
+def handle_responses_request(
+    body_text: str | bytes | dict[str, Any],
+    authorization: str | None = None,
+    fidelity_header: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    header_map = _build_headers(headers, authorization=authorization)
+    try:
+        auth = authenticate_openai(header_map)
+    except Exception as exc:
+        return format_gateway_error(exc, "openai", request_id)
+    trace_id, trace_headers = _trace_headers(
+        request_id,
+        trace_header,
+        trace_text_header,
+        session_header,
+        project_header,
+        tags_header,
+    )
+    authorization_value = header_map.get("authorization")
+    trace = _make_trace(
+        auth, request_id=trace_id, headers=trace_headers, authorization=authorization_value
+    )
+    try:
+        payload = _parse_json_object(body_text)
+        trace.take_request(payload)
+        parsed = responses_dialect.parse_responses_request(payload)
+        prepared = prepare_dialect_request(
+            parsed,
+            auth,
+            fidelity_header=fidelity_header,
+            provider_header=provider_header,
+            provider_order_header=provider_order_header,
+        )
+        if parsed.stream:
+            translator = responses_dialect.ResponsesStreamTranslator(parsed)
+            handle = DialectStreamHandle(prepared, translator, trace)
+            handle.start()
+            return {
+                "status": 200,
+                "handle": handle,
+                "headers": [[name, value] for name, value in prepared.response_headers.items()],
+            }
+        envelope = asyncio.run(execute_unary(prepared, trace))
+        result = responses_dialect.response_from_chat(envelope, parsed)
+        save_responses_history(prepared, responses_dialect.history_message_from_chat(envelope))
+        return {
+            "status": 200,
+            "body": json.dumps(result),
+            "headers": [[name, value] for name, value in prepared.response_headers.items()],
+        }
+    except Exception as exc:
+        error = to_gateway_error(exc)
+        if trace is not None and not getattr(trace, "_submitted", False):
+            trace.finish_error(error)
+            trace.submit()
+        return format_gateway_error(exc, "openai", request_id=trace_id)
+
+
+def handle_responses(
+    body_text: str | bytes | dict[str, Any],
+    authorization: str | None = None,
+    fidelity_header: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Alias for :func:`handle_responses_request`."""
+    return handle_responses_request(body_text, authorization, fidelity_header, **kwargs)
+
+
+def handle_responses_not_found(
+    request_id: str | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    header_map = _build_headers(headers, authorization=authorization)
+    try:
+        authenticate_openai(header_map)
+    except Exception as exc:
+        return format_gateway_error(exc, "openai", request_id)
+    return format_gateway_error(GatewayError("Not Found", code="not_found"), "openai", request_id)
+
+
+# ── Anthropic Messages ──────────────────────────────────────────────────────
+
+
+def handle_messages_request(
+    body_text: str | bytes | dict[str, Any],
+    authorization: str | None = None,
+    fidelity_header: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+    *,
+    x_api_key: str | None = None,
+    anthropic_version: str | None = None,
+    anthropic_beta: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    count_tokens: bool = False,
+) -> dict[str, Any]:
+    header_map = _build_headers(
+        headers,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        anthropic_version=anthropic_version,
+        anthropic_beta=anthropic_beta,
+    )
+    try:
+        auth = authenticate_anthropic(header_map)
+    except Exception as exc:
+        return format_gateway_error(exc, "anthropic", request_id)
+    trace_id, trace_headers = _trace_headers(
+        request_id,
+        trace_header,
+        trace_text_header,
+        session_header,
+        project_header,
+        tags_header,
+    )
+    authorization_value = header_map.get("authorization") or header_map.get("x-api-key")
+    trace = _make_trace(
+        auth, request_id=trace_id, headers=trace_headers, authorization=authorization_value
+    )
+    try:
+        validate_anthropic_version(header_map)
+        beta = parse_anthropic_beta(header_map)
+        payload = _parse_json_object(body_text)
+        trace.take_request(payload)
+        parsed = anthropic_dialect.parse_anthropic_request(payload, count_tokens=count_tokens)
+        parsed.metadata["anthropic_beta"] = beta
+        prepared = prepare_dialect_request(
+            parsed,
+            auth,
+            fidelity_header=fidelity_header,
+            provider_header=provider_header,
+            provider_order_header=provider_order_header,
+        )
+        if count_tokens:
+            tokens = count_input_tokens(prepared)
+            record_count_tokens_trace(prepared, trace, tokens)
+            return {
+                "status": 200,
+                "body": json.dumps({"input_tokens": tokens}),
+                "headers": [[name, value] for name, value in prepared.response_headers.items()],
+            }
+        if parsed.stream:
+            translator = anthropic_dialect.AnthropicStreamTranslator(parsed)
+            handle = DialectStreamHandle(prepared, translator, trace)
+            handle.start()
+            return {
+                "status": 200,
+                "handle": handle,
+                "headers": [[name, value] for name, value in prepared.response_headers.items()],
+            }
+        envelope = asyncio.run(execute_unary(prepared, trace))
+        result = anthropic_dialect.anthropic_message_from_chat(envelope, parsed)
+        return {
+            "status": 200,
+            "body": json.dumps(result),
+            "headers": [[name, value] for name, value in prepared.response_headers.items()],
+        }
+    except Exception as exc:
+        error = to_gateway_error(exc)
+        if trace is not None and not getattr(trace, "_submitted", False):
+            trace.finish_error(error)
+            trace.submit()
+        return format_gateway_error(exc, "anthropic", request_id=trace_id)
+
+
+def handle_messages(
+    body_text: str | bytes | dict[str, Any],
+    authorization: str | None = None,
+    fidelity_header: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return handle_messages_request(body_text, authorization, fidelity_header, **kwargs)
+
+
+def handle_messages_count_tokens(
+    body_text: str | bytes | dict[str, Any],
+    authorization: str | None = None,
+    fidelity_header: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return handle_messages_request(
+        body_text, authorization, fidelity_header, count_tokens=True, **kwargs
+    )
+
+
+# ── Gemini GenerateContent ─────────────────────────────────────────────────
+
+
+def handle_gemini_request(
+    method: str,
+    url: str,
+    body_text: str | bytes,
+    x_goog_api_key: str | None = None,
+    authorization: str | None = None,
+    fidelity_header: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    header_map = _build_headers(
+        headers,
+        authorization=authorization,
+        x_goog_api_key=x_goog_api_key,
+    )
+    try:
+        auth = authenticate_gemini(header_map)
+    except Exception as exc:
+        return format_gateway_error(exc, "gemini", request_id)
+    trace_id, trace_headers = _trace_headers(
+        request_id,
+        trace_header,
+        trace_text_header,
+        session_header,
+        project_header,
+        tags_header,
+    )
+    trace = _make_trace(
+        auth,
+        request_id=trace_id,
+        headers=trace_headers,
+        authorization=header_map.get("x-goog-api-key"),
+    )
+    try:
+        parts = urlsplit(url)
+        model, gemini_method = gemini_dialect.parse_gemini_path(parts.path)
+        gemini_dialect.validate_gemini_query(gemini_method, parts.query)
+        if method.upper() != "POST":
+            raise GatewayError("Method Not Allowed", code="method_not_allowed")
+        payload = _parse_json_object(body_text)
+        trace.take_request(payload)
+        parsed = gemini_dialect.parse_gemini_request(payload, model=model, method=gemini_method)
+        prepared = prepare_dialect_request(
+            parsed,
+            auth,
+            fidelity_header=fidelity_header,
+            provider_header=provider_header,
+            provider_order_header=provider_order_header,
+        )
+        if gemini_method == "countTokens":
+            tokens = count_input_tokens(prepared)
+            record_count_tokens_trace(prepared, trace, tokens)
+            return {
+                "status": 200,
+                "body": json.dumps({"totalTokens": tokens}),
+                "headers": [[name, value] for name, value in prepared.response_headers.items()],
+            }
+        if gemini_method == "streamGenerateContent":
+            translator = gemini_dialect.GeminiStreamTranslator(parsed)
+            handle = DialectStreamHandle(prepared, translator, trace)
+            handle.start()
+            return {
+                "status": 200,
+                "handle": handle,
+                "headers": [[name, value] for name, value in prepared.response_headers.items()],
+            }
+        envelope = asyncio.run(execute_unary(prepared, trace))
+        result = gemini_dialect.gemini_response_from_chat(envelope, parsed)
+        return {
+            "status": 200,
+            "body": json.dumps(result),
+            "headers": [[name, value] for name, value in prepared.response_headers.items()],
+        }
+    except Exception as exc:
+        error = to_gateway_error(exc)
+        if trace is not None and not getattr(trace, "_submitted", False):
+            trace.finish_error(error)
+            trace.submit()
+        return format_gateway_error(exc, "gemini", request_id=trace_id)
+
+
+def handle_gemini(
+    method: str,
+    url: str,
+    body_text: str | bytes,
+    x_goog_api_key: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return handle_gemini_request(method, url, body_text, x_goog_api_key, **kwargs)
+
+
+# ── Gemini Files ────────────────────────────────────────────────────────────
+
+
+def handle_gemini_files_request(
+    method: str,
+    url: str,
+    body: str | bytes = b"",
+    x_goog_api_key: str | None = None,
+    authorization: str | None = None,
+    content_type: str | None = None,
+    request_id: str | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    header_map = _build_headers(
+        headers,
+        authorization=authorization,
+        x_goog_api_key=x_goog_api_key,
+        content_type=content_type,
+    )
+    try:
+        auth = authenticate_gemini(header_map)
+    except Exception as exc:
+        return format_gateway_error(exc, "gemini", request_id)
+    try:
+        parts = urlsplit(url)
+        path = parts.path
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        raw_body = body.encode("utf-8") if isinstance(body, str) else body
+        verb = method.upper()
+        if verb == "POST" and path in {"/upload/v1beta/files", "/upload/v1/files"}:
+            for name, value in query:
+                if name != "uploadType":
+                    raise InvalidRequestError(f"unsupported query parameter: {name}", param=name)
+                if value == "resumable":
+                    raise InvalidRequestError(
+                        "resumable file uploads are not supported", param="uploadType"
+                    )
+                if value not in {"", "multipart", "media"}:
+                    raise InvalidRequestError(
+                        f"unsupported uploadType: {value}", param="uploadType"
+                    )
+            metadata, data, filename, part_mime = parse_upload(
+                header_map.get("content-type", "application/octet-stream"),
+                raw_body,
+                filename=header_map.get("x-goog-upload-file-name"),
+            )
+            mime_type = str(metadata.get("mimeType") or metadata.get("mime_type") or part_mime)
+            display_name = metadata.get("displayName") or metadata.get("display_name") or filename
+            from opengateway.config import get_settings
+
+            if content_type is None:
+                content_type = header_map.get("content-type")
+            _ = get_settings()
+            resource = store_file(
+                str(auth.key_id),
+                data=data,
+                mime_type=mime_type,
+                display_name=str(display_name) if display_name else None,
+            )
+            return {
+                "status": 200,
+                "body": json.dumps({"file": resource}),
+                "headers": [],
+            }
+        if verb == "GET" and path.rstrip("/") == "/v1/files":
+            allowed = {"pageSize", "pageToken"}
+            for name, _value in query:
+                if name not in allowed:
+                    raise InvalidRequestError(f"unsupported query parameter: {name}", param=name)
+            return {
+                "status": 200,
+                "body": json.dumps(list_files(str(auth.key_id))),
+                "headers": [],
+            }
+        prefix = "/v1/files/"
+        if path.startswith(prefix):
+            name = path[len(prefix) :]
+            if verb == "GET" and name:
+                return {
+                    "status": 200,
+                    "body": json.dumps(get_file(str(auth.key_id), name)),
+                    "headers": [],
+                }
+            if verb == "DELETE" and name:
+                return {
+                    "status": 200,
+                    "body": json.dumps(delete_file(str(auth.key_id), name)),
+                    "headers": [],
+                }
+        raise GatewayError("Not Found", code="not_found")
+    except Exception as exc:
+        return format_gateway_error(exc, "gemini", request_id)
+
+
+# ── Generic dispatcher for Mojo AppShell ────────────────────────────────────
+
+
+def handle_http_request(
+    method: str,
+    url: str,
+    body_text: str | bytes = "",
+    *,
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+    x_goog_api_key: str | None = None,
+    anthropic_version: str | None = None,
+    anthropic_beta: str | None = None,
+    fidelity_header: str | None = None,
+    content_type: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Route a dialect HTTP request from the Mojo AppShell to the right bridge."""
+    parts = urlsplit(url)
+    path = parts.path
+    verb = method.upper()
+    common: dict[str, Any] = {
+        "fidelity_header": fidelity_header,
+        "request_id": request_id,
+        "trace_header": trace_header,
+        "trace_text_header": trace_text_header,
+        "session_header": session_header,
+        "project_header": project_header,
+        "tags_header": tags_header,
+        "provider_header": provider_header,
+        "provider_order_header": provider_order_header,
+        "headers": headers,
+    }
+    if path == "/v1/responses" or path.startswith("/v1/responses/"):
+        if path == "/v1/responses" and verb == "POST":
+            return handle_responses_request(body_text, authorization=authorization, **common)
+        return handle_responses_not_found(request_id, headers=headers, authorization=authorization)
+    if path == "/v1/messages" and verb == "POST":
+        return handle_messages_request(
+            body_text,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            anthropic_version=anthropic_version,
+            anthropic_beta=anthropic_beta,
+            **common,
+        )
+    if path == "/v1/messages/count_tokens" and verb == "POST":
+        return handle_messages_request(
+            body_text,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            anthropic_version=anthropic_version,
+            anthropic_beta=anthropic_beta,
+            count_tokens=True,
+            **common,
+        )
+    if path.startswith("/v1/messages"):
+        return format_gateway_error(
+            GatewayError("Not Found", code="not_found"), "anthropic", request_id
+        )
+    if path.startswith("/v1/models/") and (verb == "POST" or ":" in path):
+        return handle_gemini_request(
+            method,
+            url,
+            body_text,
+            x_goog_api_key=x_goog_api_key,
+            authorization=authorization,
+            **common,
+        )
+    if path.startswith("/upload/") or path.startswith("/v1/files"):
+        return handle_gemini_files_request(
+            method,
+            url,
+            body_text,
+            x_goog_api_key=x_goog_api_key,
+            authorization=authorization,
+            content_type=content_type,
+            request_id=request_id,
+            headers=headers,
+        )
+    return format_gateway_error(GatewayError("Not Found", code="not_found"), "openai", request_id)
+
+
+def handle_http_request_mojo(
+    method: str,
+    url: str,
+    body_text: str,
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+    x_goog_api_key: str | None = None,
+    anthropic_version: str | None = None,
+    anthropic_beta: str | None = None,
+    fidelity_header: str | None = None,
+    content_type: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+) -> dict[str, Any]:
+    """Positional-argument wrapper for the Mojo AppShell interop."""
+    return handle_http_request(
+        method,
+        url,
+        body_text,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        x_goog_api_key=x_goog_api_key,
+        anthropic_version=anthropic_version,
+        anthropic_beta=anthropic_beta,
+        fidelity_header=fidelity_header,
+        content_type=content_type,
+        request_id=request_id,
+        trace_header=trace_header,
+        trace_text_header=trace_text_header,
+        session_header=session_header,
+        project_header=project_header,
+        tags_header=tags_header,
+        provider_header=provider_header,
+        provider_order_header=provider_order_header,
+    )
+
+
+# Friendly aliases used by callers/tests.
+handle_api_request = handle_http_request
+handle_gemini_files = handle_gemini_files_request
+handle_anthropic_messages = handle_messages_request
+handle_anthropic_count_tokens = handle_messages_count_tokens

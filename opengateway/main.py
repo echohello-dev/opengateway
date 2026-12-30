@@ -21,6 +21,26 @@ from opengateway.catalogue import (
     resolve_model,
 )
 from opengateway.config import get_settings
+from opengateway.dialects import anthropic as anthropic_dialect
+from opengateway.dialects import gemini as gemini_dialect
+from opengateway.dialects import responses as responses_dialect
+from opengateway.dialects.auth import (
+    authenticate_anthropic,
+    authenticate_gemini,
+    authenticate_openai,
+    parse_anthropic_beta,
+    validate_anthropic_version,
+)
+from opengateway.dialects.pipeline import (
+    count_input_tokens,
+    dialect_error_body,
+    dialect_stream_frames,
+    execute_unary,
+    open_dialect_stream,
+    prepare_dialect_request,
+    record_count_tokens_trace,
+    save_responses_history,
+)
 from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
@@ -54,6 +74,10 @@ from opengateway.mojo_bridge.chat import (
     _validate_request,
 )
 from opengateway.mojo_bridge.db import record_usage_for
+from opengateway.mojo_bridge.dialects import (
+    handle_gemini_files_request,
+    handle_responses_not_found,
+)
 from opengateway.mojo_bridge.models import handle_get_model, handle_list_models
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
@@ -298,17 +322,46 @@ def gateway_error_response(error: GatewayError) -> JSONResponse:
     )
 
 
+def _error_dialect_for_request(request: Request) -> str:
+    headers = request.headers
+    path = _raw_path(request)
+    if headers.get("x-goog-api-key"):
+        return "gemini"
+    if path.startswith(("/upload/", "/v1/files")):
+        return "gemini"
+    if path.startswith("/v1/models/") and ":" in path:
+        return "gemini"
+    if path.startswith("/v1/messages"):
+        return "anthropic"
+    return "openai"
+
+
 @app.exception_handler(GatewayError)
-async def gateway_error_handler(_request: Request, exc: GatewayError) -> JSONResponse:
-    return gateway_error_response(exc)
+async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResponse:
+    dialect = _error_dialect_for_request(request)
+    if dialect == "openai":
+        return gateway_error_response(exc)
+    return JSONResponse(
+        status_code=exc.status,
+        content=dialect_error_body(exc, dialect, request_id_from_state(request)),
+        headers=retry_headers(exc),
+    )
 
 
 @app.exception_handler(StarletteHTTPException)
-async def http_error_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     """Framework errors (404 route, 405 method) get a coded envelope too."""
     message = exc.detail if isinstance(exc.detail, str) and exc.detail else "invalid request"
     error = GatewayError(message, code=code_for_status(exc.status_code))
-    response = gateway_error_response(error)
+    dialect = _error_dialect_for_request(request)
+    if dialect == "openai":
+        response = gateway_error_response(error)
+    else:
+        response = JSONResponse(
+            status_code=error.status,
+            content=dialect_error_body(error, dialect, request_id_from_state(request)),
+            headers=retry_headers(error),
+        )
     response.status_code = exc.status_code
     for name, value in (exc.headers or {}).items():
         response.headers[name] = value
@@ -368,12 +421,32 @@ async def list_models(request: Request, include_unavailable: bool = False) -> Re
 @app.get("/v1/models/{model_id:path}")
 async def get_model(model_id: str, request: Request) -> Response:
     """Single-model lookup with route and provider metadata."""
+    raw_path = _raw_path(request)
+    if ":" in raw_path:
+        return await _gemini_endpoint(request)
     envelope = handle_get_model(
         model_id,
         request.headers.get("authorization"),
         request.headers.get("x-goog-api-key"),
     )
     return _envelope_response(envelope)
+
+
+def _raw_path(request: Request) -> str:
+    raw = request.scope.get("raw_path")
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw).decode("latin-1")
+    return request.url.path
+
+
+def _raw_url(request: Request) -> str:
+    path = _raw_path(request)
+    query = request.scope.get("query_string", b"")
+    if isinstance(query, (bytes, bytearray)):
+        query_text = bytes(query).decode("latin-1")
+    else:
+        query_text = str(query)
+    return f"{path}?{query_text}" if query_text else path
 
 
 def _trace_for_request(request: Request, virtual_key: VirtualKey) -> TraceContext:
@@ -570,6 +643,337 @@ async def chat_completions(
         trace.finish_error(exc, route=route, primary_provider=provider_name(primary_module))
         trace.submit()
         raise
+
+
+# ── Multi-dialect endpoints (ADR-004, issues #128-#130) ─────────────────────
+
+
+def _dialect_error_json(
+    exc: BaseException, dialect: str, request_id: str | None = None
+) -> JSONResponse:
+    error = to_gateway_error(exc)
+    return JSONResponse(
+        status_code=error.status,
+        content=dialect_error_body(error, dialect, request_id),
+        headers=retry_headers(error),
+    )
+
+
+def _dialect_trace(request: Request, auth: Any, authorization: str | None) -> TraceContext:
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    workspace = (
+        getattr(auth, "org_id", None)
+        or getattr(auth, "team_id", None)
+        or getattr(auth, "workspace_id", None)
+    )
+    return new_trace(
+        request_id=request_id_from_state(request),
+        headers=headers,
+        key_id=str(auth.key_id),
+        authorization=authorization,
+        workspace=workspace,
+    )
+
+
+def _header_map(request: Request) -> dict[str, str]:
+    return {key.lower(): value for key, value in request.headers.items()}
+
+
+def _finish_trace_error(trace: TraceContext, exc: BaseException) -> None:
+    if not getattr(trace, "_submitted", False):
+        trace.finish_error(to_gateway_error(exc))
+        trace.submit()
+
+
+@app.post("/v1/responses")
+async def responses_endpoint(request: Request) -> Response:
+    request_id = request_id_from_state(request)
+    headers = _header_map(request)
+    try:
+        auth = authenticate_openai(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "openai", request_id)
+    trace = _dialect_trace(request, auth, headers.get("authorization"))
+    try:
+        payload = await _read_json_object(request)
+        trace.take_request(payload)
+        parsed = responses_dialect.parse_responses_request(payload)
+        prepared = prepare_dialect_request(
+            parsed,
+            auth,
+            fidelity_header=request.headers.get(FIDELITY_HEADER),
+            provider_header=request.headers.get("x-og-provider"),
+            provider_order_header=request.headers.get("x-og-provider-order"),
+        )
+        if parsed.stream:
+            translator = responses_dialect.ResponsesStreamTranslator(parsed)
+            opened = await open_dialect_stream(prepared, trace)
+            return StreamingResponse(
+                dialect_stream_frames(prepared, translator, trace, opened=opened),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    **prepared.response_headers,
+                },
+            )
+        envelope = await execute_unary(prepared, trace)
+        result = responses_dialect.response_from_chat(envelope, parsed)
+        save_responses_history(prepared, responses_dialect.history_message_from_chat(envelope))
+        return JSONResponse(content=result, headers=prepared.response_headers)
+    except Exception as exc:
+        _finish_trace_error(trace, exc)
+        return _dialect_error_json(exc, "openai", request_id)
+
+
+@app.api_route(
+    "/v1/responses/{rest:path}",
+    methods=["GET", "DELETE", "POST", "PUT", "PATCH"],
+)
+async def responses_stored_not_found(rest: str, request: Request) -> Response:
+    headers = _header_map(request)
+    envelope = handle_responses_not_found(request_id_from_state(request), headers=headers)
+    return _envelope_response(envelope)
+
+
+async def _handle_messages_fastapi(request: Request, *, count_tokens: bool) -> Response:
+    request_id = request_id_from_state(request)
+    headers = _header_map(request)
+    try:
+        auth = authenticate_anthropic(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "anthropic", request_id)
+    trace = _dialect_trace(
+        request,
+        auth,
+        headers.get("authorization") or headers.get("x-api-key"),
+    )
+    try:
+        validate_anthropic_version(headers)
+        beta = parse_anthropic_beta(headers)
+        payload = await _read_json_object(request)
+        trace.take_request(payload)
+        parsed = anthropic_dialect.parse_anthropic_request(payload, count_tokens=count_tokens)
+        parsed.metadata["anthropic_beta"] = beta
+        prepared = prepare_dialect_request(
+            parsed,
+            auth,
+            fidelity_header=request.headers.get(FIDELITY_HEADER),
+            provider_header=request.headers.get("x-og-provider"),
+            provider_order_header=request.headers.get("x-og-provider-order"),
+        )
+        if count_tokens:
+            tokens = count_input_tokens(prepared)
+            record_count_tokens_trace(prepared, trace, tokens)
+            return JSONResponse(
+                content={"input_tokens": tokens},
+                headers=prepared.response_headers,
+            )
+        if parsed.stream:
+            translator = anthropic_dialect.AnthropicStreamTranslator(parsed)
+            opened = await open_dialect_stream(prepared, trace)
+            return StreamingResponse(
+                dialect_stream_frames(prepared, translator, trace, opened=opened),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    **prepared.response_headers,
+                },
+            )
+        envelope = await execute_unary(prepared, trace)
+        result = anthropic_dialect.anthropic_message_from_chat(envelope, parsed)
+        return JSONResponse(content=result, headers=prepared.response_headers)
+    except Exception as exc:
+        _finish_trace_error(trace, exc)
+        return _dialect_error_json(exc, "anthropic", request_id)
+
+
+@app.post("/v1/messages")
+async def messages_endpoint(request: Request) -> Response:
+    return await _handle_messages_fastapi(request, count_tokens=False)
+
+
+@app.post("/v1/messages/count_tokens")
+async def messages_count_tokens_endpoint(request: Request) -> Response:
+    return await _handle_messages_fastapi(request, count_tokens=True)
+
+
+@app.api_route(
+    "/v1/messages/{rest:path}",
+    methods=["GET", "DELETE", "PUT", "PATCH"],
+)
+async def messages_not_found(rest: str, request: Request) -> Response:
+    request_id = request_id_from_state(request)
+    try:
+        authenticate_anthropic(_header_map(request))
+    except Exception as exc:
+        return _dialect_error_json(exc, "anthropic", request_id)
+    return _dialect_error_json(
+        GatewayError("Not Found", code="not_found"),
+        "anthropic",
+        request_id,
+    )
+
+
+async def _gemini_endpoint(request: Request) -> Response:
+    request_id = request_id_from_state(request)
+    headers = _header_map(request)
+    try:
+        auth = authenticate_gemini(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "gemini", request_id)
+    trace = _dialect_trace(request, auth, headers.get("x-goog-api-key"))
+    try:
+        model, gemini_method = gemini_dialect.parse_gemini_path(_raw_path(request))
+        query = request.scope.get("query_string", b"")
+        query_text = (
+            bytes(query).decode("latin-1") if isinstance(query, (bytes, bytearray)) else str(query)
+        )
+        gemini_dialect.validate_gemini_query(gemini_method, query_text)
+        if request.method != "POST":
+            raise GatewayError("Method Not Allowed", code="method_not_allowed")
+        payload = await _read_json_object(request)
+        trace.take_request(payload)
+        parsed = gemini_dialect.parse_gemini_request(payload, model=model, method=gemini_method)
+        prepared = prepare_dialect_request(
+            parsed,
+            auth,
+            fidelity_header=request.headers.get(FIDELITY_HEADER),
+            provider_header=request.headers.get("x-og-provider"),
+            provider_order_header=request.headers.get("x-og-provider-order"),
+        )
+        if gemini_method == "countTokens":
+            tokens = count_input_tokens(prepared)
+            record_count_tokens_trace(prepared, trace, tokens)
+            return JSONResponse(
+                content={"totalTokens": tokens},
+                headers=prepared.response_headers,
+            )
+        if gemini_method == "streamGenerateContent":
+            translator = gemini_dialect.GeminiStreamTranslator(parsed)
+            opened = await open_dialect_stream(prepared, trace)
+            return StreamingResponse(
+                dialect_stream_frames(prepared, translator, trace, opened=opened),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    **prepared.response_headers,
+                },
+            )
+        envelope = await execute_unary(prepared, trace)
+        result = gemini_dialect.gemini_response_from_chat(envelope, parsed)
+        return JSONResponse(content=result, headers=prepared.response_headers)
+    except Exception as exc:
+        _finish_trace_error(trace, exc)
+        return _dialect_error_json(exc, "gemini", request_id)
+
+
+@app.post("/v1/models/{model_id:path}")
+async def gemini_generate(model_id: str, request: Request) -> Response:
+    return await _gemini_endpoint(request)
+
+
+@app.api_route(
+    "/v1/models/{model_id:path}",
+    methods=["DELETE", "PUT", "PATCH"],
+)
+async def gemini_unsupported_model_method(model_id: str, request: Request) -> Response:
+    return await _gemini_endpoint(request)
+
+
+@app.post("/v1/models")
+async def gemini_models_post_not_found(request: Request) -> Response:
+    headers = _header_map(request)
+    try:
+        authenticate_gemini(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "gemini", request_id_from_state(request))
+    return _dialect_error_json(
+        GatewayError("Not Found", code="not_found"),
+        "gemini",
+        request_id_from_state(request),
+    )
+
+
+async def _gemini_files_endpoint(request: Request) -> Response:
+    request_id = request_id_from_state(request)
+    headers = _header_map(request)
+    try:
+        authenticate_gemini(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "gemini", request_id)
+    body = await request.body()
+    envelope = handle_gemini_files_request(
+        request.method,
+        _raw_url(request),
+        body,
+        x_goog_api_key=headers.get("x-goog-api-key"),
+        content_type=headers.get("content-type"),
+        request_id=request_id,
+        headers=headers,
+    )
+    return _envelope_response(envelope)
+
+
+@app.post("/upload/v1beta/files")
+async def upload_gemini_files_beta(request: Request) -> Response:
+    return await _gemini_files_endpoint(request)
+
+
+@app.post("/upload/v1/files")
+async def upload_gemini_files(request: Request) -> Response:
+    return await _gemini_files_endpoint(request)
+
+
+@app.api_route(
+    "/upload/{rest:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+)
+async def gemini_upload_other(rest: str, request: Request) -> Response:
+    headers = _header_map(request)
+    try:
+        authenticate_gemini(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "gemini", request_id_from_state(request))
+    return _dialect_error_json(
+        GatewayError("Not Found", code="not_found"),
+        "gemini",
+        request_id_from_state(request),
+    )
+
+
+@app.get("/v1/files")
+async def gemini_files_list(request: Request) -> Response:
+    return await _gemini_files_endpoint(request)
+
+
+@app.get("/v1/files/{name:path}")
+async def gemini_files_get(name: str, request: Request) -> Response:
+    return await _gemini_files_endpoint(request)
+
+
+@app.delete("/v1/files/{name:path}")
+async def gemini_files_delete(name: str, request: Request) -> Response:
+    return await _gemini_files_endpoint(request)
+
+
+@app.api_route(
+    "/v1/files/{name:path}",
+    methods=["POST", "PUT", "PATCH"],
+)
+async def gemini_files_other(name: str, request: Request) -> Response:
+    headers = _header_map(request)
+    try:
+        authenticate_gemini(headers)
+    except Exception as exc:
+        return _dialect_error_json(exc, "gemini", request_id_from_state(request))
+    return _dialect_error_json(
+        GatewayError("Not Found", code="not_found"),
+        "gemini",
+        request_id_from_state(request),
+    )
 
 
 class TraceRecordingToggle(BaseModel):

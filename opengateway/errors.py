@@ -16,7 +16,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-Dialect = Literal["openai", "anthropic", "gemini"]
+Dialect = Literal["openai", "anthropic", "gemini", "responses"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,10 +559,14 @@ def openai_error_body(error: GatewayError) -> dict[str, Any]:
 def anthropic_error_body(error: GatewayError, request_id: str | None = None) -> dict[str, Any]:
     """Anthropic shape: ``{"type": "error", "error": {"type", "message", "code"}}``."""
     spec = error.spec
-    body: dict[str, Any] = {
-        "type": "error",
-        "error": {"type": spec.anthropic_type, "message": error.message, "code": spec.code},
+    error_body: dict[str, Any] = {
+        "type": spec.anthropic_type,
+        "message": error.message,
+        "code": spec.code,
     }
+    if error.param is not None:
+        error_body["param"] = error.param
+    body: dict[str, Any] = {"type": "error", "error": error_body}
     if request_id:
         body["request_id"] = request_id
     return body
@@ -602,15 +606,30 @@ def error_body(
     return openai_error_body(error)
 
 
+def responses_error_body(error: GatewayError) -> dict[str, Any]:
+    """OpenAI Responses error event payload (``type: "error"``)."""
+    spec = error.spec
+    return {
+        "type": "error",
+        "code": spec.code,
+        "message": error.message,
+        "param": error.param,
+    }
+
+
 def stream_error_frame(error: GatewayError, dialect: Dialect = "openai") -> str:
     """Dialect-native SSE error event for a stream that already started.
 
     - OpenAI Chat Completions: ``data: {"error": ...}`` then ``data: [DONE]``.
+    - OpenAI Responses: ``event: error`` with the Responses error payload.
     - Anthropic Messages: ``event: error`` with the Anthropic error body.
     - Gemini: ``data: {"error": ...}`` with the Google error object.
     """
     if dialect == "anthropic":
         payload = json.dumps(anthropic_error_body(error))
+        return f"event: error\ndata: {payload}\n\n"
+    if dialect == "responses":
+        payload = json.dumps(responses_error_body(error))
         return f"event: error\ndata: {payload}\n\n"
     if dialect == "gemini":
         return f"data: {json.dumps(gemini_error_body(error))}\n\n"

@@ -51,6 +51,21 @@ _GATEWAY_ENV_VARS = (
     "TRACE_RETENTION_BYTES",
     "TRACE_RETENTION_MAX_COUNT",
     "TRACE_SWEEP_INTERVAL_SECONDS",
+    "RESPONSE_STORE_TTL_SECONDS",
+    "RESPONSES_STORE_TTL_SECONDS",
+    "RESPONSE_TTL_SECONDS",
+    "RESPONSE_STORE_PATH",
+    "RESPONSES_STORE_PATH",
+    "RESPONSE_STORE",
+    "GEMINI_FILES_MAX_FILE_BYTES",
+    "GEMINI_FILES_MAX_FILE_SIZE",
+    "GEMINI_FILES_MAX_UPLOAD_BYTES",
+    "GEMINI_FILE_MAX_BYTES",
+    "GEMINI_FILES_MAX_BYTES",
+    "GEMINI_FILES_MAX_TOTAL_BYTES",
+    "GEMINI_FILES_TOTAL_BYTES",
+    "GEMINI_FILES_MAX_COUNT",
+    "GEMINI_FILE_MAX_COUNT",
 )
 
 
@@ -59,16 +74,19 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     monkeypatch.chdir(tmp_path)
     for var in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    from opengateway.response_store import reset_response_store_cache
     from opengateway.traces import reset_observability_state, reset_trace_store_cache
 
     reset_trace_store_cache()
     reset_observability_state()
+    reset_response_store_cache()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
     yield
     reset_trace_store_cache()
     reset_observability_state()
+    reset_response_store_cache()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
