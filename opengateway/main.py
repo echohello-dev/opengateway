@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 from collections.abc import AsyncGenerator, Callable
@@ -12,7 +13,40 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from opengateway.alerts import (
+    Actor,
+    attempt_delivery,
+    create_channel,
+    delete_channel,
+    evaluate_alerts,
+    get_channel_summary,
+    list_channels,
+    list_deliveries,
+    list_visible_alerts,
+    mark_alert_read,
+    mark_all_alerts_read,
+    process_due_deliveries,
+    test_send,
+    unread_count,
+    update_channel,
+)
 from opengateway.auth import AuthService, VirtualKey
+from opengateway.budgets import (
+    ConcurrencyLease,
+    LimitContext,
+    acquire_concurrency,
+    create_budget,
+    delete_budget,
+    evaluate_request,
+    get_budget,
+    limits_for_key,
+    list_budgets,
+    now_iso,
+    record_spend,
+    reprice_unknown_spend,
+    spend_report,
+    update_budget,
+)
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
     enforce_workspace_active,
@@ -49,7 +83,6 @@ from opengateway.fidelity import (
 )
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
-    _enforce_cost_cap,
     _enforce_rate_limit,
     _validate_request,
 )
@@ -105,6 +138,86 @@ class CredentialUpsertRequest(BaseModel):
 
 class CredentialCreateRequest(CredentialUpsertRequest):
     name: str = Field(min_length=1)
+
+
+class BudgetCreateRequest(BaseModel):
+    id: str | None = None
+    scope: str
+    target: str | None = None
+    scope_id: str | None = None
+    limit_usd: float = Field(gt=0)
+    window: str = "total"
+    on_limit: str = "refuse"
+    mode: str | None = None
+    unknown_price: str | None = None
+    thresholds: list[float] | None = None
+    workspace_id: str | None = None
+    org_id: str | None = None
+    metadata: dict[str, Any] | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BudgetUpdateRequest(BaseModel):
+    limit_usd: float | None = Field(default=None, gt=0)
+    window: str | None = None
+    on_limit: str | None = None
+    mode: str | None = None
+    unknown_price: str | None = None
+    thresholds: list[float] | None = None
+    target: str | None = None
+    workspace_id: str | None = None
+    org_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class AlertChannelCreateRequest(BaseModel):
+    id: str | None = None
+    name: str
+    kind: str
+    config: dict[str, Any] | None = None
+    to: str | list[str] | None = None
+    email: str | None = None
+    webhook_url: str | None = None
+    url: str | None = None
+    channel: str | None = None
+    recipient_role: str | None = None
+    workspace_id: str | None = None
+    org_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class AlertChannelUpdateRequest(BaseModel):
+    name: str | None = None
+    config: dict[str, Any] | None = None
+    recipient_role: str | None = None
+    workspace_id: str | None = None
+    org_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class AlertTestSendRequest(BaseModel):
+    kind: str | None = None
+    to: str | None = None
+    email: str | None = None
+    recipient: str | None = None
+    webhook_url: str | None = None
+    url: str | None = None
+    channel_id: str | None = None
+    channel: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class RepriceRequest(BaseModel):
+    model: str
+    input_price_per_1k: float
+    output_price_per_1k: float
+
+    model_config = ConfigDict(extra="forbid")
 
 
 # --- Dependencies ---
@@ -177,6 +290,10 @@ async def _relay_chat_stream(
     trace: TraceContext | None = None,
     route: Any = None,
     primary_module: str | None = None,
+    budget_ctx: LimitContext | None = None,
+    accepted_at: str | None = None,
+    resolved: Any = None,
+    lease: ConcurrencyLease | None = None,
 ) -> AsyncGenerator[str, None]:
     """Forward upstream chunks as SSE and record usage when the stream finishes.
 
@@ -184,17 +301,21 @@ async def _relay_chat_stream(
     the usage write, matching the Mojo bridge pump.
     """
     total_tokens = 0
+    usage: dict[str, int] = {}
     client_gone = False
     stream_failed = False
     content_parts: list[str] = []
 
     def note(chunk: str | None) -> None:
-        nonlocal total_tokens
+        nonlocal total_tokens, usage
         if not chunk:
             return
         found = _extract_total_tokens(chunk)
         if found:
             total_tokens = found
+        parsed = _extract_stream_usage(chunk)
+        if parsed:
+            usage = parsed
         if trace is not None:
             trace.capture_stream_chunk(chunk)
 
@@ -250,6 +371,17 @@ async def _relay_chat_stream(
         if not client_gone:
             record_usage_for(key_id, total_tokens)
             observe_tokens(model, total_tokens)
+            if budget_ctx is not None and total_tokens > 0:
+                record_spend(
+                    budget_ctx,
+                    model,
+                    usage or {"total_tokens": total_tokens},
+                    route=route,
+                    resolved=resolved,
+                    accepted_at=accepted_at,
+                )
+        if lease is not None:
+            lease.release()
         if trace is not None:
             if client_gone:
                 trace.finish_cancelled()
@@ -266,6 +398,26 @@ async def _relay_chat_stream(
         await stream.aclose()
 
 
+def _extract_stream_usage(chunk: str) -> dict[str, int]:
+    if '"usage"' not in chunk:
+        return {}
+    try:
+        payload = json.loads(chunk)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    result: dict[str, int] = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(key)
+        if isinstance(value, (int, float)):
+            result[key] = int(value)
+    return result
+
+
 def _stream_provider(trace: TraceContext) -> str | None:
     for attempt in reversed(trace.attempts):
         if attempt.get("outcome") == "success":
@@ -279,10 +431,31 @@ def _stream_provider(trace: TraceContext) -> str | None:
 
 # --- App ---
 
+_alert_worker_task: asyncio.Task[None] | None = None
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    global _alert_worker_task
+    settings = get_settings()
+    if settings.alert_eval_interval_seconds > 0:
+        _alert_worker_task = asyncio.create_task(_alert_worker_loop())
+    try:
+        yield
+    finally:
+        task = _alert_worker_task
+        _alert_worker_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
 app = FastAPI(
     title="OpenGateway",
     version="0.1.0",
     description="Open-source AI gateway. All features free.",
+    lifespan=_lifespan,
 )
 app.add_middleware(HttpMetricsMiddleware)
 # Outermost, so health, metrics, errors, and streams all carry the id.
@@ -396,6 +569,7 @@ async def chat_completions(
     trace = _trace_for_request(request, virtual_key)
     route: Any = None
     primary_module: str | None = None
+    lease: ConcurrencyLease | None = None
     try:
         payload = await _read_json_object(request)
         trace.take_request(payload)
@@ -432,12 +606,21 @@ async def chat_completions(
             raise resolution_error
         assert resolved is not None
 
-        # Same estimate and per-key RPM check as the Mojo bridge, and before
-        # provider resolution, so a capped (402) or rate-limited (429) key is
-        # refused rather than 503 when the upstream key is unset.
+        # Multi-scope budget checks and concurrency caps run before provider
+        # resolution, so a capped (402/403) or limited (429) key is refused
+        # rather than 503 when the upstream key is unset.
         route, resolved_module = resolve_route(body.model)
         requested_body = body.model_dump()
-        _enforce_cost_cap(virtual_key.max_cost_usd, route, requested_body)
+        budget_ctx = LimitContext.from_auth(virtual_key, body.model)
+        accepted_at = now_iso()
+        evaluation = evaluate_request(
+            budget_ctx,
+            body.model,
+            requested_body,
+            route=route,
+            resolved=resolved,
+        )
+        lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
         _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
 
         targets = resolved.targets
@@ -450,7 +633,8 @@ async def chat_completions(
         capabilities = capabilities_for(body.model, primary_module)
         negotiation = negotiate_request(requested_body, capabilities, policy)
         request_body = negotiation.body
-        response_headers = dict(negotiation.headers())
+        response_headers = dict(evaluation.headers)
+        response_headers.update(negotiation.headers())
         if resolved.entry is not None and resolved.entry.trust == "unreviewed":
             response_headers["x-og-model-trust"] = "unreviewed"
 
@@ -501,6 +685,8 @@ async def chat_completions(
                     error=str(exc.original),
                 )
 
+            relay_lease = lease
+            lease = None
             return StreamingResponse(
                 _relay_chat_stream(
                     stream,
@@ -513,6 +699,10 @@ async def chat_completions(
                     trace=trace,
                     route=route,
                     primary_module=primary_module,
+                    budget_ctx=budget_ctx,
+                    accepted_at=accepted_at,
+                    resolved=resolved,
+                    lease=relay_lease,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -553,6 +743,15 @@ async def chat_completions(
         usage = envelope.get("usage") or {}
         total_tokens = int(usage.get("total_tokens") or 0)
         record_usage_for(virtual_key.key_id, total_tokens)
+        record_spend(
+            budget_ctx,
+            body.model,
+            usage if isinstance(usage, dict) else {},
+            route=route,
+            resolved=resolved,
+            used_module=used_module,
+            accepted_at=accepted_at,
+        )
         observe_tokens(body.model, total_tokens)
         failure = check_response_structured_output(structured_output, envelope)
         if failure is not None:
@@ -570,6 +769,10 @@ async def chat_completions(
         trace.finish_error(exc, route=route, primary_provider=provider_name(primary_module))
         trace.submit()
         raise
+    finally:
+        if lease is not None:
+            lease.release()
+            lease = None
 
 
 class TraceRecordingToggle(BaseModel):
@@ -743,6 +946,367 @@ async def list_workload_identities(
     except Exception as exc:
         raise _management_error(exc) from exc
     return {"principals": principals}
+
+
+@app.get("/v1/limits")
+async def get_limits(
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, Any]:
+    """Every budget and rate limit reaching the calling key."""
+    return limits_for_key(LimitContext.from_auth(virtual_key))
+
+
+# ── Budgets and spend (minimal control endpoints, ADR-008 / #135) ──────────
+
+
+@app.get("/admin/v1/budgets")
+async def admin_list_budgets(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    budgets = [budget.to_admin_dict() for budget in list_budgets()]
+    return {"budgets": budgets, "count": len(budgets)}
+
+
+@app.get("/admin/v1/budgets/{budget_id}")
+async def admin_get_budget(
+    budget_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    budget = get_budget(budget_id)
+    if budget is None:
+        raise GatewayError("budget not found", code="not_found")
+    return {"budget": budget.to_admin_dict()}
+
+
+@app.post("/admin/v1/budgets")
+async def admin_create_budget(
+    body: BudgetCreateRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    budget = create_budget(
+        scope=body.scope,
+        target=body.target if body.target is not None else body.scope_id,
+        limit_usd=body.limit_usd,
+        window=body.window,
+        on_limit=body.mode or body.on_limit,
+        unknown_price=body.unknown_price,
+        thresholds=body.thresholds,
+        workspace_id=body.workspace_id,
+        org_id=body.org_id,
+        budget_id=body.id,
+        metadata=body.metadata,
+    )
+    return JSONResponse(status_code=201, content={"budget": budget.to_admin_dict()})
+
+
+@app.patch("/admin/v1/budgets/{budget_id}")
+async def admin_update_budget(
+    budget_id: str,
+    body: BudgetUpdateRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    budget = update_budget(
+        budget_id,
+        limit_usd=body.limit_usd,
+        on_limit=body.mode or body.on_limit,
+        unknown_price=body.unknown_price,
+        thresholds=body.thresholds,
+        window=body.window,
+        target=body.target,
+        workspace_id=body.workspace_id,
+        org_id=body.org_id,
+    )
+    return {"budget": budget.to_admin_dict()}
+
+
+@app.delete("/admin/v1/budgets/{budget_id}")
+async def admin_delete_budget(
+    budget_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    deleted = delete_budget(budget_id)
+    if not deleted:
+        raise GatewayError("budget not found", code="not_found")
+    return {"id": budget_id, "deleted": True}
+
+
+@app.get("/admin/v1/spend")
+async def admin_spend_report(
+    key_id: str | None = None,
+    person_id: str | None = None,
+    model: str | None = None,
+    workspace_id: str | None = None,
+    org_id: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 200,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    return spend_report(
+        key_id=key_id,
+        person_id=person_id,
+        model=model,
+        workspace_id=workspace_id,
+        org_id=org_id,
+        since=since,
+        until=until,
+        limit=limit,
+    )
+
+
+@app.post("/admin/v1/spend/reprice")
+async def admin_reprice_spend(
+    body: RepriceRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    updated = reprice_unknown_spend(body.model, body.input_price_per_1k, body.output_price_per_1k)
+    return {"model": body.model, "updated": updated}
+
+
+# ── Alerts inbox, channels and delivery (ADR-008 / #136) ────────────────────
+
+
+def _alert_listing(
+    virtual_key: VirtualKey,
+    *,
+    unread_only: bool,
+    limit: int,
+) -> dict[str, Any]:
+    actor = Actor.from_auth(virtual_key)
+    alerts = list_visible_alerts(actor, only_unread=unread_only, limit=limit)
+    return {"alerts": alerts, "count": len(alerts), "unread_count": unread_count(actor)}
+
+
+@app.get("/v1/alerts")
+async def list_alerts_endpoint(
+    unread_only: bool = False,
+    unread: bool | None = None,
+    limit: int = 100,
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, Any]:
+    return _alert_listing(
+        virtual_key,
+        unread_only=bool(unread_only or unread),
+        limit=limit,
+    )
+
+
+@app.get("/v1/alerts/unread-count")
+async def unread_count_endpoint(
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, int]:
+    return {"unread_count": unread_count(Actor.from_auth(virtual_key))}
+
+
+@app.post("/v1/alerts/{alert_id}/read")
+async def mark_alert_read_endpoint(
+    alert_id: str,
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, Any]:
+    alert = mark_alert_read(alert_id, Actor.from_auth(virtual_key))
+    return {"alert": alert}
+
+
+@app.post("/v1/alerts/read-all")
+async def mark_all_alerts_read_endpoint(
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, Any]:
+    marked = mark_all_alerts_read(Actor.from_auth(virtual_key))
+    return {"marked": marked}
+
+
+@app.get("/admin/v1/alerts")
+async def admin_list_alerts_endpoint(
+    unread_only: bool = False,
+    unread: bool | None = None,
+    limit: int = 100,
+    admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    return _alert_listing(
+        admin,
+        unread_only=bool(unread_only or unread),
+        limit=limit,
+    )
+
+
+@app.get("/admin/v1/alerts/unread-count")
+async def admin_unread_count_endpoint(
+    admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, int]:
+    return {"unread_count": unread_count(Actor.from_auth(admin))}
+
+
+@app.post("/admin/v1/alerts/{alert_id}/read")
+async def admin_mark_alert_read_endpoint(
+    alert_id: str,
+    admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    alert = mark_alert_read(alert_id, Actor.from_auth(admin))
+    return {"alert": alert}
+
+
+@app.post("/admin/v1/alerts/read-all")
+async def admin_mark_all_alerts_read_endpoint(
+    admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    marked = mark_all_alerts_read(Actor.from_auth(admin))
+    return {"marked": marked}
+
+
+@app.post("/admin/v1/alerts/evaluate")
+async def admin_evaluate_alerts(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    created = evaluate_alerts()
+    processed = process_due_deliveries()
+    return {"created": created, "created_count": len(created), "processed": len(processed)}
+
+
+@app.get("/admin/v1/alert-channels")
+async def admin_list_alert_channels(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    channels = list_channels()
+    return {"channels": channels, "count": len(channels)}
+
+
+@app.get("/admin/v1/alert-channels/{channel_id}")
+async def admin_get_alert_channel(
+    channel_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    summary = get_channel_summary(channel_id)
+    if summary is None:
+        raise GatewayError("alert channel not found", code="not_found")
+    return {"channel": summary}
+
+
+@app.post("/admin/v1/alert-channels")
+async def admin_create_alert_channel(
+    body: AlertChannelCreateRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    config = dict(body.config or {})
+    email = body.to if body.to is not None else body.email
+    if email is not None:
+        config["to"] = email
+    webhook = body.webhook_url if body.webhook_url is not None else body.url
+    if webhook is not None:
+        config["webhook_url"] = webhook
+    if body.channel is not None:
+        config["channel"] = body.channel
+    summary = create_channel(
+        name=body.name,
+        kind=body.kind,
+        config=config,
+        recipient_role=body.recipient_role,
+        workspace_id=body.workspace_id,
+        org_id=body.org_id,
+        channel_id=body.id,
+    )
+    return JSONResponse(status_code=201, content={"channel": summary})
+
+
+@app.patch("/admin/v1/alert-channels/{channel_id}")
+async def admin_update_alert_channel(
+    channel_id: str,
+    body: AlertChannelUpdateRequest,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    summary = update_channel(
+        channel_id,
+        name=body.name,
+        config=body.config,
+        recipient_role=body.recipient_role,
+        workspace_id=body.workspace_id,
+        org_id=body.org_id,
+    )
+    return {"channel": summary}
+
+
+@app.delete("/admin/v1/alert-channels/{channel_id}")
+async def admin_delete_alert_channel(
+    channel_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    deleted = delete_channel(channel_id)
+    if not deleted:
+        raise GatewayError("alert channel not found", code="not_found")
+    return {"id": channel_id, "deleted": True}
+
+
+@app.post("/admin/v1/alert-channels/{channel_id}/test")
+async def admin_test_alert_channel(
+    channel_id: str,
+    admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    return test_send(admin.key_id, channel_id=channel_id)
+
+
+@app.post("/admin/v1/alert-channels/test-send")
+@app.post("/admin/v1/alerts/test-send")
+async def admin_test_send(
+    body: AlertTestSendRequest,
+    admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    channel_id = body.channel_id
+    if (
+        channel_id is None
+        and body.channel
+        and (body.kind is None or body.channel.startswith(("ch_", "env:")))
+    ):
+        channel_id = body.channel
+    return test_send(
+        admin.key_id,
+        kind=body.kind,
+        to=body.to or body.email or body.recipient,
+        webhook_url=body.webhook_url or body.url,
+        channel_id=channel_id,
+    )
+
+
+@app.get("/admin/v1/alert-deliveries")
+async def admin_list_deliveries(
+    alert_id: str | None = None,
+    status: str | None = None,
+    limit: int = 100,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    deliveries = list_deliveries(alert_id=alert_id, status=status, limit=limit)
+    return {"deliveries": deliveries, "count": len(deliveries)}
+
+
+@app.post("/admin/v1/alert-deliveries/process")
+async def admin_process_deliveries(
+    force: bool = False,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    processed = process_due_deliveries(force=force)
+    return {"processed": processed, "count": len(processed)}
+
+
+@app.post("/admin/v1/alert-deliveries/{delivery_id}/retry")
+async def admin_retry_delivery(
+    delivery_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    delivery = attempt_delivery(delivery_id)
+    return {"delivery": delivery}
+
+
+async def _alert_worker_loop() -> None:
+    while True:
+        settings = get_settings()
+        interval = max(0.05, float(settings.alert_eval_interval_seconds))
+        await asyncio.sleep(interval)
+        try:
+            from opengateway.alerts import worker_tick
+
+            await asyncio.to_thread(worker_tick)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("alert worker tick failed", exc_info=True)
 
 
 def _upstream_error() -> GatewayError:

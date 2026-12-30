@@ -11,6 +11,13 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from opengateway.budgets import (
+    LimitContext,
+    acquire_concurrency,
+    evaluate_request,
+    now_iso,
+    record_spend,
+)
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
     ResolvedModel,
@@ -134,63 +141,87 @@ def chat_completion_with_headers(
     assert resolved is not None
 
     route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
-    _enforce_cost_cap(auth.max_cost_usd, route, body)
-    _enforce_rate_limit(auth.key_id, auth.rpm_limit)
-
-    targets = resolved.targets
-    primary_module = targets[0].module
-    fallback_module = targets[1].module if len(targets) > 1 else None
-    capabilities = capabilities_for(str(body["model"]), primary_module)
-    negotiation = negotiate_request(body, capabilities, policy)
-    effective_body = negotiation.body
-
-    attempts = _trace.attempts if _trace is not None else None
-    result, used_module = _run_with_fallback(
-        effective_body,
-        primary_module=primary_module,
-        fallback_module=fallback_module,
-        providers=targets,
-        attempts=attempts,
+    model_name = str(body["model"])
+    budget_ctx = LimitContext.from_auth(auth, model_name)
+    accepted_at = now_iso()
+    evaluation = evaluate_request(
+        budget_ctx,
+        model_name,
+        body,
+        route=route,
+        resolved=resolved,
     )
-    if used_module != primary_module:
-        logger.info(
-            "chat served by fallback provider",
-            extra={"model": effective_body["model"], "fallback": used_module},
-        )
-    usage = result.get("usage") or {}
-    total_tokens = int(usage.get("total_tokens", 0) or 0)
-    record_usage_for(auth.key_id, total_tokens)
-    observe_bridge_tokens(str(effective_body["model"]), total_tokens)
+    lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
+    try:
+        _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
-    structured_output = structured_output_requirement(effective_body)
-    failure = check_response_structured_output(structured_output, result)
-    if failure is not None:
-        error = structured_output_error(failure)
+        targets = resolved.targets
+        primary_module = targets[0].module
+        fallback_module = targets[1].module if len(targets) > 1 else None
+        capabilities = capabilities_for(model_name, primary_module)
+        negotiation = negotiate_request(body, capabilities, policy)
+        effective_body = negotiation.body
+
+        attempts = _trace.attempts if _trace is not None else None
+        result, used_module = _run_with_fallback(
+            effective_body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+            providers=targets,
+            attempts=attempts,
+        )
+        if used_module != primary_module:
+            logger.info(
+                "chat served by fallback provider",
+                extra={"model": effective_body["model"], "fallback": used_module},
+            )
+        usage = result.get("usage") or {}
+        total_tokens = int(usage.get("total_tokens", 0) or 0)
+        record_usage_for(auth.key_id, total_tokens)
+        record_spend(
+            budget_ctx,
+            model_name,
+            usage if isinstance(usage, dict) else {},
+            route=route,
+            resolved=resolved,
+            used_module=used_module,
+            accepted_at=accepted_at,
+        )
+        observe_bridge_tokens(str(effective_body["model"]), total_tokens)
+
+        structured_output = structured_output_requirement(effective_body)
+        failure = check_response_structured_output(structured_output, result)
+        if failure is not None:
+            error = structured_output_error(failure)
+            if _trace is not None:
+                _trace.finish_error(
+                    error,
+                    route=route,
+                    provider=provider_name(used_module),
+                    primary_provider=provider_name(primary_module),
+                    usage=usage if isinstance(usage, dict) else None,
+                )
+                _trace.submit()
+            raise error
+
         if _trace is not None:
-            _trace.finish_error(
-                error,
+            _trace.finish_success(
+                result=result,
                 route=route,
                 provider=provider_name(used_module),
                 primary_provider=provider_name(primary_module),
                 usage=usage if isinstance(usage, dict) else None,
             )
             _trace.submit()
-        raise error
 
-    if _trace is not None:
-        _trace.finish_success(
-            result=result,
-            route=route,
-            provider=provider_name(used_module),
-            primary_provider=provider_name(primary_module),
-            usage=usage if isinstance(usage, dict) else None,
-        )
-        _trace.submit()
-
-    response_headers = dict(negotiation.headers())
-    response_headers.update(trust_headers_for_model(body["model"]))
-    headers = [[name, value] for name, value in response_headers.items()]
-    return result, headers
+        response_headers = dict(evaluation.headers)
+        response_headers.update(negotiation.headers())
+        response_headers.update(trust_headers_for_model(body["model"]))
+        headers = [[name, value] for name, value in response_headers.items()]
+        return result, headers
+    finally:
+        if lease is not None:
+            lease.release()
 
 
 def _run_with_fallback(

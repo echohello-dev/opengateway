@@ -51,6 +51,30 @@ _GATEWAY_ENV_VARS = (
     "TRACE_RETENTION_BYTES",
     "TRACE_RETENTION_MAX_COUNT",
     "TRACE_SWEEP_INTERVAL_SECONDS",
+    "BUDGET_STORE",
+    "BUDGET_DB_PATH",
+    "BUDGET_KEY_CONCURRENCY",
+    "BUDGET_SCOPE_CONCURRENCY",
+    "ALERT_THRESHOLDS",
+    "BUDGET_ALERT_THRESHOLDS",
+    "ALERT_EVAL_INTERVAL_SECONDS",
+    "ALERT_RETENTION_DAYS",
+    "ALERT_READ_AFTER_DAYS",
+    "ALERT_DELIVERY_MAX_ATTEMPTS",
+    "ALERT_DELIVERY_WINDOW_HOURS",
+    "ALERT_DELIVERY_BACKOFF_SECONDS",
+    "ALERT_MAX_CONNECTIONS",
+    "ALERT_TEST_SEND_COOLDOWN_SECONDS",
+    "SMTP_HOST",
+    "SMTP_PORT",
+    "SMTP_USERNAME",
+    "SMTP_PASSWORD",
+    "SMTP_USE_TLS",
+    "SMTP_FROM",
+    "ALERT_EMAIL_TO",
+    "SLACK_WEBHOOK_URL",
+    "SLACK_BOT_TOKEN",
+    "SLACK_CHANNEL",
 )
 
 
@@ -59,16 +83,24 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     monkeypatch.chdir(tmp_path)
     for var in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    from opengateway.alerts import reset_delivery_state
+    from opengateway.budgets import reset_concurrency_state, reset_store_cache
     from opengateway.traces import reset_observability_state, reset_trace_store_cache
 
     reset_trace_store_cache()
     reset_observability_state()
+    reset_store_cache()
+    reset_concurrency_state()
+    reset_delivery_state()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
     yield
     reset_trace_store_cache()
     reset_observability_state()
+    reset_store_cache()
+    reset_concurrency_state()
+    reset_delivery_state()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()

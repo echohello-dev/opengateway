@@ -131,6 +131,83 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("WORKLOAD_IDENTITIES_JSON", "workload_identities"),
     )
 
+    # Budgets, limits and alerts (ADR-008, issues #135/#136).
+    # Storage follows the trace-store convention: embedded SQLite when
+    # DATABASE_URL is unset, shared Postgres when it is set (or forced).
+    budget_store: str = Field(
+        default="auto",
+        validation_alias=AliasChoices("BUDGET_STORE", "budget_store"),
+    )
+    budget_db_path: str = Field(
+        default=".opengateway/budgets.sqlite3",
+        validation_alias=AliasChoices("BUDGET_DB_PATH", "budget_db_path"),
+    )
+    budget_key_concurrency: int = Field(
+        default=32,
+        validation_alias=AliasChoices("BUDGET_KEY_CONCURRENCY", "budget_key_concurrency"),
+    )
+    budget_scope_concurrency: int = Field(
+        default=256,
+        validation_alias=AliasChoices("BUDGET_SCOPE_CONCURRENCY", "budget_scope_concurrency"),
+    )
+    alert_thresholds: list[float] = Field(
+        default_factory=lambda: [50.0, 80.0, 100.0],
+        validation_alias=AliasChoices(
+            "ALERT_THRESHOLDS", "BUDGET_ALERT_THRESHOLDS", "alert_thresholds"
+        ),
+    )
+    alert_eval_interval_seconds: float = Field(
+        default=15.0,
+        validation_alias=AliasChoices("ALERT_EVAL_INTERVAL_SECONDS", "alert_eval_interval_seconds"),
+    )
+    alert_retention_days: float = Field(
+        default=180.0,
+        validation_alias=AliasChoices("ALERT_RETENTION_DAYS", "alert_retention_days"),
+    )
+    alert_read_after_days: float = Field(
+        default=30.0,
+        validation_alias=AliasChoices("ALERT_READ_AFTER_DAYS", "alert_read_after_days"),
+    )
+    alert_delivery_max_attempts: int = Field(
+        default=10,
+        validation_alias=AliasChoices("ALERT_DELIVERY_MAX_ATTEMPTS", "alert_delivery_max_attempts"),
+    )
+    alert_delivery_window_hours: float = Field(
+        default=24.0,
+        validation_alias=AliasChoices("ALERT_DELIVERY_WINDOW_HOURS", "alert_delivery_window_hours"),
+    )
+    alert_delivery_backoff_seconds: float = Field(
+        default=1.0,
+        validation_alias=AliasChoices(
+            "ALERT_DELIVERY_BACKOFF_SECONDS", "alert_delivery_backoff_seconds"
+        ),
+    )
+    alert_max_connections: int = Field(
+        default=4,
+        validation_alias=AliasChoices("ALERT_MAX_CONNECTIONS", "alert_max_connections"),
+    )
+    alert_test_send_cooldown_seconds: float = Field(
+        default=30.0,
+        validation_alias=AliasChoices(
+            "ALERT_TEST_SEND_COOLDOWN_SECONDS", "alert_test_send_cooldown_seconds"
+        ),
+    )
+    # SMTP transport configuration (recipients come from channels or ALERT_EMAIL_TO).
+    smtp_host: str | None = Field(default=None)
+    smtp_port: int = Field(default=587)
+    smtp_username: str | None = Field(default=None)
+    smtp_password: str | None = Field(default=None)
+    smtp_use_tls: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("SMTP_USE_TLS", "SMTP_TLS", "smtp_use_tls"),
+    )
+    smtp_from: str = Field(default="opengateway@localhost")
+    alert_email_to: str | None = Field(default=None)
+    # Slack incoming webhook and optional Slack app token.
+    slack_webhook_url: str | None = Field(default=None)
+    slack_bot_token: str | None = Field(default=None)
+    slack_channel: str | None = Field(default=None)
+
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
@@ -166,6 +243,23 @@ class Settings(BaseSettings):
     def _parse_providers(cls, value: object) -> object:
         """Accept ``PROVIDERS_JSON`` as a JSON string or an already-parsed list."""
         return _parse_json_array(value, "PROVIDERS_JSON")
+
+    @field_validator("alert_thresholds", mode="before")
+    @classmethod
+    def _parse_alert_thresholds(cls, value: object) -> object:
+        """Accept JSON, CSV text or an already-parsed list of percentages."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return [50.0, 80.0, 100.0]
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = [part.strip() for part in stripped.split(",") if part.strip()]
+            if not isinstance(parsed, list):
+                raise ValueError("ALERT_THRESHOLDS must be a JSON array or comma-separated list")
+            return parsed
+        return value
 
     @field_validator("provider_key_pools", mode="before")
     @classmethod

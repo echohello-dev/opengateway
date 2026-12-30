@@ -59,6 +59,7 @@ from opengateway.mojo_bridge.chat import (
 )
 from opengateway.mojo_bridge.models import (
     handle_get_model,
+    handle_limits,
     handle_list_models,
     handle_models_request,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "handle_chat_stream",
     "handle_list_models",
     "handle_get_model",
+    "handle_limits",
     "handle_models_request",
     "health_check",
     "authenticate_authorization",

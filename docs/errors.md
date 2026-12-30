@@ -26,6 +26,8 @@ Both servers return the OpenAI Chat Completions shape on
 
 `message` and `type` are unchanged from earlier releases, except where a
 status changed (see [Changes from earlier releases](#changes-from-earlier-releases)).
+Budget refusals may also include an `error.limit` object; see
+[docs/budgets.md](budgets.md#refusal-contract).
 `code` is new. `param` is `null` except on `unsupported` (strict fidelity),
 where it names the unsupported field, and `structured_output_failed`,
 where it is `response_format`.
@@ -57,11 +59,11 @@ dialects.
 | `invalid_request` | 400 | no | `invalid_request_error` | `model` or `messages` is missing, empty or the wrong shape. |
 | `invalid_json` | 400 | no | `invalid_request_error` | The body is empty, is not JSON, or is not a JSON object. |
 | `invalid_api_key` | 401 | no | `authentication_error` | The bearer token is missing, malformed, unknown or revoked. |
-| `budget_exceeded` | 402 | no | `insufficient_quota` | The key's token budget is spent, or the request's estimated cost is over `max_cost_usd`. |
+| `budget_exceeded` | 402 | no | `insufficient_quota` | The key's token budget is spent, a multi-scope budget is exhausted, or its worst-case request cost exceeds the remaining key/person budget. Carries `error.limit` (`scope`, `window`, `resets_at`, plus `limit_usd`/`spent_usd` only for visible key/person budgets). |
 | `permission_denied` | 403 | no | `permission_error` | The model is outside the key's allow-list. |
 | `key_disabled` | 403 | no | `permission_error` | *Reserved.* The key is disabled or suspended. |
 | `key_expired` | 403 | no | `permission_error` | *Reserved.* The key has expired. |
-| `price_unavailable` | 403 | no | `permission_error` | *Reserved.* A cost-governed key asked for a model with no known price. |
+| `price_unavailable` | 403 | no | `permission_error` | A refusing budget applies to a model with no known price. Carries `x-should-retry: false`. |
 | `model_not_found` | 404 | no | `invalid_request_error` | No route or provider serves the model. |
 | `not_found` | 404 | no | `invalid_request_error` | No such endpoint. |
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |

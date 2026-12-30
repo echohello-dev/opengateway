@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS virtual_keys (
     name          TEXT NOT NULL DEFAULT '',
     team_id       TEXT,
     org_id        TEXT,
+    workspace_id  TEXT,
+    user_id       TEXT,
+    groups        JSONB,
+    role          TEXT,
     is_admin      BOOLEAN NOT NULL DEFAULT FALSE,
     models        JSONB,
     max_budget    DOUBLE PRECISION,
@@ -49,10 +53,15 @@ CREATE TABLE IF NOT EXISTS virtual_keys (
 # up the new column without an out-of-band migration step.
 _SCHEMA_MIGRATIONS = [
     "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS max_cost_usd DOUBLE PRECISION;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS workspace_id TEXT;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS user_id TEXT;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS groups JSONB;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS role TEXT;",
 ]
 
 _LOOKUP_SQL = """
-SELECT key_id, name, is_admin, models, max_budget, budget_used,
+SELECT key_id, name, team_id, org_id, workspace_id, user_id, groups, role,
+       is_admin, models, max_budget, budget_used,
        max_cost_usd, tpm_limit, rpm_limit
 FROM virtual_keys
 WHERE key_hash = $1 AND revoked_at IS NULL;
@@ -83,6 +92,12 @@ class VirtualKeyRecord:
     max_cost_usd: float | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    team_id: str | None = None
+    org_id: str | None = None
+    workspace_id: str | None = None
+    user_id: str | None = None
+    groups: list[str] | None = None
+    role: str | None = None
 
 
 class VirtualKeyStore(Protocol):
@@ -132,6 +147,12 @@ class PostgresVirtualKeyStore:
             max_cost_usd=row["max_cost_usd"],
             tpm_limit=row["tpm_limit"],
             rpm_limit=row["rpm_limit"],
+            team_id=row["team_id"],
+            org_id=row["org_id"],
+            workspace_id=row["workspace_id"],
+            user_id=row["user_id"],
+            groups=list(row["groups"]) if row["groups"] is not None else None,
+            role=row["role"],
         )
 
     async def ensure_schema(self) -> None:

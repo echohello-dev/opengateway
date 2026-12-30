@@ -37,6 +37,29 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `TRACE_RETENTION_BYTES` | `536870912` | Trace retention max total payload bytes (512 MiB). |
 | `TRACE_RETENTION_MAX_COUNT` | _(unset)_ | Optional trace retention max record count. |
 | `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
+| `BUDGET_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
+| `BUDGET_DB_PATH` | `.opengateway/budgets.sqlite3` | Embedded SQLite budget/spend/alert database path. |
+| `BUDGET_KEY_CONCURRENCY` | `32` | Concurrent request cap per key while a budget applies. |
+| `BUDGET_SCOPE_CONCURRENCY` | `256` | Concurrent request cap per other applicable budget scope. |
+| `ALERT_THRESHOLDS` | `50,80,100` | Default spend threshold percentages for budgets without explicit thresholds. |
+| `ALERT_EVAL_INTERVAL_SECONDS` | `15` | Periodic alert evaluation and retry tick interval (`0` disables). |
+| `ALERT_RETENTION_DAYS` | `180` | Alerts older than this are deleted. |
+| `ALERT_READ_AFTER_DAYS` | `30` | Alerts older than this are treated as read. |
+| `ALERT_DELIVERY_MAX_ATTEMPTS` | `10` | Maximum delivery attempts per alert recipient. |
+| `ALERT_DELIVERY_WINDOW_HOURS` | `24` | Delivery retry window. |
+| `ALERT_DELIVERY_BACKOFF_SECONDS` | `1` | Exponential backoff base (capped at 3600s). |
+| `ALERT_MAX_CONNECTIONS` | `4` | Cap on concurrent alert delivery connections. |
+| `ALERT_TEST_SEND_COOLDOWN_SECONDS` | `30` | Per-actor/channel test-send rate limit. |
+| `SMTP_HOST` | _(unset)_ | SMTP host for alert email delivery. |
+| `SMTP_PORT` | `587` | SMTP port. |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | _(unset)_ | Optional SMTP auth (password never returned). |
+| `SMTP_USE_TLS` | `true` | STARTTLS when supported. |
+| `SMTP_FROM` | `opengateway@localhost` | Alert email sender. |
+| `ALERT_EMAIL_TO` | _(unset)_ | Comma-separated default alert email recipients. |
+| `SLACK_WEBHOOK_URL` | _(unset)_ | Default Slack incoming webhook (never returned by API). |
+| `SLACK_BOT_TOKEN` / `SLACK_CHANNEL` | _(unset)_ | Optional Slack app token and channel. |
+
+Multi-scope budgets, UTC windows, `/v1/limits`, budget headers, alert inbox, delivery channels and overrun guidance are documented in [docs/budgets.md](budgets.md) and [docs/alerts.md](alerts.md).
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
@@ -54,10 +77,11 @@ Every failure has one JSON object with a stable `error.code`. The body is never 
 |---|---|---|
 | 400 | `invalid_json`, `invalid_request` | The body is not a JSON object, or `model` / `messages` is missing or empty. |
 | 401 | `invalid_api_key` | The bearer token is missing or invalid. Auth is checked before the body. |
-| 402 | `budget_exceeded` | Token budget spent, or the USD cost cap would be exceeded. Carries `x-should-retry: false`. |
+| 402 | `budget_exceeded` | Token/key budget spent, or a multi-scope budget/precheck would be exceeded. Carries `x-should-retry: false` and `error.limit`. |
 | 403 | `permission_denied` | The model is outside the key's allow-list. |
+| 403 | `price_unavailable` | A refusing budget applies to a model with no known price (`x-should-retry: false`). |
 | 404 | `model_not_found` | No route or provider serves the model. |
-| 429 | `rate_limited` | Per-key RPM. Carries `retry-after` and `retry-after-ms`. |
+| 429 | `rate_limited` | Per-key RPM or budget concurrency cap. Carries `retry-after` and `retry-after-ms`; concurrency refusals carry scope metadata. |
 | 422 | `unsupported` | Strict fidelity refused a field the route cannot honour, or a non-degradable field (streaming/images/files/context) was unsupported. `error.param` names the field. |
 | 502 | `upstream_error` | The provider call failed. |
 | 502 | `structured_output_failed` | A requested `response_format` was not valid JSON or failed schema enforcement. Carries `x-og-structured-output: failed`. |

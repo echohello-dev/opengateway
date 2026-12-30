@@ -269,6 +269,20 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
             return _internal_error_response()
 
     def _serve(self, req: Request) raises -> Response:
+        if req.url == "/v1/limits" or req.url.startswith("/v1/limits?"):
+            var limits_bridge = _import_bridge()
+            var limits_envelope = limits_bridge.handle_limits(
+                req.headers.get("authorization")
+            )
+            var limits_status = Int(py=limits_envelope["status"])
+            var limits_body = String(py=limits_envelope["body"])
+            if limits_status == 200:
+                var limits_ok = _ok_json_from_string(limits_body)
+                _apply_headers(limits_ok, limits_envelope)
+                return limits_ok^
+            var limits_err = _build_error(limits_status, limits_body)
+            _apply_headers(limits_err, limits_envelope)
+            return limits_err^
         if req.url == "/v1/models" or req.url.startswith("/v1/models/") or req.url.startswith("/v1/models?"):
             var bridge = _import_bridge()
             var envelope = bridge.handle_models_request(

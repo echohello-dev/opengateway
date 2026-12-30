@@ -31,6 +31,9 @@ class VirtualKey:
     rpm_limit: int | None
     metadata: dict[str, Any]
     workspace_id: str | None = None
+    user_id: str | None = None
+    groups: list[str] | None = None
+    role: str | None = None
 
     def has_model_access(self, model: str) -> bool:
         if self.models is None:
@@ -107,8 +110,9 @@ class AuthService:
         return VirtualKey(
             key_hash=key_hash,
             key_id=result.key_id,
-            team_id=None,
-            org_id=None,
+            team_id=result.team_id,
+            org_id=result.org_id,
+            workspace_id=result.workspace_id,
             name=result.name,
             is_admin=result.is_admin,
             models=models,
@@ -118,4 +122,7 @@ class AuthService:
             tpm_limit=result.tpm_limit,
             rpm_limit=result.rpm_limit,
             metadata={},
+            user_id=result.user_id,
+            groups=list(result.groups) if result.groups is not None else None,
+            role=result.role,
         )

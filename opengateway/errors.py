@@ -351,6 +351,7 @@ class GatewayError(Exception):
         retry_after_s: float | None = None,
         param: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        limit: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -359,6 +360,7 @@ class GatewayError(Exception):
         self.retry_after_s = retry_after_s
         self.param = param
         self.extra_headers = extra_headers or {}
+        self.limit = limit
 
     @property
     def spec(self) -> ErrorSpec:
@@ -383,6 +385,10 @@ class PermissionDeniedError(GatewayError, PermissionError):
 
 class BudgetExceededError(GatewayError, PermissionError):
     code = "budget_exceeded"
+
+
+class PriceUnavailableError(GatewayError, PermissionError):
+    code = "price_unavailable"
 
 
 class RateLimitedError(GatewayError, PermissionError):
@@ -543,16 +549,25 @@ def retry_headers(error: GatewayError) -> dict[str, str]:
 # ── Dialect-native envelopes ────────────────────────────────────────────────
 
 
+def _attach_limit(payload: dict[str, Any], error: GatewayError) -> dict[str, Any]:
+    if error.limit is not None:
+        payload["limit"] = error.limit
+    return payload
+
+
 def openai_error_body(error: GatewayError) -> dict[str, Any]:
     """OpenAI shape: ``{"error": {"message", "type", "param", "code"}}``."""
     spec = error.spec
     return {
-        "error": {
-            "message": error.message,
-            "type": spec.openai_type,
-            "param": error.param,
-            "code": spec.code,
-        }
+        "error": _attach_limit(
+            {
+                "message": error.message,
+                "type": spec.openai_type,
+                "param": error.param,
+                "code": spec.code,
+            },
+            error,
+        )
     }
 
 
@@ -561,7 +576,10 @@ def anthropic_error_body(error: GatewayError, request_id: str | None = None) -> 
     spec = error.spec
     body: dict[str, Any] = {
         "type": "error",
-        "error": {"type": spec.anthropic_type, "message": error.message, "code": spec.code},
+        "error": _attach_limit(
+            {"type": spec.anthropic_type, "message": error.message, "code": spec.code},
+            error,
+        ),
     }
     if request_id:
         body["request_id"] = request_id
@@ -575,20 +593,20 @@ def gemini_error_body(error: GatewayError) -> dict[str, Any]:
     stable code rides in a ``google.rpc.ErrorInfo`` detail as ``reason``.
     """
     spec = error.spec
-    return {
-        "error": {
-            "code": spec.status,
-            "message": error.message,
-            "status": spec.gemini_status,
-            "details": [
-                {
-                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                    "reason": spec.code,
-                    "domain": "opengateway",
-                }
-            ],
-        }
+    payload: dict[str, Any] = {
+        "code": spec.status,
+        "message": error.message,
+        "status": spec.gemini_status,
+        "details": [
+            {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": spec.code,
+                "domain": "opengateway",
+            }
+        ],
     }
+    _attach_limit(payload, error)
+    return {"error": payload}
 
 
 def error_body(

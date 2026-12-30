@@ -24,6 +24,14 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
+from opengateway.budgets import (
+    ConcurrencyLease,
+    LimitContext,
+    acquire_concurrency,
+    evaluate_request,
+    now_iso,
+    record_spend,
+)
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
     ProviderTarget,
@@ -50,7 +58,6 @@ from opengateway.fidelity import (
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
-    _enforce_cost_cap,
     _enforce_model_access,
     _enforce_rate_limit,
     _load_provider_class,
@@ -86,17 +93,31 @@ def _extract_total_tokens(chunk: str) -> int:
     set). Parse failures are treated as no-usage — the frame must
     flow to the client regardless.
     """
+    usage = _extract_usage(chunk)
+    return int(usage.get("total_tokens", 0)) if usage else 0
+
+
+def _extract_usage(chunk: str) -> dict[str, int]:
+    """Return a parsed usage object from a raw SSE chunk, or ``{}``."""
     if '"usage"' not in chunk:
-        return 0
+        return {}
     import json
 
     try:
-        usage = json.loads(chunk).get("usage")
+        payload = json.loads(chunk)
     except json.JSONDecodeError:
-        return 0
-    if not usage:
-        return 0
-    return int(usage.get("total_tokens", 0))
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    result: dict[str, int] = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(key)
+        if isinstance(value, (int, float)):
+            result[key] = int(value)
+    return result
 
 
 class StreamHandle:
@@ -119,6 +140,10 @@ class StreamHandle:
         trace: TraceContext | None = None,
         route: Any = None,
         providers: Sequence[ProviderTarget] | None = None,
+        budget_ctx: LimitContext | None = None,
+        accepted_at: str | None = None,
+        resolved: Any = None,
+        lease: ConcurrencyLease | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
@@ -127,6 +152,10 @@ class StreamHandle:
         self._key_id = key_id
         self._trace = trace
         self._route = route
+        self._budget_ctx = budget_ctx
+        self._accepted_at = accepted_at
+        self._resolved = resolved
+        self._lease = lease
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
 
@@ -181,6 +210,7 @@ class StreamHandle:
 
     async def _run(self) -> None:
         total_tokens = 0
+        usage: dict[str, int] = {}
         stream_failed = False
         content_parts: list[str] = []
         requirement = structured_output_requirement(self._body)
@@ -194,7 +224,10 @@ class StreamHandle:
                 providers=self._providers,
                 attempts=attempts,
             ):
-                total_tokens = _extract_total_tokens(chunk) or total_tokens
+                parsed_usage = _extract_usage(chunk)
+                if parsed_usage:
+                    usage = parsed_usage
+                    total_tokens = int(parsed_usage.get("total_tokens", 0))
                 if self._trace is not None:
                     self._trace.capture_stream_chunk(chunk)
                 piece = extract_stream_delta_content(chunk)
@@ -262,6 +295,18 @@ class StreamHandle:
                 model = self._body.get("model")
                 if isinstance(model, str):
                     observe_bridge_tokens(model, total_tokens)
+                    if self._budget_ctx is not None and total_tokens > 0:
+                        record_spend(
+                            self._budget_ctx,
+                            model,
+                            usage or {"total_tokens": total_tokens},
+                            route=self._route,
+                            resolved=self._resolved,
+                            accepted_at=self._accepted_at,
+                        )
+            if self._lease is not None:
+                self._lease.release()
+                self._lease = None
             if self._trace is not None:
                 if self._cancel.is_set():
                     self._trace.finish_cancelled()
@@ -326,6 +371,7 @@ def start_streaming_chat(
     trace = _trace
     route: Any = None
     primary_module = ""
+    lease: ConcurrencyLease | None = None
     try:
         auth = authenticate_authorization(authorization)
         if trace is None:
@@ -363,7 +409,17 @@ def start_streaming_chat(
         assert resolved is not None
 
         route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
-        _enforce_cost_cap(auth.max_cost_usd, route, body)
+        model_name = str(body["model"])
+        budget_ctx = LimitContext.from_auth(auth, model_name)
+        accepted_at = now_iso()
+        evaluation = evaluate_request(
+            budget_ctx,
+            model_name,
+            body,
+            route=route,
+            resolved=resolved,
+        )
+        lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
         _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
         targets = resolved.targets
@@ -373,7 +429,7 @@ def start_streaming_chat(
         # Fidelity negotiation runs synchronously before the pump thread (and
         # before any SSE headers are written), so strict refusals are plain
         # JSON errors on the Mojo server too.
-        capabilities = capabilities_for(str(body["model"]), primary_module)
+        capabilities = capabilities_for(model_name, primary_module)
         negotiation = negotiate_request(body, capabilities, policy)
         effective_body = negotiation.body
 
@@ -404,13 +460,22 @@ def start_streaming_chat(
             trace=trace,
             route=route,
             providers=targets,
+            budget_ctx=budget_ctx,
+            accepted_at=accepted_at,
+            resolved=resolved,
+            lease=lease,
         )
         handle.start()
-        response_headers = dict(negotiation.headers())
-        response_headers.update(trust_headers_for_model(str(body["model"])))
+        lease = None
+        response_headers = dict(evaluation.headers)
+        response_headers.update(negotiation.headers())
+        response_headers.update(trust_headers_for_model(model_name))
         headers = [[name, value] for name, value in response_headers.items()]
         return {"status": 200, "handle": handle, "headers": headers}
     except Exception as exc:
+        if lease is not None:
+            lease.release()
+            lease = None
         if trace is not None:
             trace.finish_error(
                 exc,

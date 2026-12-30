@@ -41,6 +41,10 @@ REQUIRED_VIRTUAL_KEY_COLUMNS = frozenset(
         "max_cost_usd",
         "tpm_limit",
         "rpm_limit",
+        "workspace_id",
+        "user_id",
+        "groups",
+        "role",
         "created_at",
         "revoked_at",
     }

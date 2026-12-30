@@ -42,6 +42,12 @@ class AuthResult:
     # the upstream cost of each request and rejects before the call when
     # the estimate would exceed this cap. ``None`` = no dollar cap.
     max_cost_usd: float | None = None
+    team_id: str | None = None
+    org_id: str | None = None
+    workspace_id: str | None = None
+    user_id: str | None = None
+    groups: list[str] | None = None
+    role: str | None = None
 
 
 # key_hash -> (AuthResult, expires_at). In-process only; revocation
@@ -111,6 +117,12 @@ def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
         max_cost_usd=record.max_cost_usd,
         tpm_limit=record.tpm_limit,
         rpm_limit=record.rpm_limit,
+        team_id=record.team_id,
+        org_id=record.org_id,
+        workspace_id=record.workspace_id,
+        user_id=record.user_id,
+        groups=record.groups,
+        role=record.role,
     )
     _cache[key_hash] = (result, time.monotonic() + _CACHE_TTL_S)
     return result

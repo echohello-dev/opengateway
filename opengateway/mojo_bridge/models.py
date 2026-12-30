@@ -89,6 +89,19 @@ def handle_get_model(
         return _map_exception(exc)
 
 
+def handle_limits(authorization: str | None) -> dict[str, Any]:
+    """``GET /v1/limits`` returning applicable budgets and rate limits."""
+    try:
+        if not authorization:
+            raise InvalidApiKeyError("missing or malformed authorization header")
+        auth = authenticate_authorization(authorization)
+        from opengateway.budgets import LimitContext, limits_for_key
+
+        return _success(limits_for_key(LimitContext.from_auth(auth)))
+    except Exception as exc:
+        return _map_exception(exc)
+
+
 def handle_models_request(
     url: str,
     authorization: str | None,
