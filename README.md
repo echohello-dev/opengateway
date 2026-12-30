@@ -192,6 +192,7 @@ A few principles we hold ourselves to. They're non-negotiable.
 | [docs/configuration.md](docs/configuration.md) | Env vars, routing table, cost caps, fallbacks, TLS, mock upstream |
 | [docs/budgets.md](docs/budgets.md) | Multi-scope budgets, UTC windows, limits endpoint, headers, overrun guidance |
 | [docs/alerts.md](docs/alerts.md) | Budget threshold alerts, inbox visibility, SMTP/Slack channels, retries |
+| [docs/cli.md](docs/cli.md) | `og` CLI: JSON envelopes, exit codes, device login, secret masking, agent onboarding and endpoint map |
 | [docs/provider-credentials.md](docs/provider-credentials.md) | Encrypted provider credentials, KEK/KMS, key pools, workload identity, rotation |
 | [docs/sso.md](docs/sso.md) | Dashboard OIDC SSO, Entra ID/Okta setup, group mapping, account linking, require-SSO, recovery |
 | [docs/scim.md](docs/scim.md) | SCIM 2.0 tokens, Users/Groups provisioning, disable holds, conflict codes, group budgets |

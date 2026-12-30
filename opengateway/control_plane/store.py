@@ -79,6 +79,7 @@ def _default_state() -> dict[str, Any]:
         "sso_auth_requests": {},
         "scim_tokens": {},
         "scim_groups": {},
+        "device_codes": {},
         "audit": [],
     }
 
@@ -109,6 +110,7 @@ def normalise_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         "sso_auth_requests",
         "scim_tokens",
         "scim_groups",
+        "device_codes",
     ):
         if not isinstance(state.get(collection), dict):
             state[collection] = {}
