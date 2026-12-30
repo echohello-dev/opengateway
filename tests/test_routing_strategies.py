@@ -1480,3 +1480,104 @@ def test_router_chat_attempts_include_failure_class(monkeypatch: pytest.MonkeyPa
     assert attempts[0]["failure_class"] == "rate-limited"
     assert attempts[1]["outcome"] == "success"
     assert _targets_from_legacy(body, "a", None)[0].provider == "a"
+
+
+def test_strategy_filter_depth_and_unknown_fields_are_rejected() -> None:
+    base = {
+        "type": "custom",
+        "schema": "strategy-tree.v1",
+        "metric_versions": {"intelligence": "v1"},
+    }
+    nested: dict[str, Any] = {"fact": "intelligence", "op": ">=", "value": 0}
+    for _ in range(20):
+        nested = {"and": [nested]}
+    with pytest.raises(InvalidStrategyError, match="depth"):
+        validate_strategy(
+            {
+                **base,
+                "pipeline": [
+                    {"filter": nested},
+                    {"sort": [{"fact": "intelligence", "order": "desc"}]},
+                ],
+            }
+        )
+    with pytest.raises(InvalidStrategyError, match="unsupported"):
+        validate_strategy(
+            {
+                **base,
+                "unexpected": True,
+                "pipeline": [{"sort": [{"fact": "intelligence", "order": "desc"}]}],
+            }
+        )
+    with pytest.raises(InvalidStrategyError, match="unsupported"):
+        validate_strategy(
+            {
+                **base,
+                "pipeline": [
+                    {"filter": {"fact": "intelligence", "op": ">", "value": 1, "extra": 2}},
+                    {"sort": [{"fact": "intelligence", "order": "desc"}]},
+                ],
+            }
+        )
+
+
+def test_router_alias_collisions_and_delete_in_use_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _models_env(monkeypatch)
+    with pytest.raises(InvalidRequestError, match="model id"):
+        create_router(
+            {
+                "id": "router/collide-model",
+                "strategy": "ordered",
+                "members": ["alpha/fast"],
+                "aliases": ["alpha/fast"],
+            }
+        )
+    create_router(
+        {
+            "id": "router/alias-one",
+            "strategy": "ordered",
+            "members": ["alpha/fast"],
+            "aliases": ["shared-alias"],
+        }
+    )
+    with pytest.raises(InvalidRequestError, match="alias"):
+        create_router(
+            {
+                "id": "router/alias-two",
+                "strategy": "ordered",
+                "members": ["alpha/fast"],
+                "aliases": ["shared-alias"],
+            }
+        )
+    with pytest.raises(InvalidRequestError, match="reserved|collides|alias"):
+        create_router(
+            {
+                "id": "router/alias-builtin",
+                "strategy": "ordered",
+                "members": ["alpha/fast"],
+                "aliases": ["og/quality-first"],
+            }
+        )
+
+    create_strategy(
+        {
+            "id": "in-use-strategy",
+            "type": "custom",
+            "schema": "strategy-tree.v1",
+            "metric_versions": {"intelligence": "v1"},
+            "pipeline": [{"sort": [{"fact": "intelligence", "order": "desc"}]}],
+        }
+    )
+    create_router(
+        {
+            "id": "router/uses-strategy",
+            "strategy": "in-use-strategy",
+            "members": ["alpha/fast"],
+        }
+    )
+    with pytest.raises(InvalidRequestError, match="in use"):
+        delete_strategy("in-use-strategy")
+    delete_router("router/uses-strategy")
+    assert delete_strategy("in-use-strategy")["deleted"] is True

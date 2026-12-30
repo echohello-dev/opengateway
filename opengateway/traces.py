@@ -16,11 +16,11 @@ Storage failures are logged and reflected in observability status as
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from opengateway.async_utils import run_sync
 from opengateway.config import Settings, get_settings
 from opengateway.errors import to_gateway_error
 
@@ -411,6 +412,7 @@ class TraceContext:
         self._usage: dict[str, int] = {}
         self.attempts: list[dict[str, Any]] = []
         self.record: dict[str, Any] = {
+            "_store_key": (f"trace:{workspace or '-'}:{key_id}:{secrets.token_hex(16)}"),
             "request_id": request_id,
             "timestamp": datetime.fromtimestamp(self._started_wall, UTC).isoformat(),
             "started_at": self._started_wall,
@@ -817,6 +819,7 @@ class SQLiteTraceStore:
             self._conn.execute(_SQLITE_SCHEMA)
             self._conn.execute(_SQLITE_INDEX_TS)
             self._conn.execute(_SQLITE_INDEX_SESSION)
+            self._conn.execute(_SQLITE_INDEX_REQUEST)
 
     def insert(self, record: Mapping[str, Any]) -> None:
         stored = {key: value for key, value in record.items() if not key.startswith("_")}
@@ -828,7 +831,7 @@ class SQLiteTraceStore:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO traces
+                INSERT OR IGNORE INTO traces
                 (request_id, created_at, session_id, project, model, provider,
                  key_id, status_code, error_code, outcome, bytes, payload)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -854,6 +857,15 @@ class SQLiteTraceStore:
             row = self._conn.execute(
                 "SELECT payload FROM traces WHERE request_id = ?", (request_id,)
             ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    """
+                    SELECT payload FROM traces
+                    WHERE json_extract(payload, '$.request_id') = ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
+                    """,
+                    (request_id,),
+                ).fetchone()
         if row is None:
             return None
         return dict(json.loads(row["payload"]))
@@ -963,6 +975,10 @@ CREATE TABLE IF NOT EXISTS traces (
 
 _SQLITE_INDEX_TS = "CREATE INDEX IF NOT EXISTS idx_traces_created_at ON traces (created_at);"
 _SQLITE_INDEX_SESSION = "CREATE INDEX IF NOT EXISTS idx_traces_session ON traces (session_id);"
+_SQLITE_INDEX_REQUEST = (
+    "CREATE INDEX IF NOT EXISTS idx_traces_request_id "
+    "ON traces (json_extract(payload, '$.request_id'));"
+)
 
 
 _PG_SCHEMA = """
@@ -982,6 +998,8 @@ CREATE TABLE IF NOT EXISTS trace_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_trace_entries_created_at ON trace_entries (created_at);
 CREATE INDEX IF NOT EXISTS idx_trace_entries_session ON trace_entries (session_id);
+CREATE INDEX IF NOT EXISTS idx_trace_entries_request_id
+    ON trace_entries (((payload::jsonb) ->> 'request_id'));
 """
 
 
@@ -993,9 +1011,15 @@ class PostgresTraceStore:
     def __init__(self, database_url: str, retention: RetentionPolicy | None = None) -> None:
         self._database_url = database_url
         self.retention = retention or RetentionPolicy()
+        self._schema_ready = False
+
+    async def _ensure_schema(self, conn: Any) -> None:
+        if not self._schema_ready:
+            await conn.execute(_PG_SCHEMA)
+            self._schema_ready = True
 
     def insert(self, record: Mapping[str, Any]) -> None:
-        asyncio.run(self._insert(record))
+        run_sync(self._insert(record))
 
     async def _insert(self, record: Mapping[str, Any]) -> None:
         import asyncpg
@@ -1007,25 +1031,14 @@ class PostgresTraceStore:
             raise ValueError("trace record missing request_id")
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             await conn.execute(
                 """
                 INSERT INTO trace_entries
                 (request_id, created_at, session_id, project, model, provider,
                  key_id, status_code, error_code, outcome, bytes, payload)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                ON CONFLICT (request_id) DO UPDATE SET
-                    created_at = EXCLUDED.created_at,
-                    session_id = EXCLUDED.session_id,
-                    project = EXCLUDED.project,
-                    model = EXCLUDED.model,
-                    provider = EXCLUDED.provider,
-                    key_id = EXCLUDED.key_id,
-                    status_code = EXCLUDED.status_code,
-                    error_code = EXCLUDED.error_code,
-                    outcome = EXCLUDED.outcome,
-                    bytes = EXCLUDED.bytes,
-                    payload = EXCLUDED.payload
+                ON CONFLICT (request_id) DO NOTHING
                 """,
                 request_id,
                 float(record.get("created_at") or record.get("started_at") or time.time()),
@@ -1044,17 +1057,26 @@ class PostgresTraceStore:
             await conn.close()
 
     def get(self, request_id: str) -> dict[str, Any] | None:
-        return asyncio.run(self._get(request_id))
+        return run_sync(self._get(request_id))
 
     async def _get(self, request_id: str) -> dict[str, Any] | None:
         import asyncpg
 
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             row = await conn.fetchrow(
                 "SELECT payload FROM trace_entries WHERE request_id = $1", request_id
             )
+            if row is None:
+                row = await conn.fetchrow(
+                    """
+                    SELECT payload FROM trace_entries
+                    WHERE (payload::jsonb) ->> 'request_id' = $1
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    request_id,
+                )
         finally:
             await conn.close()
         if row is None:
@@ -1071,7 +1093,7 @@ class PostgresTraceStore:
         outcome: str | None = None,
         status_code: int | None = None,
     ) -> list[dict[str, Any]]:
-        return asyncio.run(
+        return run_sync(
             self._list_recent(
                 limit=limit,
                 session_id=session_id,
@@ -1115,7 +1137,7 @@ class PostgresTraceStore:
         )
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             rows = await conn.fetch(query, *params)
         finally:
             await conn.close()
@@ -1125,7 +1147,7 @@ class PostgresTraceStore:
         return self.list_recent(limit=limit, session_id=session_id)
 
     def sweep(self, now: float | None = None) -> int:
-        return asyncio.run(self._sweep(now))
+        return run_sync(self._sweep(now))
 
     async def _sweep(self, now: float | None = None) -> int:
         import asyncpg
@@ -1135,7 +1157,7 @@ class PostgresTraceStore:
         policy = self.retention
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             if policy.max_age_days > 0:
                 status = await conn.execute(
                     "DELETE FROM trace_entries WHERE created_at < $1",
@@ -1275,6 +1297,7 @@ def record_trace(
     *,
     store: TraceStore | None = None,
     export: bool = True,
+    sweep: bool = True,
 ) -> bool:
     """Best-effort insert, OTLP export and retention sweep. Never raises."""
     try:
@@ -1288,7 +1311,8 @@ def record_trace(
                 export_trace(record, settings=settings)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning("otel_export_hook_failed error_type=%s", type(exc).__name__)
-        _maybe_sweep(target, settings)
+        if sweep:
+            _maybe_sweep(target, settings)
     except Exception as exc:
         _mark_degraded(exc)
         logger.warning("trace_store_write_failed error_type=%s", type(exc).__name__)

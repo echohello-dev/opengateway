@@ -436,6 +436,13 @@ class Settings(BaseSettings):
         default="auto",
         validation_alias=AliasChoices("RESPONSE_STORE", "response_store"),
     )
+    response_store_purge_interval_seconds: float = Field(
+        default=60.0,
+        validation_alias=AliasChoices(
+            "RESPONSE_STORE_PURGE_INTERVAL_SECONDS",
+            "response_store_purge_interval_seconds",
+        ),
+    )
 
     # Gemini Files API limits (issue #130), scoped per authenticating key.
     gemini_files_max_file_bytes: int = Field(
@@ -466,6 +473,20 @@ class Settings(BaseSettings):
         ),
     )
 
+    # Request body parsing limits (JSON endpoints).
+    max_json_body_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "MAX_JSON_BODY_BYTES",
+            "MAX_REQUEST_BODY_BYTES",
+            "max_json_body_bytes",
+        ),
+    )
+    max_json_depth: int = Field(
+        default=64,
+        validation_alias=AliasChoices("MAX_JSON_DEPTH", "max_json_depth"),
+    )
+
     # Trace ingest (ADR-010 / issue #142): write-only token for
     # POST /observability/v1/traces. It is never accepted on read routes.
     trace_ingest_token: str | None = Field(
@@ -477,6 +498,14 @@ class Settings(BaseSettings):
             "TRACE_INGEST_API_KEY",
             "OG_INGEST_TOKEN",
             "trace_ingest_token",
+        ),
+    )
+    trace_ingest_workspace_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "TRACE_INGEST_WORKSPACE_ID",
+            "OTEL_INGEST_WORKSPACE_ID",
+            "trace_ingest_workspace_id",
         ),
     )
 

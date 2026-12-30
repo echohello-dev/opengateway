@@ -324,4 +324,6 @@ async def test_stream_disconnect_still_counts_tokens() -> None:
 
     text, _content_type = render_metrics()
     samples = _samples(text.decode())
-    assert _value(samples, "opengateway_tokens_total", model="local-writer") == 9.0
+    # No catalogue route is configured in this unit test, so the bounded
+    # metrics label collapses the arbitrary model name to "other".
+    assert _value(samples, "opengateway_tokens_total", model="other") == 9.0

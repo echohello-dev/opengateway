@@ -852,11 +852,16 @@ async def list_admin_keys(
 @router.get("/admin-keys/{admin_key_id}")
 async def get_admin_key(
     admin_key_id: str,
-    _principal: AdminPrincipal = Depends(require_scope("admin_keys:read")),
+    principal: AdminPrincipal = Depends(require_scope("admin_keys:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
-        return {"admin_key": service.get_admin_key_public(admin_key_id)}
+        return {
+            "admin_key": service.get_admin_key_public(
+                admin_key_id,
+                allowed_workspace_ids=service.accessible_workspace_ids(principal),
+            )
+        }
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -1239,7 +1244,7 @@ async def list_audit_events(
     actor_id: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("audit:read")),
+    principal: AdminPrincipal = Depends(require_scope("audit:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
@@ -1250,6 +1255,7 @@ async def list_audit_events(
             actor_id=actor_id,
             cursor=cursor,
             limit=limit,
+            allowed_workspace_ids=service.accessible_workspace_ids(principal),
         )
     except Exception as exc:
         raise _handle(exc) from exc
