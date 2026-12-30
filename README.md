@@ -6,7 +6,7 @@
 
 OpenAI-compatible with native Responses, Anthropic Messages and Gemini GenerateContent dialects ([docs](docs/dialects.md)). Every feature free. MIT, forever.
 
-[Docs](docs/architecture.md) · [Quick Start](#quick-start) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
+[Docs](docs/architecture.md) · [Dashboard](docs/dashboard.md) · [Quick Start](#quick-start) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
 
 |         |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -186,6 +186,7 @@ A few principles we hold ourselves to. They're non-negotiable.
 
 | Doc | What it covers |
 |---|---|
+| [docs/dashboard.md](docs/dashboard.md) | Bundled web dashboard: sessions/bootstrap, quickstart, keys, routing, spend/budgets, alerts, traces, audit, HTTPS and accessibility |
 | [docs/roadmap.md](docs/roadmap.md) | Delivery roadmap, ADR map and issue phases |
 | [docs/architecture.md](docs/architecture.md) | Runtime layout, dual-server design, Mojo to Python boundary |
 | [docs/configuration.md](docs/configuration.md) | Env vars, routing table, cost caps, fallbacks, TLS, mock upstream |

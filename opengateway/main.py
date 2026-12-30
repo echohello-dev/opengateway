@@ -59,6 +59,7 @@ from opengateway.config import get_settings
 from opengateway.control_plane.auth import require_scope
 from opengateway.control_plane.principal import AdminPrincipal
 from opengateway.control_plane.routes import router as control_plane_router
+from opengateway.dashboard.routes import router as dashboard_router
 from opengateway.dialects import anthropic as anthropic_dialect
 from opengateway.dialects import gemini as gemini_dialect
 from opengateway.dialects import responses as responses_dialect
@@ -522,6 +523,7 @@ app.add_middleware(HttpMetricsMiddleware)
 # Outermost, so health, metrics, errors, and streams all carry the id.
 app.add_middleware(RequestIdMiddleware)
 app.include_router(control_plane_router)
+app.include_router(dashboard_router)
 
 
 def gateway_error_response(error: GatewayError) -> JSONResponse:
@@ -1250,6 +1252,15 @@ async def observability_status_endpoint() -> dict[str, Any]:
     return observability_status()
 
 
+def _filter_traces_for_principal(
+    traces: list[dict[str, Any]], principal: AdminPrincipal
+) -> list[dict[str, Any]]:
+    allowed = _accessible_workspaces(principal)
+    if allowed is None:
+        return traces
+    return [trace for trace in traces if trace.get("workspace") in allowed]
+
+
 @app.get("/observability/traces")
 async def observability_traces(
     limit: int = 50,
@@ -1258,27 +1269,33 @@ async def observability_traces(
     model: str | None = None,
     outcome: str | None = None,
     status_code: int | None = None,
-    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
+    principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
+    allowed = _accessible_workspaces(principal)
+    effective_limit = max(1, min(int(limit), 1000))
     traces = list_traces(
-        limit=limit,
+        limit=1000 if allowed is not None else effective_limit,
         session_id=session_id,
         project=project,
         model=model,
         outcome=outcome,
         status_code=status_code,
     )
+    traces = _filter_traces_for_principal(traces, principal)[:effective_limit]
     return {"traces": traces, "count": len(traces)}
 
 
 @app.get("/observability/traces/{request_id}")
 async def observability_trace(
     request_id: str,
-    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
+    principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     record = get_trace(request_id)
     if record is None:
         raise GatewayError("trace not found", code="not_found")
+    allowed = _accessible_workspaces(principal)
+    if allowed is not None and record.get("workspace") not in allowed:
+        raise PermissionDeniedError("trace is outside this principal's workspace scope")
     return record
 
 
@@ -1286,9 +1303,12 @@ async def observability_trace(
 async def observability_session(
     session_id: str,
     limit: int = 200,
-    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
+    principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
-    traces = session_traces(session_id, limit=limit)
+    allowed = _accessible_workspaces(principal)
+    effective_limit = max(1, min(int(limit), 1000))
+    traces = session_traces(session_id, limit=1000 if allowed is not None else effective_limit)
+    traces = _filter_traces_for_principal(traces, principal)[:effective_limit]
     return {"session_id": session_id, "traces": traces, "count": len(traces)}
 
 
@@ -1346,7 +1366,7 @@ async def audit_log(
     actor: str | None = None,
     action: str | None = None,
     target: str | None = None,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("audit:read")),
 ) -> dict[str, Any]:
     events = list_audit_events(
         limit=limit,
@@ -2101,7 +2121,7 @@ async def _read_optional_json_object(request: Request) -> dict[str, Any]:
 
 @app.get("/admin/v1/strategies")
 async def list_routing_strategies(
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
 ) -> dict[str, Any]:
     from opengateway.routers import list_strategies
 
@@ -2111,7 +2131,7 @@ async def list_routing_strategies(
 @app.post("/admin/v1/strategies")
 async def create_routing_strategy(
     request: Request,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:write")),
 ) -> JSONResponse:
     from opengateway.routers import create_strategy
 
@@ -2123,7 +2143,7 @@ async def create_routing_strategy(
 @app.get("/admin/v1/strategies/{strategy_id}")
 async def get_routing_strategy(
     strategy_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
 ) -> dict[str, Any]:
     from opengateway.routers import get_strategy
 
@@ -2134,7 +2154,7 @@ async def get_routing_strategy(
 async def update_routing_strategy(
     strategy_id: str,
     request: Request,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:write")),
 ) -> dict[str, Any]:
     from opengateway.routers import update_strategy
 
@@ -2145,7 +2165,7 @@ async def update_routing_strategy(
 @app.delete("/admin/v1/strategies/{strategy_id}")
 async def delete_routing_strategy(
     strategy_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:write")),
 ) -> dict[str, Any]:
     from opengateway.routers import delete_strategy
 
@@ -2154,7 +2174,7 @@ async def delete_routing_strategy(
 
 @app.get("/admin/v1/routers")
 async def list_routing_routers(
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
 ) -> dict[str, Any]:
     from opengateway.routers import list_routers
 
@@ -2164,7 +2184,7 @@ async def list_routing_routers(
 @app.post("/admin/v1/routers")
 async def create_routing_router(
     request: Request,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:write")),
 ) -> JSONResponse:
     from opengateway.routers import create_router
 
@@ -2177,7 +2197,7 @@ async def create_routing_router(
 async def explain_routing_router_admin(
     router_id: str,
     request: Request,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
 ) -> dict[str, Any]:
     return await _explain_router_request(router_id, request)
 
@@ -2185,7 +2205,7 @@ async def explain_routing_router_admin(
 @app.get("/admin/v1/routers/{router_id:path}/explain")
 async def explain_routing_router_admin_get(
     router_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
 ) -> dict[str, Any]:
     from opengateway.routers import explain_router
 
@@ -2234,7 +2254,7 @@ async def _explain_router_request(
 @app.get("/admin/v1/routers/{router_id:path}")
 async def get_routing_router(
     router_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:read")),
 ) -> dict[str, Any]:
     from opengateway.routers import get_router
 
@@ -2245,7 +2265,7 @@ async def get_routing_router(
 async def update_routing_router(
     router_id: str,
     request: Request,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:write")),
 ) -> dict[str, Any]:
     from opengateway.routers import update_router
 
@@ -2256,7 +2276,7 @@ async def update_routing_router(
 @app.delete("/admin/v1/routers/{router_id:path}")
 async def delete_routing_router(
     router_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("providers:write")),
 ) -> dict[str, Any]:
     from opengateway.routers import delete_router
 

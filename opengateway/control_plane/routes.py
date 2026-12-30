@@ -19,6 +19,7 @@ from opengateway.errors import (
     GatewayError,
     InvalidJsonError,
     InvalidRequestError,
+    PermissionDeniedError,
 )
 
 router = APIRouter(prefix="/admin/v1", tags=["control-plane"])
@@ -90,15 +91,50 @@ async def create_session(
     return JSONResponse(status_code=201, content=result)
 
 
+@router.get("/me")
+async def get_me(principal: AdminPrincipal = Depends(require_admin)) -> dict[str, Any]:
+    """Session context: principal, roles, scopes and accessible workspaces."""
+    return _service().principal_context(principal)
+
+
+@router.get("/models")
+async def list_admin_models(
+    workspace_id: str | None = None,
+    principal: AdminPrincipal = Depends(require_scope("providers:read")),
+) -> dict[str, Any]:
+    """Catalogue rows with availability for the dashboard (never calls a provider)."""
+    service = _service()
+    try:
+        if workspace_id is not None:
+            service.authorize_workspace(principal, workspace_id, "providers:read")
+            service.get_workspace(workspace_id)
+        from opengateway.model_discovery import list_model_rows
+
+        rows = list_model_rows(
+            key_models=None,
+            include_unavailable=True,
+            workspace_id=workspace_id,
+        )
+        return {"models": rows, "count": len(rows)}
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
 @router.get("/sessions")
 async def list_sessions(
     user_id: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("sessions:read")),
+    principal: AdminPrincipal = Depends(require_scope("sessions:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
+        if (
+            principal.session
+            and principal.user_id
+            and not (principal.org_roles & {"owner", "admin"})
+        ):
+            user_id = principal.user_id
         return service.list_sessions(user_id=user_id, cursor=cursor, limit=limit)
     except Exception as exc:
         raise _handle(exc) from exc
@@ -127,6 +163,8 @@ async def create_user(
     body = await _read_object(request)
     service = _service()
     try:
+        if service.accessible_workspace_ids(principal) is not None:
+            raise PermissionDeniedError("organisation admin role required to create users")
         user = service.create_user(
             principal, email=body.get("email", ""), name=body.get("name", "")
         )
@@ -141,11 +179,19 @@ async def list_users(
     status: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
-        return service.list_users(email=email, status=status, cursor=cursor, limit=limit)
+        allowed = service.accessible_workspace_ids(principal)
+        return service.list_users(
+            email=email,
+            status=status,
+            cursor=cursor,
+            limit=limit,
+            allowed_workspace_ids=allowed,
+            self_user_id=principal.user_id if allowed is not None else None,
+        )
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -153,11 +199,19 @@ async def list_users(
 @router.get("/users/{user_id}")
 async def get_user(
     user_id: str,
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
-        return {"user": service.get_user(user_id)}
+        user = service.get_user(user_id)
+        allowed = service.accessible_workspace_ids(principal)
+        if allowed is not None and user_id != principal.user_id:
+            roles = service.list_role_assignments(
+                user_id=user_id, allowed_workspace_ids=allowed, limit=200
+            )["role_assignments"]
+            if not roles:
+                raise PermissionDeniedError("user is outside this principal's workspace scope")
+        return {"user": user}
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -174,6 +228,8 @@ async def update_user(
         raise InvalidRequestError(f"unknown user fields: {', '.join(sorted(unknown))}")
     service = _service()
     try:
+        if service.accessible_workspace_ids(principal) is not None:
+            raise PermissionDeniedError("organisation admin role required to update users")
         user = service.update_user(
             principal, user_id, name=body.get("name"), status=body.get("status")
         )
@@ -189,7 +245,13 @@ async def create_invite(
 ) -> JSONResponse:
     body = await _read_object(request)
     service = _service()
+    workspace_id = body.get("workspace_id")
     try:
+        allowed = service.accessible_workspace_ids(principal)
+        if workspace_id is not None:
+            service.authorize_workspace(principal, str(workspace_id), "roles:write")
+        elif allowed is not None:
+            raise PermissionDeniedError("organisation admin role required for organisation invites")
         invite = service.create_invite(
             principal,
             email=body.get("email", ""),
@@ -209,11 +271,16 @@ async def list_invites(
     status: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
-        return service.list_invites(status=status, cursor=cursor, limit=limit)
+        return service.list_invites(
+            status=status,
+            cursor=cursor,
+            limit=limit,
+            allowed_workspace_ids=service.accessible_workspace_ids(principal),
+        )
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -255,6 +322,10 @@ async def assign_user_role(
     try:
         if workspace_id is not None:
             service.authorize_workspace(principal, workspace_id, "roles:write")
+        elif service.accessible_workspace_ids(principal) is not None:
+            raise PermissionDeniedError(
+                "organisation admin role required to grant organisation roles"
+            )
         assignment = service.assign_role(
             principal,
             user_id,
@@ -270,11 +341,16 @@ async def assign_user_role(
 @router.get("/users/{user_id}/roles")
 async def list_user_roles(
     user_id: str,
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
-        return service.list_user_roles(user_id)
+        allowed = service.accessible_workspace_ids(principal)
+        return service.list_user_roles(
+            user_id,
+            allowed_workspace_ids=allowed,
+            self_user_id=principal.user_id if allowed is not None else None,
+        )
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -288,10 +364,13 @@ async def list_role_assignments(
     active: bool | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
+        allowed = service.accessible_workspace_ids(principal)
+        if workspace_id is not None:
+            service.authorize_workspace(principal, workspace_id, "roles:read")
         return service.list_role_assignments(
             user_id=user_id,
             workspace_id=workspace_id,
@@ -300,6 +379,8 @@ async def list_role_assignments(
             active=active,
             cursor=cursor,
             limit=limit,
+            allowed_workspace_ids=allowed,
+            self_user_id=principal.user_id if allowed is not None else None,
         )
     except Exception as exc:
         raise _handle(exc) from exc
@@ -347,7 +428,7 @@ async def list_workspaces(
     slug: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("workspaces:read")),
+    principal: AdminPrincipal = Depends(require_scope("workspaces:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
@@ -357,6 +438,7 @@ async def list_workspaces(
             slug=slug,
             cursor=cursor,
             limit=limit,
+            allowed_workspace_ids=service.accessible_workspace_ids(principal),
         )
     except Exception as exc:
         raise _handle(exc) from exc
@@ -599,10 +681,13 @@ async def list_keys(
     name: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("keys:read")),
+    principal: AdminPrincipal = Depends(require_scope("keys:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
+        allowed = service.accessible_workspace_ids(principal)
+        if workspace_id is not None:
+            service.authorize_workspace(principal, workspace_id, "keys:read")
         return service.list_keys(
             workspace_id=workspace_id,
             status=status,
@@ -611,6 +696,7 @@ async def list_keys(
             name=name,
             cursor=cursor,
             limit=limit,
+            allowed_workspace_ids=allowed,
         )
     except Exception as exc:
         raise _handle(exc) from exc
@@ -745,16 +831,18 @@ async def list_admin_keys(
     workspace_id: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("admin_keys:read")),
+    principal: AdminPrincipal = Depends(require_scope("admin_keys:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
+        allowed = service.accessible_workspace_ids(principal)
         return service.list_admin_keys(
             preset=preset,
             status=status,
             workspace_id=workspace_id,
             cursor=cursor,
             limit=limit,
+            allowed_workspace_ids=allowed,
         )
     except Exception as exc:
         raise _handle(exc) from exc

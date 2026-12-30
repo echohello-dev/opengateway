@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>OpenGateway Dashboard</title>
+    <link rel="stylesheet" href="/dashboard/assets/styles.css?v=__ASSET_VERSION__" />
+    <script src="/dashboard/assets/app.js?v=__ASSET_VERSION__" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <div id="app">
+      <main id="main-content" tabindex="-1">
+        <h1>OpenGateway Dashboard</h1>
+        <p>Loading… enable JavaScript to use the dashboard.</p>
+      </main>
+    </div>
+    <dialog id="review-dialog" aria-labelledby="review-title">
+      <form method="dialog" class="dialog-form">
+        <h2 id="review-title">Review required</h2>
+        <p>
+          This change reduces access or is otherwise sensitive. Confirm to apply it with the
+          review digest below. Refreshing or changing the resource makes the digest stale.
+        </p>
+        <div id="review-body" class="review-body"></div>
+        <div class="dialog-actions">
+          <button type="submit" value="cancel" class="btn">Cancel</button>
+          <button type="submit" value="confirm" class="btn btn-primary">Confirm and apply</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="secret-dialog" aria-labelledby="secret-title">
+      <form method="dialog" class="dialog-form">
+        <h2 id="secret-title">Secret</h2>
+        <p id="secret-note" class="muted"></p>
+        <label for="secret-value">Secret value (shown once)</label>
+        <div class="secret-row">
+          <input id="secret-value" type="text" readonly spellcheck="false" autocomplete="off" />
+          <button type="button" id="secret-copy" class="btn">Copy</button>
+        </div>
+        <div class="dialog-actions">
+          <button type="submit" value="done" class="btn btn-primary">Done</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toasts" role="status" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>
