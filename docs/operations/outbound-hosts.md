@@ -16,7 +16,7 @@ this list.
 | `api.openai.com` | 443 TCP | OpenAI provider used | Override with `OPENAI_BASE_URL` (e.g. Azure/proxy/local mock); add that host to egress allow-list. |
 | `api.anthropic.com` | 443 TCP | Anthropic provider used | Override with `ANTHROPIC_BASE_URL`; add that host to egress allow-list. |
 | AWS Bedrock `bedrock-runtime.<region>.amazonaws.com` | 443 TCP | Future Bedrock adapter (`bedrock/*`) | Adapter is routed but not implemented in this release. |
-| AWS KMS `kms.<region>.amazonaws.com` (or `credentialKek.kms.endpoint`) | 443 TCP | `credentialKek.mode=kms` and encrypted credential store (issue #137) | Today the gateway only receives the env/key id; no KMS call is made yet. Include VPC endpoint host if used. |
+| AWS KMS `kms.<region>.amazonaws.com` (or `credentialKek.kms.endpoint`) | 443 TCP | `credentialKek.mode=kms` and encrypted credential store (issue #137) | The gateway calls KMS Encrypt/Decrypt with credential-bound EncryptionContext. Include VPC endpoint host if used. |
 
 No other outbound connections are made by the current gateway. It does
 not call home, send telemetry, or perform release update checks

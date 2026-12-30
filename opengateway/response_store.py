@@ -20,7 +20,6 @@ import logging
 import sqlite3
 import threading
 import time
-from pathlib import Path
 from typing import Any, Protocol
 
 from opengateway.config import Settings, get_settings
@@ -64,8 +63,10 @@ class SQLiteResponseStore:
     kind = "sqlite"
 
     def __init__(self, path: str) -> None:
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
         self._path = path
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        prepare_private_sqlite_path(path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row

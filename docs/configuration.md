@@ -6,7 +6,7 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 
 | Variable | Default | Description |
 |---|---|---|
-| `ROOT_KEY` | `sk-root-change-me` | Admin key with full access. **Replace before deploying.** |
+| `ROOT_KEY` | _(required)_ | Admin key with full access. Startup fails if unset, set to the historical `sk-root-change-me` default, shorter than 12 characters, or trivially repetitive. Generate with `openssl rand -hex 32`. |
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
 | `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
@@ -28,11 +28,12 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
+| `OG_ALLOW_INSECURE_DEV_DEFAULTS` | `false` | Local-development escape hatch that permits the default/weak `ROOT_KEY` at startup. Never enable on a reachable deployment. |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 | `CREDENTIAL_STORE_PATH` | `provider-credentials.json` | Encrypted provider credential store file. |
 | `CREDENTIAL_KEK_FILE` | _(unset)_ | File KEK path for credential encryption. Mutually exclusive with KMS. |
-| `CREDENTIAL_KMS_KEY_ID` | _(unset)_ | Optional AWS KMS key id/ARN for credential encryption (requires `boto3`). |
-| `CREDENTIAL_KMS_REGION` | _(unset)_ | AWS region for the KMS client. |
+| `CREDENTIAL_KMS_KEY_ID` | _(unset)_ | Optional AWS KMS key id/ARN for credential encryption (requires `boto3`, shipped in the runtime image). |
+| `CREDENTIAL_KMS_REGION` | _(unset)_ | AWS region for the KMS client (falls back to `AWS_REGION`). |
 | `PROVIDER_KEY_POOLS_FILE` | _(unset)_ | YAML/JSON provider key-pool config file. |
 | `PROVIDER_KEY_POOLS_JSON` | _(unset)_ | Inline JSON provider key-pool config. |
 | `WORKLOAD_IDENTITIES_JSON` | _(unset)_ | JSON array of workload identity principals. |
@@ -79,11 +80,14 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `SMTP_HOST` | _(unset)_ | SMTP host for alert email delivery. |
 | `SMTP_PORT` | `587` | SMTP port. |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | _(unset)_ | Optional SMTP auth (password never returned). |
-| `SMTP_USE_TLS` | `true` | STARTTLS when supported. |
+| `SMTP_USE_TLS` | `true` | Require a successful STARTTLS upgrade before login or send; a TLS failure aborts delivery (no plaintext downgrade). |
+| `SMTP_SSL` | `false` | Use implicit TLS (`SMTP_SSL`) instead of STARTTLS (for example port 465). |
 | `SMTP_FROM` | `opengateway@localhost` | Alert email sender. |
 | `ALERT_EMAIL_TO` | _(unset)_ | Comma-separated default alert email recipients. |
 | `SLACK_WEBHOOK_URL` | _(unset)_ | Default Slack incoming webhook (never returned by API). |
 | `SLACK_BOT_TOKEN` / `SLACK_CHANNEL` | _(unset)_ | Optional Slack app token and channel. |
+| `ALERT_WEBHOOK_ALLOWED_HOSTS` | _(empty)_ | Extra hostnames allowed for alert webhook delivery in addition to `hooks.slack.com`. HTTPS only. |
+| `ALERT_ALLOW_PRIVATE_WEBHOOKS` | `false` | Explicit local/test override permitting private/loopback webhook targets such as Mailpit/HTTP stubs. Never enable on a reachable deployment. |
 | `RESPONSE_STORE_TTL_SECONDS` | `86400` | TTL for OpenAI Responses state used by `previous_response_id`. |
 | `RESPONSE_STORE_PATH` | `.opengateway/responses.sqlite3` | Embedded SQLite response store when Redis/Postgres are unset. |
 | `RESPONSE_STORE` | `auto` | Responses store backend override: `auto`, `redis`, `postgres` or `sqlite`. |

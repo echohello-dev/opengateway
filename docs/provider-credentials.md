@@ -60,24 +60,34 @@ encrypted envelopes only. Configure a key-encryption key (KEK) with exactly
 one of:
 
 - **File KEK** — `CREDENTIAL_KEK_FILE=/path/to/credential-kek`: a file shared
-  by all replicas (for example an RWX volume claim). Generate a 256-bit key
-  with owner-only permissions:
+  by all replicas (for example an RWX volume claim). The gateway refuses
+  symlinks and group/world-readable KEK files, and KEK generation creates a
+  new owner-only file atomically. Generate a 256-bit key with owner-only
+  permissions:
   ```bash
   openssl rand 32 > /path/to/credential-kek
   chmod 600 /path/to/credential-kek
   ```
 - **AWS KMS** — `CREDENTIAL_KMS_KEY_ID=<key-id-or-arn>` and optionally
-  `CREDENTIAL_KMS_REGION`. Requires the optional `boto3` package at runtime;
-  KMS is called to wrap/unwrap each record's data key.
+  `CREDENTIAL_KMS_REGION` (the Helm chart renders these names; the legacy
+  `CREDENTIAL_KEK_KMS_KEY_ID` alias is also accepted). `boto3` is included in
+  the runtime image. KMS is called with an explicit `KeyId` and an
+  `EncryptionContext` binding the credential name and KEK id on both Encrypt
+  and Decrypt.
 
 Each saved credential gets a fresh random 256-bit data key. The data key is
 wrapped by the KEK (file wrapper or AWS KMS) and the credential payload is
 encrypted with a versioned authenticated stream construction
 (`envelope-hmac-sha256-ctr`: HMAC-SHA256 counter keystream plus a separate
 HMAC-SHA256 encrypt-then-MAC tag over nonce and ciphertext, using stdlib
-`hashlib`/`hmac` only). The envelope records the KEK key id; a different KEK
-fails before the payload is decrypted with `credential decryption failed` /
-`stored credential was encrypted with a different KEK`.
+`hashlib`/`hmac` only). Both the wrapped data key and the sealed payload are
+bound to the credential name and KEK id (MAC AAD for file/derived KEKs, KMS
+`EncryptionContext` plus explicit `KeyId` for KMS). The envelope records the
+KEK key id; a different KEK, a tampered envelope, or an envelope swapped from
+another credential record fails before plaintext is returned. Store writes use
+a process-global lock plus `fcntl.flock` around a temp-file + atomic rename so
+concurrent replicas/threads cannot lose updates. The SQLite alert store is
+created owner-only (`0700` directory / `0600` database).
 
 Saving without a configured KEK fails with a configuration error; configuring
 both a KEK file and KMS fails explicitly. A database/state backup does not

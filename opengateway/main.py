@@ -55,7 +55,7 @@ from opengateway.catalogue import (
     parse_provider_controls,
     resolve_model,
 )
-from opengateway.config import get_settings
+from opengateway.config import get_settings, validate_startup_security
 from opengateway.control_plane.auth import require_scope
 from opengateway.control_plane.principal import AdminPrincipal
 from opengateway.control_plane.routes import router as control_plane_router
@@ -501,6 +501,7 @@ _alert_worker_task: asyncio.Task[None] | None = None
 async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     global _alert_worker_task
     settings = get_settings()
+    validate_startup_security(settings)
     if settings.alert_eval_interval_seconds > 0:
         _alert_worker_task = asyncio.create_task(_alert_worker_loop())
     try:
@@ -2018,6 +2019,10 @@ async def admin_test_send(
         channel_id = body.channel
     if channel_id:
         _check_channel_scope(principal, channel_id)
+    if (body.webhook_url or body.url) and _accessible_workspaces(principal) is not None:
+        raise PermissionDeniedError(
+            "arbitrary webhook test sends require org-level scope; use a stored channel instead"
+        )
     result = test_send(
         principal.id,
         kind=body.kind,

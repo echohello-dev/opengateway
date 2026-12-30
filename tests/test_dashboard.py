@@ -534,7 +534,7 @@ def test_sensitive_actions_require_session_and_secrets_are_redacted(client: Test
         json={
             "name": "ops-slack",
             "kind": "slack",
-            "config": {"webhook_url": "https://hooks.example.test/secret-webhook"},
+            "config": {"webhook_url": "https://hooks.slack.com/services/secret-webhook"},
             "recipient_role": "admin",
         },
         headers=owner,

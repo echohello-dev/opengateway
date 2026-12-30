@@ -136,8 +136,9 @@ class SQLiteControlPlaneStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
-        if str(path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
+        prepare_private_sqlite_path(str(path))
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:

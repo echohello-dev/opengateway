@@ -112,13 +112,14 @@ def test_claude_model_is_served_on_both_servers(
     transport = httpx.MockTransport(_respond)
     upstream = httpx.AsyncClient(transport=transport)
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_: upstream)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-test-secure-key-1234")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://upstream.test/v1")
     body = {
         "model": "claude-3-5-sonnet",
         "messages": [{"role": "user", "content": "Hi"}],
     }
-    auth = "Bearer sk-root-change-me"
+    auth = "Bearer sk-root-test-secure-key-1234"
 
     if server == "fastapi":
         with TestClient(app) as client:

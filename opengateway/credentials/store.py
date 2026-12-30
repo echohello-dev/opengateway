@@ -8,10 +8,12 @@ a database/file backup as long as the KEK is backed up separately.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import tempfile
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -69,12 +71,41 @@ class StoredCredentialRecord:
         )
 
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _thread_lock_for(path: Path) -> threading.RLock:
+    key = os.path.abspath(str(path))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
 class EncryptedFileCredentialStore:
     """JSON file store keyed by credential name."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self._lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Serialize read-modify-write across instances, threads and processes."""
+        thread_lock = _thread_lock_for(self.path)
+        with thread_lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_path = self.path.with_name(self.path.name + ".lock")
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
 
     def _read_all(self) -> dict[str, StoredCredentialRecord]:
         if not self.path.exists():
@@ -94,12 +125,16 @@ class EncryptedFileCredentialStore:
         records = payload.get("credentials", {})
         if not isinstance(records, dict):
             raise CredentialStoreError("credential store credentials must be an object")
-        return {
-            str(name): StoredCredentialRecord.from_dict(record) for name, record in records.items()
-        }
+        result: dict[str, StoredCredentialRecord] = {}
+        for name, record in records.items():
+            parsed = StoredCredentialRecord.from_dict(record)
+            if parsed.name != str(name):
+                raise CredentialStoreError("credential store record name does not match its key")
+            result[str(name)] = parsed
+        return result
 
     def _write_all(self, records: dict[str, StoredCredentialRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         payload = {
             "version": 1,
             "credentials": {name: records[name].to_dict() for name in sorted(records)},
@@ -122,21 +157,21 @@ class EncryptedFileCredentialStore:
             raise
 
     def list_records(self) -> list[StoredCredentialRecord]:
-        with self._lock:
+        with self._locked():
             return sorted(self._read_all().values(), key=lambda record: record.name)
 
     def get_record(self, name: str) -> StoredCredentialRecord | None:
-        with self._lock:
+        with self._locked():
             return self._read_all().get(name)
 
     def put_record(self, record: StoredCredentialRecord) -> None:
-        with self._lock:
+        with self._locked():
             records = self._read_all()
             records[record.name] = record
             self._write_all(records)
 
     def delete_record(self, name: str) -> bool:
-        with self._lock:
+        with self._locked():
             records = self._read_all()
             if name not in records:
                 return False

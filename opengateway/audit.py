@@ -23,7 +23,6 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Protocol
 
 from opengateway.config import Settings, get_settings
@@ -215,8 +214,9 @@ class SQLiteAuditStore:
     def __init__(self, path: str, retention: AuditRetentionPolicy | None = None) -> None:
         self.path = path
         self.retention = retention or AuditRetentionPolicy()
-        if path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
+        prepare_private_sqlite_path(path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(
             path,

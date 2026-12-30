@@ -91,12 +91,20 @@ __all__ = [
     "DialectStreamHandle",
     "health_check",
     "authenticate_authorization",
+    "validate_startup_config",
     "resolve_provider_module",
     "render_token_metrics",
     "AuthResult",
 ]
 
 logger = logging.getLogger("opengateway.mojo_bridge")
+
+
+def validate_startup_config() -> None:
+    """Startup guard called by the Mojo server before binding a listener."""
+    from opengateway.config import validate_startup_security
+
+    validate_startup_security()
 
 
 def _headers_from_mojo(

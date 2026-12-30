@@ -101,10 +101,11 @@ def test_chat_stream_preserves_multiline_event(
     )
     upstream_client = httpx.AsyncClient(transport=transport)
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_: upstream_client)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-test-secure-key-1234")
     monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://upstream.test/v1")
     body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
-    auth = "Bearer sk-root-change-me"
+    auth = "Bearer sk-root-test-secure-key-1234"
 
     if server == "fastapi":
         with TestClient(app) as client:
@@ -135,6 +136,7 @@ def test_chat_preserves_tool_calls(server: str, monkeypatch: pytest.MonkeyPatch)
     transport = httpx.MockTransport(_respond)
     upstream_client = httpx.AsyncClient(transport=transport)
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_: upstream_client)
+    monkeypatch.setenv("ROOT_KEY", "sk-root-test-secure-key-1234")
     monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://upstream.test/v1")
     body = {
@@ -150,7 +152,7 @@ def test_chat_preserves_tool_calls(server: str, monkeypatch: pytest.MonkeyPatch)
             }
         ],
     }
-    auth = "Bearer sk-root-change-me"
+    auth = "Bearer sk-root-test-secure-key-1234"
 
     if server == "fastapi":
         with TestClient(app) as client:
