@@ -22,6 +22,12 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
 
+        if body.get("model") == "gpt-rejected":
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if not body.get("stream"):
             payload = {
                 "id": "chatcmpl-mock",

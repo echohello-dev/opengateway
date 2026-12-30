@@ -52,6 +52,10 @@ head -c 200000 /dev/zero | tr '\0' '[' | check too-deep 400 "$bad" || failed=1
 chat='{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]'
 printf '%s}' "$chat" | check unary 200 'Hello, streaming world!' || failed=1
 printf '%s,"stream":true}' "$chat" | check stream 200 'data: \[DONE\]' || failed=1
+# A rejected stream is an error status, not an empty 200 stream.
+rejected='{"model":"gpt-rejected","messages":[{"role":"user","content":"hi"}]'
+printf '%s}' "$rejected" | check rejected 502 'upstream_auth_failed' || failed=1
+printf '%s,"stream":true}' "$rejected" | check rejected-stream 502 'upstream_auth_failed' || failed=1
 printf '%s}' "$chat" | check unary-after-stream 200 'Hello, streaming world!' || failed=1
 
 metrics=$(curl -s "$url/metrics" | grep '^opengateway_tokens_total')

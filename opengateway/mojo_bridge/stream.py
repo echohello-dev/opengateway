@@ -4,7 +4,10 @@ The Mojo ``/v1/chat/completions`` handler calls ``start_streaming_chat``
 for requests with ``stream: true``. Validation (auth, model access,
 budget, cost cap) runs synchronously on the calling thread so a bad
 request fails before any SSE headers are written; only the upstream
-HTTP call moves to a background thread.
+HTTP call moves to a background thread. The caller then waits for the
+first upstream frame, so a provider that rejects the request or times
+out is still an HTTP error rather than an empty 200 stream. A failure
+after that is sent as one in-stream error event before ``[DONE]``.
 
 The background thread drives the async provider's ``chat_stream``
 generator and pushes OpenAI-shaped SSE frames (``data: {...}\\n\\n``)
@@ -17,6 +20,7 @@ memory without bound.
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
@@ -24,7 +28,13 @@ import time
 from typing import Any
 
 from opengateway.config import RouteRule
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.errors import (
+    UPSTREAM_MESSAGE,
+    ProviderNotConfiguredError,
+    UpstreamError,
+    upstream_envelope,
+    upstream_error_code,
+)
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -39,6 +49,7 @@ from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     chat_stream_with_fallback,
+    first_frame_deadline_s,
     resolve_route,
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
@@ -55,6 +66,9 @@ _EOF = 2
 
 _QUEUE_MAXSIZE = 64
 _DONE_FRAME = "data: [DONE]\n\n"
+# The generator cancels itself at its first-frame deadline. The waiting thread
+# allows it this much longer, as a backstop against a stuck pump.
+_PUMP_GRACE_S = 5.0
 
 
 def _extract_usage(chunk: str) -> dict[str, int] | None:
@@ -67,8 +81,6 @@ def _extract_usage(chunk: str) -> dict[str, int] | None:
     """
     if '"usage"' not in chunk:
         return None
-    import json
-
     try:
         raw = json.loads(chunk).get("usage")
     except json.JSONDecodeError:
@@ -130,6 +142,17 @@ class StreamHandle:
         self._logged = False
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
+        # Set once the stream is known to have started or failed.
+        self._ready = threading.Event()
+        self._failure: BaseException | None = None
+
+    def wait_until_started(self, timeout_s: float) -> None:
+        """Block until the first upstream frame, or raise why there is none."""
+        if not self._ready.wait(timeout_s):
+            self.cancel()
+            raise UpstreamError("no upstream frame before the deadline", "upstream_timeout")
+        if self._failure is not None:
+            raise self._failure
 
     # ── Mojo-facing surface ──────────────────────────────────────────
 
@@ -208,6 +231,7 @@ class StreamHandle:
                 if found is not None:
                     self._usage = found
                 self._offer(format_data_event(chunk))
+                self._ready.set()
             self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
             logger.warning(
@@ -219,23 +243,33 @@ class StreamHandle:
                 },
                 exc_info=exc.original,
             )
-            # We've already committed to a stream response, so we
-            # can't switch to a JSON error envelope. Close the stream
-            # cleanly with the canonical terminator and let the
-            # client surface the truncation.
-            if not self._cancel.is_set():
-                self._offer(_DONE_FRAME)
-        except Exception:
+            code = upstream_error_code(exc.original)
+            self._fail(UpstreamError(UPSTREAM_MESSAGE, code), code)
+        except Exception as exc:
             logger.exception("upstream streaming failure")
-            if not self._cancel.is_set():
-                self._offer(_DONE_FRAME)
+            self._fail(exc, upstream_error_code(exc))
         finally:
-            total_tokens = self._usage["total_tokens"] if self._usage else 0
-            if not self._cancel.is_set():
-                record_usage_for(self._key_id, total_tokens)
-                if self._model:
-                    observe_bridge_tokens(self._model, total_tokens)
-            self._emit_log()
+            self._ready.set()
+            # Nothing was sent, so the caller answers with an error status
+            # and logs it. There is no usage to record.
+            if self._failure is None:
+                self._finish()
+
+    def _fail(self, failure: BaseException, code: str) -> None:
+        if not self._ready.is_set():
+            self._failure = failure
+        elif not self._cancel.is_set():
+            # The 200 is already sent: report the failure inside the stream.
+            self._offer(format_data_event(json.dumps(upstream_envelope(code))))
+            self._offer(_DONE_FRAME)
+
+    def _finish(self) -> None:
+        total_tokens = self._usage["total_tokens"] if self._usage else 0
+        if not self._cancel.is_set():
+            record_usage_for(self._key_id, total_tokens)
+            if self._model:
+                observe_bridge_tokens(self._model, total_tokens)
+        self._emit_log()
 
     def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
         """Put ``item`` on the queue with backpressure, respecting cancel.
@@ -323,6 +357,7 @@ def start_streaming_chat(
         route=route,
     )
     handle.start()
+    handle.wait_until_started(first_frame_deadline_s() + _PUMP_GRACE_S)
     return {"status": 200, "handle": handle}
 
 
