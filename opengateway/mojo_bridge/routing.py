@@ -26,7 +26,7 @@ from typing import Any
 import httpx
 
 from opengateway.config import RouteRule, get_settings
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.errors import ProviderNotConfiguredError, UpstreamError, upstream_error_code
 from opengateway.providers.base import BaseProvider
 from opengateway.providers.registry import HOSTED_BASE_URLS, hosted_name
 
@@ -313,9 +313,12 @@ async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIE
             # the bridge should return 502 upstream_error, not 500
             # internal_error, since this is the provider failing, not
             # us.
-            raise RuntimeError(
-                f"upstream provider {provider_module} returned {exc.response.status_code}"
+            raise UpstreamError(
+                f"upstream provider {provider_module} returned {exc.response.status_code}",
+                upstream_error_code(exc),
             ) from exc
+        if isinstance(exc, json.JSONDecodeError):
+            raise _provider_failure(provider_module, exc) from exc
         raise
     finally:
         await _close_provider(provider)
@@ -350,19 +353,21 @@ async def chat_with_fallback(
         try:
             result = await _provider_chat(fallback_module, body)
             return result, fallback_module
-        except ProviderNotConfiguredError as missing_key:
+        except ProviderNotConfiguredError:
             # The primary already failed. A fallback with no key is still
             # an upstream failure, not a missing-key configuration error.
-            failure = _provider_failure(fallback_module, missing_key)
+            failure = _provider_failure(fallback_module, primary_exc.original)
             raise failure from primary_exc.original
         except _RetryableError as fallback_exc:
             failure = _provider_failure(fallback_module, fallback_exc.original)
             raise failure from primary_exc.original
 
 
-def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
-    """Build the ``RuntimeError`` the bridge maps to 502. Caller does the raise."""
-    return RuntimeError(f"upstream provider {provider_module} failed: {exc!r}")
+def _provider_failure(provider_module: str, exc: BaseException) -> UpstreamError:
+    """Build the error both servers map to 502. Caller does the raise."""
+    return UpstreamError(
+        f"upstream provider {provider_module} failed: {exc!r}", upstream_error_code(exc)
+    )
 
 
 # ── Streaming variant (pre-first-frame fallback only) ─────────────────────

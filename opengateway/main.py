@@ -16,9 +16,12 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import RouteRule, get_settings
 from opengateway.errors import (
+    UPSTREAM_MESSAGE,
     ProviderAdapterMissingError,
     error_envelope,
     error_type_for_status,
+    upstream_envelope,
+    upstream_error_code,
 )
 from opengateway.log_setup import configure_logging, uvicorn_log_level
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
@@ -54,6 +57,16 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
 
     model_config = ConfigDict(extra="allow")
+
+
+class _UpstreamHTTPException(HTTPException):
+    """A 502 that carries the upstream ``error.code``."""
+
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__(status_code=502, detail=UPSTREAM_MESSAGE)
+        self.code = upstream_error_code(
+            exc.original if isinstance(exc, StreamFallbackError) else exc
+        )
 
 
 # --- Dependencies ---
@@ -113,6 +126,8 @@ async def _relay_chat_stream(
                     yield format_data_event(chunk)
         except StreamFallbackError as exc:
             on_mid_stream_error(exc)
+            envelope = upstream_envelope(upstream_error_code(exc.original))
+            yield format_data_event(json.dumps(envelope))
         except (GeneratorExit, asyncio.CancelledError):
             client_gone = True
             raise
@@ -164,10 +179,14 @@ def _error_message(detail: object) -> str:
 
 @app.exception_handler(HTTPException)
 async def openai_error_envelope(_request: Request, exc: HTTPException) -> JSONResponse:
-    """Match the Mojo bridge: ``{"error": {"message", "type"}}``."""
+    """Match the Mojo bridge: ``{"error": {"message", "type", "code"?}}``."""
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_envelope(error_type_for_status(exc.status_code), _error_message(exc.detail)),
+        content=error_envelope(
+            error_type_for_status(exc.status_code),
+            _error_message(exc.detail),
+            getattr(exc, "code", None),
+        ),
         headers=exc.headers,
     )
 
@@ -322,7 +341,7 @@ async def _complete_chat(
                 fallback=fallback_module,
                 error=str(exc),
             )
-            raise HTTPException(status_code=502, detail="upstream provider error") from exc
+            raise _UpstreamHTTPException(exc) from exc
 
         def _log_mid_stream(exc: StreamFallbackError) -> None:
             logger.warning(
@@ -365,7 +384,7 @@ async def _complete_chat(
             fallback=fallback_module,
             error=str(exc),
         )
-        raise HTTPException(status_code=502, detail="upstream provider error") from exc
+        raise _UpstreamHTTPException(exc) from exc
 
     if used_module != primary_module:
         logger.info(
