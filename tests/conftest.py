@@ -12,6 +12,7 @@ in pydantic-settings).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -23,8 +24,22 @@ from opengateway.credentials.pools import reset_pool_manager
 from opengateway.credentials.workload import reset_workload_cache
 from opengateway.otel import reset_otel_exporter
 
+# Stable verifier pepper for the test process. Set at import time too so
+# module-level test constants (``_hash_key(TENANT_KEY)``) agree with the
+# per-test settings snapshot.
+_TEST_VERIFIER_ROOT = "test-verifier-root-0123456789abcdef0123456789abcdef"
+os.environ["VERIFIER_ROOT"] = _TEST_VERIFIER_ROOT
+
 _GATEWAY_ENV_VARS = (
     "ROOT_KEY",
+    "VERIFIER_ROOT",
+    "API_KEY_PEPPER",
+    "VERIFIER_ROOT_PREVIOUS",
+    "API_KEY_PEPPER_PREVIOUS",
+    "FINGERPRINT_KEY",
+    "KEY_HASH_LEGACY_UNTIL",
+    "KEY_ROTATION_GRACE_SECONDS",
+    "KEY_ROTATION_MAX_GRACE_SECONDS",
     "OG_ALLOW_INSECURE_DEV_DEFAULTS",
     "ALLOW_INSECURE_DEV_DEFAULTS",
     "REQUIRE_AUTH",
@@ -49,7 +64,9 @@ _GATEWAY_ENV_VARS = (
     "ENABLE_METRICS",
     "CREDENTIAL_STORE_PATH",
     "CREDENTIAL_KEK_FILE",
+    "CREDENTIAL_KEK_FILE_PREVIOUS",
     "CREDENTIAL_KMS_KEY_ID",
+    "CREDENTIAL_KMS_KEY_ID_PREVIOUS",
     "CREDENTIAL_KMS_REGION",
     "PROVIDER_KEY_POOLS_FILE",
     "PROVIDER_KEY_POOLS_JSON",
@@ -251,6 +268,7 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     monkeypatch.chdir(tmp_path)
     for var in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    os.environ["VERIFIER_ROOT"] = _TEST_VERIFIER_ROOT
     from opengateway.alerts import reset_delivery_state
     from opengateway.budgets import reset_concurrency_state, reset_store_cache
     from opengateway.response_store import reset_response_store_cache

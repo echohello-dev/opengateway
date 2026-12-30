@@ -12,7 +12,7 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -182,3 +182,26 @@ class EncryptedFileCredentialStore:
             del records[name]
             self._write_all(records)
             return True
+
+    def transform_records(
+        self,
+        transform: Callable[[StoredCredentialRecord], StoredCredentialRecord],
+    ) -> int:
+        """Apply ``transform(record) -> record`` atomically under one lock.
+
+        Returns the number of records changed. Any exception aborts the whole
+        rewrite without touching the on-disk file.
+        """
+        with self._lock, _locked_store_file(self.path, exclusive=True):
+            records = self._read_all()
+            changed = 0
+            rewritten: dict[str, StoredCredentialRecord] = {}
+            for name in sorted(records):
+                current = records[name]
+                updated = transform(current)
+                if updated != current:
+                    changed += 1
+                rewritten[updated.name] = updated
+            if changed:
+                self._write_all(rewritten)
+            return changed

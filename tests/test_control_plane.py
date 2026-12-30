@@ -169,7 +169,8 @@ def test_key_secret_shown_once_and_state_transitions(client: TestClient) -> None
     secret = created["secret"]
     key_id = created["id"]
     assert secret.startswith("sk-og-")
-    assert created["fingerprint"] in secret or "..." in created["fingerprint"]
+    assert created["fingerprint"].startswith("fp_")
+    assert secret not in created["fingerprint"]
 
     listed = client.get("/admin/v1/keys", headers=ROOT)
     assert listed.status_code == 200
@@ -194,7 +195,9 @@ def test_key_secret_shown_once_and_state_transitions(client: TestClient) -> None
     assert enabled.status_code == 200
     assert enabled.json()["key"]["status"] == "active"
 
-    rotated = client.post(f"/admin/v1/keys/{key_id}/rotate", headers=ROOT, json={})
+    rotated = client.post(
+        f"/admin/v1/keys/{key_id}/rotate", headers=ROOT, json={"grace_seconds": 0}
+    )
     assert rotated.status_code == 200
     new_secret = rotated.json()["key"]["secret"]
     assert new_secret != secret
@@ -509,7 +512,11 @@ def test_admin_key_lifecycle_and_authz_matrix(client: TestClient) -> None:
     admin_key = _admin_key(client, session, "operator")
     headers = {"Authorization": f"Bearer {admin_key['secret']}"}
     assert client.get("/admin/v1/workspaces", headers=headers).status_code == 200
-    rotated = client.post(f"/admin/v1/admin-keys/{admin_key['id']}/rotate", headers=session)
+    rotated = client.post(
+        f"/admin/v1/admin-keys/{admin_key['id']}/rotate",
+        headers=session,
+        json={"grace_seconds": 0},
+    )
     assert rotated.status_code == 200
     new_secret = rotated.json()["admin_key"]["secret"]
     assert (

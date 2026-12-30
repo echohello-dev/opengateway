@@ -1520,6 +1520,41 @@ async def put_provider_credential(
     return {"credential": summary.to_dict()}
 
 
+@app.post("/admin/v1/provider-credentials/reseal")
+async def reseal_provider_credentials(
+    request: Request,
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
+) -> dict[str, Any]:
+    """Re-encrypt stored provider credential envelopes to the current AEAD format/KEK."""
+    raw = await request.body()
+    body: dict[str, Any] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise InvalidRequestError("request body must be a JSON object") from exc
+        if not isinstance(parsed, dict):
+            raise InvalidRequestError("request body must be a JSON object")
+        body = parsed
+    service = _credential_service()
+    try:
+        result: dict[str, Any] = service.reseal_credentials(force=bool(body.get("force", False)))
+    except Exception as exc:
+        raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.reseal",
+        "provider-credentials",
+        details={
+            "resealed": result["resealed"],
+            "total": result["total"],
+            "remaining_legacy": result["remaining_legacy"],
+            "force": bool(body.get("force", False)),
+        },
+    )
+    return result
+
+
 @app.delete("/admin/v1/provider-credentials/{name}")
 async def delete_provider_credential(
     name: str,

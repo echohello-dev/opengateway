@@ -13,13 +13,15 @@ SCIM tokens are created, rotated and revoked through the management API:
 |---|---|---|
 | `POST` | `/admin/v1/scim-tokens` | Create `{name?, expires_at?}`; returns `scim_token.token` once (prefix `scim_`). |
 | `GET` | `/admin/v1/scim-tokens` | List metadata/fingerprints; filters `status`, cursor pagination. |
-| `POST` | `/admin/v1/scim-tokens/{id}/rotate` | Replace the token secret; returns the new secret once. Old token stops working immediately. Revoked tokens cannot be rotated. |
+| `POST` | `/admin/v1/scim-tokens/{id}/rotate` | Rotate the token secret with optional `{grace_seconds}` overlap (default `KEY_ROTATION_GRACE_SECONDS`, `0` for immediate cutover); returns the new secret once. Old token stays valid until grace expiry. Revoked tokens cannot be rotated. |
 | `POST` | `/admin/v1/scim-tokens/{id}/revoke` | Terminal revoked state. |
 
 Creation, rotation and revocation require a dashboard session with org
 `owner`/`admin` (root key and admin keys receive `403 session_required`).
-Only a SHA-256 hash and a non-secret fingerprint are stored; the full token is
-shown once. Setting `SCIM_ENABLED=false` disables `/scim/v2` authentication
+Only a versioned peppered HMAC-SHA256 hash (`hmac-sha256:v1:<key_id>:<digest>`)
+and a non-secret HMAC fingerprint (`fp_...`) are stored; the full token is
+shown once. Legacy SHA-256 hashes are accepted during the backward-verification
+window and upgraded on successful authentication. Setting `SCIM_ENABLED=false` disables `/scim/v2` authentication
 (returns a SCIM error), and `SCIM_TOKEN_PREFIX` defaults to `scim_`.
 
 Use the token as `Authorization: Bearer scim_...` on `/scim/v2/...` only.

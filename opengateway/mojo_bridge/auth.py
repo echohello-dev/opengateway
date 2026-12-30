@@ -17,12 +17,17 @@ Lookup order:
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from opengateway.config import get_settings
 from opengateway.errors import InvalidApiKeyError
+from opengateway.key_hashes import (
+    constant_time_equals,
+    hash_secret,
+    secret_hash_candidates,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,9 +66,8 @@ def authenticate_token(token: str | None) -> AuthResult:
     if not token or not token.strip():
         raise InvalidApiKeyError("missing or malformed authorization header")
     token = token.strip()
-    key_hash = _hash_key(token)
 
-    if key_hash == _hash_key(settings.root_key):
+    if constant_time_equals(token, settings.root_key):
         return AuthResult(
             key_id="root",
             name="root",
@@ -80,7 +84,7 @@ def authenticate_token(token: str | None) -> AuthResult:
     # request time. They are deliberately not cached here.
     from opengateway.control_plane.service import get_control_plane_service
 
-    cp_key = get_control_plane_service().lookup_inference_key(key_hash)
+    cp_key = get_control_plane_service().lookup_inference_token(token)
     if cp_key is not None:
         return AuthResult(
             key_id=str(cp_key["key_id"]),
@@ -99,7 +103,7 @@ def authenticate_token(token: str | None) -> AuthResult:
             role=cp_key.get("role"),
         )
 
-    record = _lookup_virtual_key(key_hash)
+    record = _lookup_virtual_key_candidates(secret_hash_candidates(token, settings))
     if record is None:
         raise InvalidApiKeyError("invalid virtual key")
     return record
@@ -123,14 +127,29 @@ def auth_result_to_dict(auth: AuthResult) -> dict[str, Any]:
 
 
 def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
+    return _lookup_virtual_key_candidates([key_hash])
+
+
+def _lookup_virtual_key_candidates(candidates: list[str]) -> AuthResult | None:
     from opengateway.mojo_bridge.db import get_store
 
     store = get_store()
     if store is None:
         return None
-    record = store.lookup(key_hash)
+    record = None
+    matched_hash: str | None = None
+    for candidate in candidates:
+        record = store.lookup(candidate)
+        if record is not None:
+            matched_hash = candidate
+            break
     if record is None:
         return None
+    if matched_hash is not None and matched_hash != candidates[0]:
+        updater = getattr(store, "update_key_hash", None)
+        if callable(updater):
+            with contextlib.suppress(Exception):
+                updater(record.key_id, matched_hash, candidates[0])
 
     return AuthResult(
         key_id=record.key_id,
@@ -161,4 +180,4 @@ def _extract_bearer(authorization: str | None) -> str | None:
 
 
 def _hash_key(key: str) -> str:
-    return hashlib.sha256(key.encode()).hexdigest()[:32]
+    return hash_secret(key, get_settings())

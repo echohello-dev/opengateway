@@ -23,6 +23,8 @@ from opengateway.credentials.crypto import (
     decrypt_credential,
     encrypt_credential,
     get_key_wrapper,
+    is_legacy_envelope,
+    reseal_credential,
 )
 from opengateway.credentials.models import (
     CREDENTIAL_KINDS,
@@ -128,6 +130,8 @@ class CredentialService:
                 kms_key_id=self.settings.credential_kms_key_id,
                 kms_region=self.settings.credential_kms_region,
                 kms_client=self._kms_client,
+                previous_kek_file=self.settings.credential_kek_file_previous,
+                previous_kms_key_id=self.settings.credential_kms_key_id_previous,
             )
             self._wrapper_resolved = True
         return self._wrapper
@@ -317,6 +321,50 @@ class CredentialService:
 
     def delete_credential(self, name: str) -> bool:
         return self.store.delete_record(name)
+
+    def reseal_credentials(self, *, force: bool = False) -> dict[str, Any]:
+        """Re-encrypt stored envelopes to the current AEAD format and primary KEK.
+
+        Records already using the current format and KEK are skipped unless
+        ``force`` is true. The rewrite is atomic: a failure on any record
+        leaves the store file untouched.
+        """
+        wrapper = self._require_wrapper()
+        now = _now_iso()
+
+        def _transform(record: StoredCredentialRecord) -> StoredCredentialRecord:
+            needs_reseal = (
+                force
+                or is_legacy_envelope(record.envelope)
+                or record.envelope.get("key_id") != wrapper.key_id
+            )
+            if not needs_reseal:
+                return record
+            envelope = reseal_credential(wrapper, record.envelope, credential_name=record.name)
+            return StoredCredentialRecord(
+                name=record.name,
+                provider=record.provider,
+                kind=record.kind,
+                envelope=envelope,
+                created_at=record.created_at,
+                updated_at=now,
+                companion_keys=record.companion_keys,
+            )
+
+        resealed = self.store.transform_records(_transform)
+        records = self.store.list_records()
+        remaining = sum(
+            1
+            for record in records
+            if is_legacy_envelope(record.envelope)
+            or record.envelope.get("key_id") != wrapper.key_id
+        )
+        return {
+            "resealed": resealed,
+            "total": len(records),
+            "remaining_legacy": remaining,
+            "key_id": wrapper.key_id,
+        }
 
     # ── Resolution ───────────────────────────────────────────────────────
 

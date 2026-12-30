@@ -136,8 +136,8 @@ gateway:
 #
 # Secret keys provisioned:
 #   master-key        -> ROOT_KEY (current gateway admin/sign-in key)
-#   fingerprint-key   -> FINGERPRINT_KEY (reserved; audit caller identity)
-#   verifier-root     -> VERIFIER_ROOT (reserved; API key/session verify)
+#   fingerprint-key   -> FINGERPRINT_KEY (HMAC key for non-secret key fingerprints)
+#   verifier-root     -> VERIFIER_ROOT (server-side pepper for HMAC-SHA256 key/session hashing)
 #   password-pepper   -> PASSWORD_PEPPER (reserved; password hashing)
 #   openai-api-key    -> OPENAI_API_KEY
 #   anthropic-api-key -> ANTHROPIC_API_KEY
@@ -159,9 +159,9 @@ secrets:
 #   file: mounted from a volume claim (use ReadWriteMany for replicas on
 #         different nodes) or an existing claim.
 #   kms:  AWS KMS key fetched via workload identity / IRSA.
-# The current gateway does not yet read provider credentials from an
-# encrypted store (issue #137); the env/mount contract is wired so the
-# deployment posture and backup procedures are ready for it.
+# Credentials are stored as AES-256-GCM envelopes (v2) using this KEK; legacy
+# v1 envelopes decrypt for migration and are resealed with
+# `python -m opengateway.migrate reseal-credentials` (or the admin reseal endpoint).
 credentialKek:
   mode: file
   mountPath: /etc/opengateway/kek

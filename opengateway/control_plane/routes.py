@@ -667,6 +667,8 @@ async def create_key(
             max_cost_usd=body.get("max_cost_usd"),
             rpm_limit=body.get("rpm_limit"),
             tpm_limit=body.get("tpm_limit"),
+            auto_rotate=body.get("auto_rotate", False),
+            rotation_interval_days=body.get("rotation_interval_days"),
         )
     except Exception as exc:
         raise _handle(exc) from exc
@@ -751,11 +753,36 @@ async def rotate_key(
             key_id,
             expires_at=body.get("expires_at"),
             lifetime_days=body.get("lifetime_days"),
+            grace_seconds=body.get(
+                "grace_seconds", body.get("grace_period_seconds", body.get("overlap_seconds"))
+            ),
             acknowledge=body.get("acknowledge"),
         )
     except Exception as exc:
         raise _handle(exc) from exc
     return {"key": rotated}
+
+
+@router.post("/keys/rotate-due")
+async def rotate_due_keys(
+    principal: AdminPrincipal = Depends(require_scope("keys:write")),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return service.rotate_due_keys(principal)
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.post("/keys/cleanup-grace")
+async def cleanup_grace_hashes(
+    principal: AdminPrincipal = Depends(require_scope("keys:write")),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return service.cleanup_expired_grace_hashes(principal)
+    except Exception as exc:
+        raise _handle(exc) from exc
 
 
 @router.post("/keys/{key_id}/enable")
@@ -869,12 +896,22 @@ async def get_admin_key(
 @router.post("/admin-keys/{admin_key_id}/rotate")
 async def rotate_admin_key(
     admin_key_id: str,
+    request: Request,
     principal: AdminPrincipal = Depends(require_admin),
 ) -> dict[str, Any]:
+    body = await _read_object(request, allow_empty=True)
     service = _service()
     try:
         service.authorize_scope(principal, "admin_keys:write")
-        return {"admin_key": service.rotate_admin_key(principal, admin_key_id)}
+        return {
+            "admin_key": service.rotate_admin_key(
+                principal,
+                admin_key_id,
+                grace_seconds=body.get(
+                    "grace_seconds", body.get("grace_period_seconds", body.get("overlap_seconds"))
+                ),
+            )
+        }
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -1186,11 +1223,21 @@ async def list_scim_tokens(
 @router.post("/scim-tokens/{token_id}/rotate")
 async def rotate_scim_token(
     token_id: str,
+    request: Request,
     principal: AdminPrincipal = Depends(require_admin),
 ) -> dict[str, Any]:
+    body = await _read_object(request, allow_empty=True)
     service = _service()
     try:
-        return {"scim_token": service.rotate_scim_token(principal, token_id)}
+        return {
+            "scim_token": service.rotate_scim_token(
+                principal,
+                token_id,
+                grace_seconds=body.get(
+                    "grace_seconds", body.get("grace_period_seconds", body.get("overlap_seconds"))
+                ),
+            )
+        }
     except Exception as exc:
         raise _handle(exc) from exc
 

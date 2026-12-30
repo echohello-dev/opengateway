@@ -5,21 +5,21 @@ record. The data key is wrapped by the configured key-encryption key
 (KEK): either a file on a shared volume hold-out path (``CREDENTIAL_KEK_FILE``)
 or an AWS KMS key (``CREDENTIAL_KMS_KEY_ID``).
 
-The authenticated stream cipher here is built from stdlib primitives only:
-HMAC-SHA256 in counter mode supplies the keystream, and a separate
-HMAC-SHA256 key authenticates the nonce and ciphertext (encrypt-then-MAC).
-It is versioned (``v: 1``) so a future implementation can migrate records
-without guessing at the envelope format.
+New envelopes use AES-256-GCM via the vetted ``cryptography`` library with a
+fresh random 96-bit nonce per seal, a 128-bit authentication tag, and the
+credential name + KEK id as authenticated associated data (AAD). The envelope
+format is versioned (``v: 2``). Legacy v1 envelopes produced by the previous
+HMAC-SHA256 counter-mode construction remain decryptable for migration and are
+re-sealed to v2 via :func:`reseal_credential` / the credential service reseal
+path.
 
 Security properties:
-- unique 128-bit random nonce per seal, so a data key is never reused with
-  the same keystream;
-- separate encryption and MAC keys derived from the key material;
-- constant-time tag comparison;
-- a wrong KEK fails before the credential payload is decrypted;
-- the credential name and KEK id are bound as authenticated data (MAC AAD
-  for file/derived KEKs, KMS ``EncryptionContext`` + explicit ``KeyId`` for
-  KMS), so envelopes cannot be swapped between records.
+- unique 96-bit random nonce per seal under a per-record random data key;
+- standard AES-256-GCM authentication (tamper and wrong-key detection);
+- the credential name and KEK id are bound as AAD (KMS ``EncryptionContext`` +
+  explicit ``KeyId`` for KMS), so envelopes cannot be swapped between records;
+- KEK rotation can supply a previous KEK for decryption while new writes use
+  the current primary KEK.
 """
 
 from __future__ import annotations
@@ -33,6 +33,15 @@ import secrets
 import stat
 from pathlib import Path
 from typing import Any, Protocol
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+ENVELOPE_VERSION = 2
+SEALED_VERSION = 2
+AEAD_ALGORITHM = "aes-256-gcm"
+LEGACY_SEALED_VERSION = 1
+LEGACY_ENVELOPE_VERSION = 1
 
 
 class CredentialCryptoError(Exception):
@@ -58,14 +67,46 @@ def _b64d(data: str) -> bytes:
         raise CredentialDecryptionError("malformed encrypted credential") from exc
 
 
-def _derive_keys(key_material: bytes) -> tuple[bytes, bytes]:
+def _aead_key(key_material: bytes) -> bytes:
+    return hashlib.sha256(b"opengateway-credential-aead-v2\x00" + key_material).digest()
+
+
+def _context_bytes(context: dict[str, str] | None) -> bytes:
+    if not context:
+        return b""
+    return json.dumps(context, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _seal(
+    key_material: bytes,
+    plaintext: bytes,
+    *,
+    context: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    nonce = secrets.token_bytes(12)
+    aad = _context_bytes(context)
+    combined = AESGCM(_aead_key(key_material)).encrypt(nonce, plaintext, aad)
+    ciphertext, tag = combined[:-16], combined[-16:]
+    return {
+        "v": SEALED_VERSION,
+        "alg": AEAD_ALGORITHM,
+        "nonce": _b64e(nonce),
+        "ciphertext": _b64e(ciphertext),
+        "tag": _b64e(tag),
+    }
+
+
+# ── Legacy v1 construction (decrypt/migration only) ─────────────────────────
+
+
+def _derive_legacy_keys(key_material: bytes) -> tuple[bytes, bytes]:
     master = hashlib.sha256(b"opengateway-credential-kek-v1\x00" + key_material).digest()
     enc_key = hmac.new(master, b"encryption", hashlib.sha256).digest()
     mac_key = hmac.new(master, b"authentication", hashlib.sha256).digest()
     return enc_key, mac_key
 
 
-def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+def _legacy_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     chunks: list[bytes] = []
     produced = 0
     counter = 0
@@ -81,39 +122,58 @@ def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return b"".join(chunks)[:length]
 
 
-def _context_bytes(context: dict[str, str] | None) -> bytes:
-    if not context:
-        return b""
-    return json.dumps(context, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
-def _tag_payload(aad: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
+def _legacy_tag_payload(aad: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
     return b"ogenc1\x00" + len(aad).to_bytes(4, "big") + aad + nonce + ciphertext
 
 
-def _seal(
+def _seal_legacy_v1(
     key_material: bytes,
     plaintext: bytes,
     *,
     context: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Produce a legacy v1 sealed payload (used only to build migration fixtures)."""
     nonce = secrets.token_bytes(16)
-    enc_key, mac_key = _derive_keys(key_material)
-    stream = _keystream(enc_key, nonce, len(plaintext))
+    enc_key, mac_key = _derive_legacy_keys(key_material)
+    stream = _legacy_keystream(enc_key, nonce, len(plaintext))
     ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream, strict=True))
     aad = _context_bytes(context)
     tag = hmac.new(
         mac_key,
-        _tag_payload(aad, nonce, ciphertext),
+        _legacy_tag_payload(aad, nonce, ciphertext),
         hashlib.sha256,
     ).digest()
     return {
-        "v": 1,
+        "v": LEGACY_SEALED_VERSION,
         "alg": "hmac-sha256-ctr+hmac-sha256",
         "nonce": _b64e(nonce),
         "ciphertext": _b64e(ciphertext),
         "tag": _b64e(tag),
     }
+
+
+def _open_legacy_v1(
+    key_material: bytes,
+    sealed: dict[str, Any],
+    *,
+    context: dict[str, str] | None = None,
+) -> bytes:
+    nonce = _b64d(str(sealed.get("nonce", "")))
+    if len(nonce) != 16:
+        raise CredentialDecryptionError("malformed encrypted credential nonce")
+    ciphertext = _b64d(str(sealed.get("ciphertext", "")))
+    tag = _b64d(str(sealed.get("tag", "")))
+    enc_key, mac_key = _derive_legacy_keys(key_material)
+    aad = _context_bytes(context)
+    expected = hmac.new(
+        mac_key,
+        _legacy_tag_payload(aad, nonce, ciphertext),
+        hashlib.sha256,
+    ).digest()
+    if not hmac.compare_digest(expected, tag):
+        raise CredentialDecryptionError("credential decryption failed: key mismatch or tamper")
+    stream = _legacy_keystream(enc_key, nonce, len(ciphertext))
+    return bytes(a ^ b for a, b in zip(ciphertext, stream, strict=True))
 
 
 def _open(
@@ -122,24 +182,27 @@ def _open(
     *,
     context: dict[str, str] | None = None,
 ) -> bytes:
-    if sealed.get("v") != 1:
+    version = sealed.get("v")
+    if version == LEGACY_SEALED_VERSION:
+        return _open_legacy_v1(key_material, sealed, context=context)
+    if version != SEALED_VERSION:
         raise CredentialDecryptionError("unsupported encrypted credential version")
+    if sealed.get("alg") not in (None, AEAD_ALGORITHM):
+        raise CredentialDecryptionError("unsupported encrypted credential algorithm")
     nonce = _b64d(str(sealed.get("nonce", "")))
-    if len(nonce) != 16:
+    if len(nonce) != 12:
         raise CredentialDecryptionError("malformed encrypted credential nonce")
     ciphertext = _b64d(str(sealed.get("ciphertext", "")))
     tag = _b64d(str(sealed.get("tag", "")))
-    enc_key, mac_key = _derive_keys(key_material)
+    if len(tag) != 16:
+        raise CredentialDecryptionError("malformed encrypted credential tag")
     aad = _context_bytes(context)
-    expected = hmac.new(
-        mac_key,
-        _tag_payload(aad, nonce, ciphertext),
-        hashlib.sha256,
-    ).digest()
-    if not hmac.compare_digest(expected, tag):
-        raise CredentialDecryptionError("credential decryption failed: key mismatch or tamper")
-    stream = _keystream(enc_key, nonce, len(ciphertext))
-    return bytes(a ^ b for a, b in zip(ciphertext, stream, strict=True))
+    try:
+        return AESGCM(_aead_key(key_material)).decrypt(nonce, ciphertext + tag, aad)
+    except InvalidTag as exc:
+        raise CredentialDecryptionError(
+            "credential decryption failed: key mismatch or tamper"
+        ) from exc
 
 
 def credential_context(credential_name: str, key_id: str) -> dict[str, str]:
@@ -332,6 +395,57 @@ class AwsKmsWrapper:
         return bytes(plaintext)
 
 
+class RotatingKeyWrapper:
+    """Primary KEK for new writes plus previous KEYs accepted for reads."""
+
+    def __init__(
+        self,
+        primary: KeyWrapper,
+        previous: list[KeyWrapper] | None = None,
+    ) -> None:
+        self.primary = primary
+        self.key_id = primary.key_id
+        self.wrappers: list[KeyWrapper] = [primary, *(previous or [])]
+
+    def wrapper_for(self, key_id: str) -> KeyWrapper | None:
+        for candidate in self.wrappers:
+            if candidate.key_id == key_id:
+                return candidate
+        return None
+
+    def wrap(
+        self,
+        data_key: bytes,
+        *,
+        context: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return self.primary.wrap(data_key, context=context)
+
+    def unwrap(
+        self,
+        wrapped: dict[str, Any],
+        *,
+        context: dict[str, str] | None = None,
+    ) -> bytes:
+        last_error: Exception | None = None
+        for candidate in self.wrappers:
+            try:
+                return candidate.unwrap(wrapped, context=context)
+            except CredentialCryptoError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise CredentialDecryptionError("unsupported KEK wrap format")
+
+
+def _wrapper_for_key_id(wrapper: KeyWrapper, key_id: str) -> KeyWrapper | None:
+    if isinstance(wrapper, RotatingKeyWrapper):
+        return wrapper.wrapper_for(key_id)
+    if wrapper.key_id == key_id:
+        return wrapper
+    return None
+
+
 def generate_kek_file(path: str | Path) -> bytes:
     """Create a new random 256-bit KEK file with owner-only permissions.
 
@@ -358,17 +472,44 @@ def get_key_wrapper(
     kms_key_id: str | None,
     kms_region: str | None = None,
     kms_client: Any | None = None,
+    previous_kek_file: str | None = None,
+    previous_kms_key_id: str | None = None,
 ) -> KeyWrapper | None:
     """Resolve the configured KEK wrapper, or ``None`` when unset."""
     if kek_file and kms_key_id:
         raise CredentialConfigurationError(
             "configure either CREDENTIAL_KEK_FILE or CREDENTIAL_KMS_KEY_ID, not both"
         )
+    if previous_kek_file and previous_kms_key_id:
+        raise CredentialConfigurationError(
+            "configure either CREDENTIAL_KEK_FILE_PREVIOUS or "
+            "CREDENTIAL_KMS_KEY_ID_PREVIOUS, not both"
+        )
+    primary: KeyWrapper | None
     if kms_key_id:
-        return AwsKmsWrapper(kms_key_id, kms_region, client=kms_client)
-    if kek_file:
-        return FileKekWrapper(kek_file)
-    return None
+        primary = AwsKmsWrapper(kms_key_id, kms_region, client=kms_client)
+    elif kek_file:
+        primary = FileKekWrapper(kek_file)
+    else:
+        primary = None
+    previous: list[KeyWrapper] = []
+    if previous_kms_key_id:
+        if not kms_key_id:
+            raise CredentialConfigurationError(
+                "CREDENTIAL_KMS_KEY_ID_PREVIOUS requires CREDENTIAL_KMS_KEY_ID"
+            )
+        previous.append(AwsKmsWrapper(previous_kms_key_id, kms_region, client=kms_client))
+    if previous_kek_file:
+        if not kek_file:
+            raise CredentialConfigurationError(
+                "CREDENTIAL_KEK_FILE_PREVIOUS requires CREDENTIAL_KEK_FILE"
+            )
+        previous.append(FileKekWrapper(previous_kek_file))
+    if primary is None:
+        return None
+    if not previous:
+        return primary
+    return RotatingKeyWrapper(primary, previous)
 
 
 def encrypt_credential(
@@ -387,8 +528,8 @@ def encrypt_credential(
     wrapped_key = wrapper.wrap(data_key, context=context)
     sealed = _seal(data_key, plaintext.encode("utf-8"), context=context)
     envelope: dict[str, Any] = {
-        "v": 1,
-        "alg": "envelope-hmac-sha256-ctr",
+        "v": ENVELOPE_VERSION,
+        "alg": "envelope-aes-256-gcm",
         "key_id": wrapper.key_id,
         "wrapped_key": wrapped_key,
         "sealed": sealed,
@@ -404,10 +545,20 @@ def decrypt_credential(
     *,
     credential_name: str = "",
 ) -> str:
-    """Decrypt an envelope produced by :func:`encrypt_credential`."""
-    if not isinstance(envelope, dict) or envelope.get("v") != 1:
+    """Decrypt an envelope produced by :func:`encrypt_credential`.
+
+    Accepts current v2 envelopes and legacy v1 envelopes for migration.
+    """
+    if not isinstance(envelope, dict) or envelope.get("v") not in (
+        ENVELOPE_VERSION,
+        LEGACY_ENVELOPE_VERSION,
+    ):
         raise CredentialDecryptionError("unsupported credential envelope")
-    if envelope.get("key_id") != wrapper.key_id:
+    envelope_key_id = envelope.get("key_id")
+    if not isinstance(envelope_key_id, str) or not envelope_key_id:
+        raise CredentialDecryptionError("malformed credential envelope")
+    selected = _wrapper_for_key_id(wrapper, envelope_key_id)
+    if selected is None:
         raise CredentialDecryptionError("stored credential was encrypted with a different KEK")
     stored_name = envelope.get("credential_name")
     if stored_name is not None and str(stored_name) != credential_name:
@@ -418,9 +569,9 @@ def decrypt_credential(
     sealed = envelope.get("sealed")
     if not isinstance(wrapped_key, dict) or not isinstance(sealed, dict):
         raise CredentialDecryptionError("malformed credential envelope")
-    context = credential_context(credential_name, wrapper.key_id)
+    context = credential_context(credential_name, envelope_key_id)
     try:
-        data_key = wrapper.unwrap(wrapped_key, context=context)
+        data_key = selected.unwrap(wrapped_key, context=context)
     except CredentialCryptoError:
         raise
     except Exception as exc:
@@ -430,3 +581,25 @@ def decrypt_credential(
         return plaintext.decode("utf-8")
     except UnicodeDecodeError as exc:  # pragma: no cover - our own ciphertext
         raise CredentialDecryptionError("decrypted credential is not valid UTF-8") from exc
+
+
+def is_legacy_envelope(envelope: dict[str, Any]) -> bool:
+    if not isinstance(envelope, dict):
+        return True
+    sealed = envelope.get("sealed")
+    return (
+        envelope.get("v") != ENVELOPE_VERSION
+        or not isinstance(sealed, dict)
+        or (sealed.get("v") != SEALED_VERSION)
+    )
+
+
+def reseal_credential(
+    wrapper: KeyWrapper,
+    envelope: dict[str, Any],
+    *,
+    credential_name: str = "",
+) -> dict[str, Any]:
+    """Decrypt an envelope and re-encrypt it with the wrapper's primary KEK/format."""
+    plaintext = decrypt_credential(wrapper, envelope, credential_name=credential_name)
+    return encrypt_credential(wrapper, plaintext, credential_name=credential_name)

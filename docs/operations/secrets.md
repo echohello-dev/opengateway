@@ -8,8 +8,8 @@ provider credentials. All replicas of a release share the same key set.
 | Key slot (Secret key) | Env var | Purpose | Consumed by current gateway? |
 |---|---|---|---|
 | `master-key` | `ROOT_KEY` (and `MASTER_KEY`) | Master/recovery/sign-in key | **Yes** — `ROOT_KEY` is the admin bearer key |
-| `fingerprint-key` | `FINGERPRINT_KEY` | Caller identity fingerprint in audit | Reserved; not read yet |
-| `verifier-root` | `VERIFIER_ROOT` | API key / session verification root | Reserved; not read yet |
+| `fingerprint-key` | `FINGERPRINT_KEY` | Non-secret HMAC fingerprints of API/admin/SCIM keys | **Yes** (falls back to `VERIFIER_ROOT`/`ROOT_KEY` when unset) |
+| `verifier-root` | `VERIFIER_ROOT` | Server-side pepper for HMAC-SHA256 hashing of API keys, admin keys, sessions, SCIM tokens, invites and device codes | **Yes** (falls back to `ROOT_KEY` when unset; set a dedicated value) |
 | `password-pepper` | `PASSWORD_PEPPER` | Password hashing pepper | Reserved; not read yet |
 | `openai-api-key` | `OPENAI_API_KEY` | Upstream OpenAI adapter key | **Yes** |
 | `anthropic-api-key` | `ANTHROPIC_API_KEY` | Upstream Anthropic adapter key | **Yes** |
@@ -20,14 +20,17 @@ Generate at least 256 bits of entropy per symmetric key, e.g.
 secret store (External Secrets, SOPS, Vault, cloud secret manager).
 Never commit values or bake keys into images.
 
-> **Current implementation note:** the gateway today reads `ROOT_KEY`
-> and `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` from the environment.
-> Virtual keys are stored as hashes in the Postgres `virtual_keys`
-> table. Audit, password login and the encrypted provider credential
-> store (issue #137) are not implemented in this release; the chart
-> already provisions the full key set and env contract so replicas share
-> one custody model and future features can read them without a chart
-> redesign. Unknown env vars are harmless (`Settings` ignores extras).
+> **Current implementation note:** `ROOT_KEY`, `VERIFIER_ROOT`,
+> `FINGERPRINT_KEY`, `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` and the
+> credential KEK env vars are read by the gateway. API keys, admin keys,
+> sessions, SCIM tokens, invites and device codes are stored as versioned
+> peppered HMAC-SHA256 hashes (`hmac-sha256:v1:<key_id>:<digest>`) rather
+> than truncated plain SHA-256. Existing legacy hashes are accepted during
+> the backward-verification window (`KEY_HASH_LEGACY_UNTIL`) and upgraded
+> in place on successful authentication; configure `VERIFIER_ROOT_PREVIOUS`
+> while rotating the verifier pepper. Audit, the encrypted provider
+> credential store and the chart's full key set are wired in. Unknown env
+> vars are harmless (`Settings` ignores extras).
 
 ## Credential KEK custody
 
@@ -60,9 +63,13 @@ kubectl -n opengateway run kek-init --rm -it --restart=Never \
 Requirements: a storage class that supports `ReadWriteMany` for
 multi-node replicas; protect the PVC with storage snapshots and include
 the KEK file in backups (see [backup-restore.md](backup-restore.md)).
-Rotate by writing a new KEK file under a new version/secret and
-re-encrypting stored credentials; the current gateway does not yet read
-the KEK so rotation tooling lands with issue #137.
+Rotate the KEK with a two-phase rollout: configure the new file as
+`CREDENTIAL_KEK_FILE` and the old file as `CREDENTIAL_KEK_FILE_PREVIOUS`
+(reads accept either, new writes use the new primary), then run
+`python -m opengateway.migrate reseal-credentials` (or
+`POST /admin/v1/provider-credentials/reseal` / `og providers credentials reseal`)
+to re-encrypt every stored envelope, and finally remove the previous KEK
+setting. See [provider-credentials.md](../provider-credentials.md).
 
 ### AWS KMS KEK (`credentialKek.mode: kms`)
 
@@ -88,10 +95,10 @@ exported. Restoring encrypted credentials requires the same KMS key
 (accessible in the restore account/region) or a documented key
 re-encryption procedure.
 
-Both KEK modes are wired into the chart's env/mount contract and the
-backup/restore scripts. The current gateway does not consume the KEK
-until issue #137 lands; see [config-file-mode.md](config-file-mode.md)
-and [backup-restore.md](backup-restore.md).
+Both KEK modes are wired into the chart's env/mount contract, the
+gateway's credential store and the backup/restore scripts; see
+[provider-credentials.md](../provider-credentials.md) and
+[backup-restore.md](backup-restore.md).
 
 ## Rotating the gateway key set
 

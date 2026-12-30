@@ -2,8 +2,9 @@
 
 Usage::
 
-    python -m opengateway.migrate migrate   # apply idempotent schema/migrations
-    python -m opengateway.migrate check     # fail if schema is incompatible
+    python -m opengateway.migrate migrate             # apply idempotent schema/migrations
+    python -m opengateway.migrate check               # fail if schema is incompatible
+    python -m opengateway.migrate reseal-credentials  # re-encrypt stored credentials to current AEAD/KEK
 
 The chart runs ``migrate`` in a Helm hook (single-replica / early installs)
 or as a manual Job (recommended for multi-replica upgrades), and runs
@@ -17,9 +18,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 from opengateway.control_plane.store import ensure_control_plane_schema
 from opengateway.mojo_bridge.db import PostgresVirtualKeyStore
@@ -93,6 +96,13 @@ def check(database_url: str) -> list[str]:
     return asyncio.run(_check_schema(database_url))
 
 
+def reseal_credentials(*, force: bool = False) -> dict[str, Any]:
+    """Re-encrypt all stored provider credentials with the current AEAD/KEK."""
+    from opengateway.credentials.service import get_credential_service
+
+    return get_credential_service().reseal_credentials(force=force)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m opengateway.migrate",
@@ -100,14 +110,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=("migrate", "check"),
-        help="migrate: apply schema/migrations; check: verify compatibility without writes",
+        choices=("migrate", "check", "reseal-credentials"),
+        help=(
+            "migrate: apply schema/migrations; check: verify compatibility without writes; "
+            "reseal-credentials: re-encrypt stored provider credentials to current AEAD/KEK"
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="reseal-credentials: re-encrypt every record, even ones already current",
     )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == "reseal-credentials":
+        try:
+            result = reseal_credentials(force=bool(args.force))
+        except Exception as exc:
+            print(f"error: credential reseal failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
     database_url = os.environ.get(DATABASE_URL_ENV, "").strip()
     if not database_url:
         print(f"error: {DATABASE_URL_ENV} is required", file=sys.stderr)
