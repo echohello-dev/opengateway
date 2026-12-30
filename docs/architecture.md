@@ -1,8 +1,11 @@
 # Architecture
 
-OpenGateway is an OpenAI-compatible LLM gateway. It exposes a single
-`POST /v1/chat/completions` endpoint (plus `/health`) and dispatches
-requests to upstream providers based on the requested model.
+OpenGateway is an OpenAI-compatible LLM gateway. It exposes
+`POST /v1/chat/completions`, model discovery (`GET /v1/models` and
+`GET /v1/models/{model}`), plus `/health` and `/metrics`, and dispatches
+requests to upstream providers based on the requested model. See
+[models.md](models.md) for canonical IDs, the catalogue and provider
+routing order.
 
 This document describes the runtime architecture, the dual-server
 design (Python FastAPI + Mojo on flare), and the boundaries between

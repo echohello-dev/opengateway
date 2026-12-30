@@ -269,6 +269,22 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
             return _internal_error_response()
 
     def _serve(self, req: Request) raises -> Response:
+        if req.url == "/v1/models" or req.url.startswith("/v1/models/") or req.url.startswith("/v1/models?"):
+            var bridge = _import_bridge()
+            var envelope = bridge.handle_models_request(
+                req.url,
+                req.headers.get("authorization"),
+                req.headers.get("x-goog-api-key"),
+            )
+            var status = Int(py=envelope["status"])
+            var body_json = String(py=envelope["body"])
+            if status == 200:
+                var ok_resp = _ok_json_from_string(body_json)
+                _apply_headers(ok_resp, envelope)
+                return ok_resp^
+            var err_resp = _build_error(status, body_json)
+            _apply_headers(err_resp, envelope)
+            return err_resp^
         if req.url == "/metrics":
             var body = self.inner.render()
             # Token totals are recorded in the bridge so the unary and
@@ -327,7 +343,9 @@ def chat_completions(req: Request) raises -> Response:
     """
     var auth_header = req.headers.get("authorization")
     var bridge = _import_bridge()
-    var envelope = bridge.handle_chat_completions(req.text(), auth_header)
+    var envelope = bridge.handle_chat_completions(
+        req.text(), auth_header, req.headers.get("x-og-provider"), req.headers.get("x-og-provider-order")
+    )
     var status = Int(py=envelope["status"])
 
     if status == 200 and _has_key(envelope, "handle"):

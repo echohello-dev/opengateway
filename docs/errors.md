@@ -65,12 +65,12 @@ dialects.
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |
 | `review_required` | 409 | no | `invalid_request_error` | *Reserved.* An operator has to review the request before it runs. |
 | `unsupported` | 422 | no | `invalid_request_error` | *Reserved.* The route does not support a requested field (strict fidelity). |
-| `provider_not_served` | 422 | no | `invalid_request_error` | *Reserved.* The requested provider does not serve this model. |
+| `provider_not_served` | 422 | no | `invalid_request_error` | No provider allowed by `x-og-provider` can serve the model. Lists available providers in the message and `x-og-available-providers` header. |
 | `rate_limited` | 429 | yes | `rate_limit_error` | Per-key RPM, or the server's admission limiter on the Mojo binary. |
 | `internal_error` | 500 | yes | `internal_error` | An unexpected gateway failure. |
 | `upstream_error` | 502 | yes | `upstream_error` | The upstream provider failed, and so did the fallback if one is set. |
 | `invalid_upstream_response` | 502 | yes | `upstream_error` | *Reserved.* The upstream answered with something the gateway could not translate. |
-| `provider_unavailable` | 503 | yes | `upstream_error` | *Reserved.* Every provider for the model is unavailable. |
+| `provider_unavailable` | 503 | yes | `upstream_error` | Every provider for the model is disabled/unavailable. |
 | `limits_unavailable` | 503 | yes | `rate_limit_error` | *Reserved.* The limit store is unreachable and the key fails closed. |
 | `continuation_unavailable` | 503 | yes | `upstream_error` | *Reserved.* The stored conversation state needed to continue is unavailable. |
 | `provider_not_configured` | 503 | no | `configuration_error` | The route matched, but that provider has no API key. Message: `no API key configured for provider <module>`. |

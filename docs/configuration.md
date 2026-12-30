@@ -9,7 +9,10 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROOT_KEY` | `sk-root-change-me` | Admin key with full access. **Replace before deploying.** |
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
-| `ROUTES_JSON` | _(unset)_ | JSON array of `RouteRule` objects, see [Routing table](#routing-table). |
+| `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
+| `MODELS_JSON` (`CATALOGUE_JSON`) | _(unset)_ | Model catalogue definitions: per-dialect routes, ordered providers, flags, pricing, aliases and custom models. See [docs/models.md](models.md). |
+| `PROVIDERS_JSON` | _(unset)_ | Provider metadata overrides: enabled state, module, key requirement, first-party flag and retirement date. See [docs/models.md](models.md). |
+| `WORKSPACE_PAUSED` | `false` | Pause model availability for the workspace (`workspace_paused` state; full workspaces land in #138). |
 | `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
 | `HOST` | `0.0.0.0` | Bind address. |
@@ -46,6 +49,18 @@ The full code table, the retry headers, the streaming error event and the list o
 A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `provider_not_configured` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response.
 
 A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `provider_adapter_missing` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response.
+
+## Model catalogue, IDs and discovery
+
+Canonical model IDs are `<provider>/<model>` (for example
+`openai/gpt-4o-mini`), responses echo the caller's model ID, and legacy
+`ROUTES_JSON`/prefix names remain accepted. `GET /v1/models` lists models
+the calling key can call with dialect, provider order and pricing
+metadata; single-model lookup is `GET /v1/models/{model}`. Request headers
+`x-og-provider` (allow-list) and `x-og-provider-order` (preference order)
+narrow or reorder providers per request. See
+[docs/models.md](models.md) for the `MODELS_JSON`/`PROVIDERS_JSON` schema,
+ordering rules, availability states, custom model flow and examples.
 
 ## Routing table (`ROUTES_JSON`)
 

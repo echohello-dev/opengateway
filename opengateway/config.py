@@ -82,6 +82,29 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("ROUTES_JSON", "routes"),
     )
 
+    # Model catalogue (ADR-006). ``MODELS_JSON`` describes logical models,
+    # per-dialect provider routes, availability flags, custom routes and
+    # aliases. ``PROVIDERS_JSON`` overrides provider metadata such as
+    # enabled state, first-party status and retirement dates. Both are
+    # optional: when unset the catalogue is bootstrapped from ``ROUTES_JSON``
+    # and the legacy prefix table.
+    models: list[dict[str, object]] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("MODELS_JSON", "CATALOGUE_JSON", "models"),
+    )
+    providers: list[dict[str, object]] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("PROVIDERS_JSON", "providers"),
+    )
+
+    # Workspace-level pause (ADR-006 availability state ``workspace_paused``).
+    # Full workspace management lands in #138; this flag lets deployments and
+    # tests exercise the state now.
+    workspace_paused: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("WORKSPACE_PAUSED", "workspace_paused"),
+    )
+
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
@@ -90,18 +113,19 @@ class Settings(BaseSettings):
     @classmethod
     def _parse_routes(cls, value: object) -> object:
         """Accept ``ROUTES_JSON`` as a JSON string or an already-parsed list."""
-        if isinstance(value, str):
-            stripped = value.strip()
-            if not stripped:
-                return []
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"ROUTES_JSON is not valid JSON: {exc}") from exc
-            if not isinstance(parsed, list):
-                raise ValueError("ROUTES_JSON must be a JSON array of route objects")
-            return parsed
-        return value
+        return _parse_json_array(value, "ROUTES_JSON")
+
+    @field_validator("models", mode="before")
+    @classmethod
+    def _parse_models(cls, value: object) -> object:
+        """Accept ``MODELS_JSON`` as a JSON string or an already-parsed list."""
+        return _parse_json_array(value, "MODELS_JSON")
+
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _parse_providers(cls, value: object) -> object:
+        """Accept ``PROVIDERS_JSON`` as a JSON string or an already-parsed list."""
+        return _parse_json_array(value, "PROVIDERS_JSON")
 
     @property
     def database_url_str(self) -> str | None:
@@ -110,6 +134,21 @@ class Settings(BaseSettings):
     @property
     def redis_url_str(self) -> str | None:
         return str(self.redis_url) if self.redis_url else None
+
+
+def _parse_json_array(value: object, name: str) -> object:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} is not valid JSON: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError(f"{name} must be a JSON array of route objects")
+        return parsed
+    return value
 
 
 @lru_cache

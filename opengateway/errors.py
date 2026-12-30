@@ -329,12 +329,14 @@ class GatewayError(Exception):
         *,
         code: str | None = None,
         retry_after_s: float | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         if code is not None:
             self.code = code
         self.retry_after_s = retry_after_s
+        self.extra_headers = extra_headers or {}
 
     @property
     def spec(self) -> ErrorSpec:
@@ -375,6 +377,16 @@ class InvalidJsonError(GatewayError, ValueError):
 
 class ModelNotFoundError(GatewayError, ValueError):
     code = "model_not_found"
+
+
+class ProviderNotServedError(GatewayError, ValueError):
+    code = "provider_not_served"
+
+    def __init__(self, message: str, *, available_providers: list[str] | None = None) -> None:
+        headers: dict[str, str] = {}
+        if available_providers:
+            headers["x-og-available-providers"] = ",".join(available_providers)
+        super().__init__(message, extra_headers=headers)
 
 
 class ProviderAdapterMissingError(Exception):
@@ -443,6 +455,8 @@ def retry_headers(error: GatewayError) -> dict[str, str]:
         ERROR_CODE_HEADER: spec.code,
         "x-should-retry": "true" if spec.retryable else "false",
     }
+    if error.extra_headers:
+        headers.update(error.extra_headers)
     if spec.code == "rate_limited":
         delay = error.retry_after_s if error.retry_after_s is not None else DEFAULT_RETRY_AFTER_S
         delay = max(delay, 0.0)

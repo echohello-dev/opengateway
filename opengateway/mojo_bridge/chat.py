@@ -8,11 +8,20 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Sequence
 from typing import Any
 
+from opengateway.catalogue import (
+    ResolvedModel,
+    enforce_workspace_active,
+    key_can_access_model,
+    parse_provider_controls,
+    resolve_model,
+)
 from opengateway.errors import (
     BudgetExceededError,
     InvalidRequestError,
+    ModelNotFoundError,
     PermissionDeniedError,
     ProviderAdapterMissingError,
     RateLimitedError,
@@ -20,6 +29,7 @@ from opengateway.errors import (
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
+    ProviderTarget,
     chat_with_fallback,
     estimate_request_cost_usd,
     resolve_route,
@@ -38,6 +48,8 @@ def chat_completion(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously.
 
@@ -57,21 +69,41 @@ def chat_completion(
     """
     auth = authenticate_authorization(authorization)
     _validate_request(body)
-    route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
-    _enforce_model_access(auth, body["model"])
+    allow, preference = parse_provider_controls(provider_header, provider_order_header)
+    enforce_workspace_active()
+    resolved: ResolvedModel | None = None
+    resolution_error: ModelNotFoundError | None = None
+    try:
+        resolved = resolve_model(
+            body["model"],
+            provider_allow=allow,
+            provider_order=preference,
+            default_module=provider_module,
+        )
+    except ModelNotFoundError as exc:
+        resolution_error = exc
+    if resolved is not None:
+        _enforce_model_access(auth, body["model"], resolved)
+    elif auth.models is not None and body["model"] not in auth.models:
+        raise PermissionDeniedError(f"model not allowed for this key: {body['model']}")
     _enforce_budget(auth)
+    if resolution_error is not None:
+        raise resolution_error
+    assert resolved is not None
+    route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
-    fallback_module = (
-        _module_name_for(route.fallback) if route is not None and route.fallback else None
-    )
+    targets = resolved.targets
+    primary_module = targets[0].module
+    fallback_module = targets[1].module if len(targets) > 1 else None
     result, used_module = _run_with_fallback(
         body,
-        primary_module=resolved_primary,
+        primary_module=primary_module,
         fallback_module=fallback_module,
+        providers=targets,
     )
-    if used_module != resolved_primary and route is not None:
+    if used_module != primary_module:
         logger.info(
             "chat served by fallback provider",
             extra={"model": body["model"], "fallback": used_module},
@@ -88,6 +120,7 @@ def _run_with_fallback(
     *,
     primary_module: str,
     fallback_module: str | None,
+    providers: Sequence[ProviderTarget] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Drive the async fallback helper from a sync entry point.
 
@@ -97,7 +130,12 @@ def _run_with_fallback(
     import asyncio
 
     return asyncio.run(
-        chat_with_fallback(body, primary_module=primary_module, fallback_module=fallback_module)
+        chat_with_fallback(
+            body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+            providers=providers,
+        )
     )
 
 
@@ -116,7 +154,13 @@ def _validate_request(body: dict[str, Any]) -> None:
         raise InvalidRequestError("missing or empty field: messages")
 
 
-def _enforce_model_access(auth: AuthResult, model: str) -> None:
+def _enforce_model_access(
+    auth: AuthResult, model: str, resolved: ResolvedModel | None = None
+) -> None:
+    if resolved is not None:
+        if not key_can_access_model(auth.models, resolved):
+            raise PermissionDeniedError(f"model not allowed for this key: {model}")
+        return
     if auth.models is not None and model not in auth.models:
         raise PermissionDeniedError(f"model not allowed for this key: {model}")
 

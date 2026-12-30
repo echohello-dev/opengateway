@@ -21,9 +21,23 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 
-from opengateway.errors import ProviderNotConfiguredError, upstream_stream_error_frame
+from opengateway.catalogue import (
+    ProviderTarget,
+    enforce_workspace_active,
+    parse_provider_controls,
+    provider_requires_key,
+    resolve_model,
+    resolve_provider_api_key_for_module,
+)
+from opengateway.errors import (
+    ModelNotFoundError,
+    PermissionDeniedError,
+    ProviderNotConfiguredError,
+    upstream_stream_error_frame,
+)
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -92,10 +106,12 @@ class StreamHandle:
         primary_module: str,
         fallback_module: str | None,
         key_id: str = "",
+        providers: Sequence[ProviderTarget] | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
         self._fallback_module = fallback_module
+        self._providers = tuple(providers) if providers else None
         self._key_id = key_id
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
@@ -157,6 +173,7 @@ class StreamHandle:
                 primary_module=self._primary_module,
                 fallback_module=self._fallback_module,
                 cancel=self._cancel,
+                providers=self._providers,
             ):
                 total_tokens = _extract_total_tokens(chunk) or total_tokens
                 self._offer(format_data_event(chunk))
@@ -211,6 +228,8 @@ def start_streaming_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the pump thread.
 
@@ -221,55 +240,64 @@ def start_streaming_chat(
     """
     auth = authenticate_authorization(authorization)
     _validate_request(body)
-    _enforce_model_access(auth, body["model"])
-    route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
+    allow, preference = parse_provider_controls(provider_header, provider_order_header)
+    enforce_workspace_active()
+    resolved = None
+    resolution_error: ModelNotFoundError | None = None
+    try:
+        resolved = resolve_model(
+            body["model"],
+            provider_allow=allow,
+            provider_order=preference,
+            default_module=provider_module,
+        )
+    except ModelNotFoundError as exc:
+        resolution_error = exc
+    if resolved is not None:
+        _enforce_model_access(auth, body["model"], resolved)
+    elif auth.models is not None and body["model"] not in auth.models:
+        raise PermissionDeniedError(f"model not allowed for this key: {body['model']}")
     _enforce_budget(auth)
+    if resolution_error is not None:
+        raise resolution_error
+    assert resolved is not None
+    route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
     _enforce_cost_cap(auth.max_cost_usd, route, body)
     _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
-    # Pre-flight the primary provider's API key. Without this, the
-    # pump thread would fail after we've already returned
-    # ``{"status": 200, "handle": ...}``, leaving the Mojo layer
-    # committed to a 200 stream with no way to surface the missing-
-    # key error. The bridge maps ``ProviderNotConfiguredError`` to 503.
-    #
-    # Only enforced for modules with a registered API key field
-    # (``openai``, ``anthropic``); custom adapters and test stubs are
-    # allowed to operate without one. Their own ``chat_stream``
-    # implementations can decide how to handle a missing key.
-    from opengateway.mojo_bridge.routing import (
-        _PROVIDER_MODULE_TO_SETTINGS_API_KEY,
-        resolve_provider_api_key,
-    )
+    targets = resolved.targets
+    primary_module = targets[0].module
+    fallback_module = targets[1].module if len(targets) > 1 else None
 
-    if resolved_primary in _PROVIDER_MODULE_TO_SETTINGS_API_KEY and not resolve_provider_api_key(
-        resolved_primary
-    ):
-        raise ProviderNotConfiguredError(resolved_primary)
-
-    fallback_module = (
-        _routing_module_name(route.fallback) if route is not None and route.fallback else None
-    )
-    if (
-        fallback_module is not None
-        and fallback_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
-        and not resolve_provider_api_key(fallback_module)
-    ):
-        raise RuntimeError(f"no API key configured for fallback provider {fallback_module}")
+    # Pre-flight every provider's API key. The primary missing key is a
+    # 503 provider_not_configured; a missing later key preserves the old
+    # 502 upstream-error contract when the primary fails. Only modules
+    # that require a key are checked.
+    for index, target in enumerate(targets):
+        if provider_requires_key(target.module) and not resolve_provider_api_key_for_module(
+            target.module
+        ):
+            if index == 0:
+                raise ProviderNotConfiguredError(target.module)
+            raise RuntimeError(f"no API key configured for fallback provider {target.module}")
 
     # Import the primary adapter before the pump starts. A missing module
     # raises ProviderAdapterMissingError here, so handle_chat_stream can
     # return 503 before the Mojo handler commits to an SSE response.
-    _load_provider_class(resolved_primary)
+    _load_provider_class(primary_module)
 
     handle = StreamHandle(
         body,
-        primary_module=resolved_primary,
+        primary_module=primary_module,
         fallback_module=fallback_module,
         key_id=auth.key_id,
+        providers=targets,
     )
     handle.start()
-    return {"status": 200, "handle": handle, "headers": []}
+    headers: list[list[str]] = []
+    if resolved.entry is not None and resolved.entry.trust == "unreviewed":
+        headers.append(["x-og-model-trust", "unreviewed"])
+    return {"status": 200, "handle": handle, "headers": headers}
 
 
 def _routing_module_name(provider: str) -> str:

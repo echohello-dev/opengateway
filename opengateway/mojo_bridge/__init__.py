@@ -40,6 +40,7 @@ import json
 import logging
 from typing import Any
 
+from opengateway.catalogue import trust_headers_for_model
 from opengateway.errors import (
     GatewayError,
     InvalidJsonError,
@@ -52,6 +53,11 @@ from opengateway.errors import (
 )
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import _validate_request, chat_completion, health_check
+from opengateway.mojo_bridge.models import (
+    handle_get_model,
+    handle_list_models,
+    handle_models_request,
+)
 from opengateway.mojo_bridge.routing import resolve_provider_module
 from opengateway.mojo_bridge.stream import start_streaming_chat
 from opengateway.mojo_bridge.token_metrics import render_token_metrics
@@ -60,6 +66,9 @@ __all__ = [
     "handle_chat_completions",
     "handle_chat",
     "handle_chat_stream",
+    "handle_list_models",
+    "handle_get_model",
+    "handle_models_request",
     "health_check",
     "authenticate_authorization",
     "resolve_provider_module",
@@ -70,7 +79,12 @@ __all__ = [
 logger = logging.getLogger("opengateway.mojo_bridge")
 
 
-def handle_chat_completions(body_text: str, authorization: str | None) -> dict[str, Any]:
+def handle_chat_completions(
+    body_text: str,
+    authorization: str | None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+) -> dict[str, Any]:
     """Serve one ``POST /v1/chat/completions`` for the Mojo server.
 
     Order matches the FastAPI server: authenticate, then parse the body,
@@ -84,13 +98,28 @@ def handle_chat_completions(body_text: str, authorization: str | None) -> dict[s
         model = str(payload["model"])
         provider_module = resolve_provider_module(model)
         if not provider_module:
-            raise ModelNotFoundError(f"Unknown model: {model}")
+            from opengateway.catalogue import get_catalogue
+
+            if get_catalogue().find(model) is None:
+                raise ModelNotFoundError(f"Unknown model: {model}")
     except Exception as exc:
         return _map_exception(exc)
     # Same truthiness the Mojo handler used before this moved here.
     if str(payload.get("stream")) in ("True", "true"):
-        return handle_chat_stream(payload, authorization, provider_module)
-    return handle_chat(payload, authorization, provider_module)
+        return handle_chat_stream(
+            payload,
+            authorization,
+            provider_module,
+            provider_header=provider_header,
+            provider_order_header=provider_order_header,
+        )
+    return handle_chat(
+        payload,
+        authorization,
+        provider_module,
+        provider_header=provider_header,
+        provider_order_header=provider_order_header,
+    )
 
 
 def _parse_json_object(body_text: str) -> dict[str, Any]:
@@ -109,6 +138,8 @@ def handle_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously, returning an envelope.
 
@@ -121,8 +152,18 @@ def handle_chat(
     retry guidance for that code.
     """
     try:
-        result = chat_completion(body, authorization, provider_module)
-        return {"status": 200, "body": _json_dumps(result), "headers": []}
+        result = chat_completion(
+            body,
+            authorization,
+            provider_module,
+            provider_header=provider_header,
+            provider_order_header=provider_order_header,
+        )
+        headers = [
+            [name, value]
+            for name, value in trust_headers_for_model(str(body.get("model", ""))).items()
+        ]
+        return {"status": 200, "body": _json_dumps(result), "headers": headers}
     except Exception as exc:
         return _map_exception(exc)
 
@@ -131,6 +172,8 @@ def handle_chat_stream(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the SSE pump thread.
 
@@ -142,7 +185,13 @@ def handle_chat_stream(
     (non-SSE) error.
     """
     try:
-        return start_streaming_chat(body, authorization, provider_module)
+        return start_streaming_chat(
+            body,
+            authorization,
+            provider_module,
+            provider_header=provider_header,
+            provider_order_header=provider_order_header,
+        )
     except Exception as exc:
         return _map_exception(exc)
 

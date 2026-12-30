@@ -13,6 +13,12 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from opengateway.auth import AuthService, VirtualKey
+from opengateway.catalogue import (
+    enforce_workspace_active,
+    key_can_access_model,
+    parse_provider_controls,
+    resolve_model,
+)
 from opengateway.config import get_settings
 from opengateway.errors import (
     BudgetExceededError,
@@ -22,6 +28,7 @@ from opengateway.errors import (
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderAdapterMissingError,
+    ProviderNotConfiguredError,
     code_for_status,
     openai_error_body,
     retry_headers,
@@ -35,6 +42,7 @@ from opengateway.mojo_bridge.chat import (
     _validate_request,
 )
 from opengateway.mojo_bridge.db import record_usage_for
+from opengateway.mojo_bridge.models import handle_get_model, handle_list_models
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     _anext_or_none,
@@ -44,7 +52,6 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.mojo_bridge.stream import _extract_total_tokens
 from opengateway.request_id import RequestIdMiddleware
-from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
 
 logger = structlog.get_logger()
@@ -67,10 +74,6 @@ class ChatCompletionRequest(BaseModel):
 def get_auth_service() -> AuthService:
     settings = get_settings()
     return AuthService(root_key=settings.root_key)
-
-
-def get_router() -> Router:
-    return Router()
 
 
 async def get_virtual_key(
@@ -200,11 +203,40 @@ async def metrics() -> Response:
     return Response(content=payload, headers={"Content-Type": content_type})
 
 
+def _envelope_response(envelope: dict[str, Any]) -> Response:
+    return JSONResponse(
+        status_code=int(envelope["status"]),
+        content=json.loads(str(envelope["body"])),
+        headers={str(name): str(value) for name, value in envelope.get("headers", [])},
+    )
+
+
+@app.get("/v1/models")
+async def list_models(request: Request, include_unavailable: bool = False) -> Response:
+    """List models the calling key can call, without calling a provider."""
+    envelope = handle_list_models(
+        request.headers.get("authorization"),
+        request.headers.get("x-goog-api-key"),
+        include_unavailable=include_unavailable,
+    )
+    return _envelope_response(envelope)
+
+
+@app.get("/v1/models/{model_id:path}")
+async def get_model(model_id: str, request: Request) -> Response:
+    """Single-model lookup with route and provider metadata."""
+    envelope = handle_get_model(
+        model_id,
+        request.headers.get("authorization"),
+        request.headers.get("x-goog-api-key"),
+    )
+    return _envelope_response(envelope)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
-    router: Router = Depends(get_router),
 ) -> Response:
     payload = await _read_json_object(request)
     _validate_request(payload)
@@ -213,11 +245,31 @@ async def chat_completions(
     except ValidationError as exc:
         raise InvalidRequestError("invalid request body") from exc
 
-    if not virtual_key.has_model_access(body.model):
+    allow, preference = parse_provider_controls(
+        request.headers.get("x-og-provider"),
+        request.headers.get("x-og-provider-order"),
+    )
+    enforce_workspace_active()
+    resolved: Any = None
+    resolution_error: ModelNotFoundError | None = None
+    try:
+        resolved = resolve_model(
+            body.model,
+            provider_allow=allow,
+            provider_order=preference,
+        )
+    except ModelNotFoundError as exc:
+        resolution_error = exc
+    if resolved is not None:
+        if not key_can_access_model(virtual_key.models, resolved):
+            raise PermissionDeniedError(f"model not allowed for this key: {body.model}")
+    elif virtual_key.models is not None and body.model not in virtual_key.models:
         raise PermissionDeniedError(f"model not allowed for this key: {body.model}")
 
     if not virtual_key.is_within_budget():
         raise BudgetExceededError("budget exceeded")
+    if resolution_error is not None:
+        raise resolution_error
 
     # Same estimate and per-key RPM check as the Mojo bridge, and before
     # provider resolution, so a capped (402) or rate-limited (429) key is
@@ -226,14 +278,12 @@ async def chat_completions(
     _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
     _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
 
-    try:
-        modules = router.resolve_modules(body.model)
-    except ProviderNotConfiguredError as exc:
-        raise to_gateway_error(exc) from exc
-    if modules is None:
-        raise ModelNotFoundError(f"Unknown model: {body.model}")
-
-    primary_module, fallback_module = modules
+    targets = resolved.targets
+    primary_module = targets[0].module
+    fallback_module = targets[1].module if len(targets) > 1 else None
+    trust_headers: dict[str, str] = {}
+    if resolved.entry is not None and resolved.entry.trust == "unreviewed":
+        trust_headers["x-og-model-trust"] = "unreviewed"
     request_body = body.model_dump()
 
     if body.stream:
@@ -243,6 +293,7 @@ async def chat_completions(
             primary_module=primary_module,
             fallback_module=fallback_module,
             cancel=cancel,
+            providers=targets,
         )
         try:
             first_chunk = await _anext_or_none(stream)
@@ -280,7 +331,11 @@ async def chat_completions(
                 on_mid_stream_error=_log_mid_stream,
             ),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                **trust_headers,
+            },
         )
 
     try:
@@ -288,6 +343,7 @@ async def chat_completions(
             request_body,
             primary_module=primary_module,
             fallback_module=fallback_module,
+            providers=targets,
         )
     except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
         raise to_gateway_error(exc) from exc
@@ -312,7 +368,7 @@ async def chat_completions(
     total_tokens = int(usage.get("total_tokens") or 0)
     record_usage_for(virtual_key.key_id, total_tokens)
     observe_tokens(body.model, total_tokens)
-    return JSONResponse(content=envelope)
+    return JSONResponse(content=envelope, headers=trust_headers)
 
 
 def _upstream_error() -> GatewayError:
