@@ -243,3 +243,16 @@ def test_stream_with_no_data_is_an_invalid_response(
     status, text = send(True)
     assert status == 502, text
     assert json.loads(text)["error"]["code"] == "upstream_invalid_response"
+
+
+@PATHS
+@pytest.mark.parametrize("mode", ["empty", "done-only"])
+def test_stream_with_no_data_from_the_primary_uses_the_fallback(
+    mode: str, send: Any, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route(monkeypatch, "groq")
+    upstream.modes = {PRIMARY_HOST: mode}
+    status, text = send(True)
+    assert status == 200, text
+    assert "ok" in text and "error" not in text
+    assert upstream.hosts == [PRIMARY_HOST, FALLBACK_HOST]

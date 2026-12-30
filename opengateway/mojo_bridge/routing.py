@@ -435,7 +435,10 @@ async def chat_stream_with_fallback(
             yield chunk
         return
     except Exception as exc:
-        if primary_started or not is_retryable_error(exc):
+        # Nothing has been sent, so an empty stream is as safe to retry as a
+        # dropped connection.
+        retryable = is_retryable_error(exc) or isinstance(exc, _EmptyStreamError)
+        if primary_started or not retryable:
             raise StreamFallbackError(exc, on_fallback=False) from exc
         primary_failed = exc
         logger.info(
@@ -483,13 +486,20 @@ async def chat_stream_with_fallback(
         await _close_provider(fallback)
 
 
+class _EmptyStreamError(UpstreamError):
+    """The provider closed a stream before sending any data."""
+
+    def __init__(self) -> None:
+        super().__init__("upstream stream ended with no data", "upstream_invalid_response")
+
+
 async def _first_chunk(iterator: AsyncGenerator[str, None]) -> str:
     """Pull the first frame. A stream that ends without one is a failure,
     not an empty success.
     """
     first = await _anext_or_none(iterator)
     if first is None:
-        raise UpstreamError("upstream stream ended with no data", "upstream_invalid_response")
+        raise _EmptyStreamError
     return first
 
 
