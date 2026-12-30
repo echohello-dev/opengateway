@@ -151,6 +151,7 @@ class StreamHandle:
         accepted_at: str | None = None,
         resolved: Any = None,
         lease: ConcurrencyLease | None = None,
+        workspace_id: str | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
@@ -164,6 +165,7 @@ class StreamHandle:
         self._accepted_at = accepted_at
         self._resolved = resolved
         self._lease = lease
+        self._workspace_id = workspace_id
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
 
@@ -230,6 +232,7 @@ class StreamHandle:
                 fallback_module=self._fallback_module,
                 cancel=self._cancel,
                 providers=self._providers,
+                workspace_id=self._workspace_id,
                 attempts=attempts,
                 max_attempts=self._max_attempts,
             ):
@@ -458,13 +461,10 @@ def start_streaming_chat(
             preflight_provider_credential,
         )
 
-        for index, target in enumerate(targets):
-            if _provider_requires_credential(target.module) and not preflight_provider_credential(
-                target.module
-            ):
-                if index == 0:
-                    raise ProviderNotConfiguredError(target.module)
-                raise RuntimeError(f"no API key configured for fallback provider {target.module}")
+        if _provider_requires_credential(primary_module) and not preflight_provider_credential(
+            primary_module, workspace_id=auth.workspace_id
+        ):
+            raise ProviderNotConfiguredError(primary_module)
 
         # Import the primary adapter before the pump starts. A missing module
         # raises ProviderAdapterMissingError here, so handle_chat_stream can
@@ -484,6 +484,7 @@ def start_streaming_chat(
             accepted_at=accepted_at,
             resolved=resolved,
             lease=lease,
+            workspace_id=auth.workspace_id,
         )
         handle.start()
         lease = None

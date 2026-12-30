@@ -176,6 +176,7 @@ def chat_completion_with_headers(
             primary_module=primary_module,
             fallback_module=fallback_module,
             providers=targets,
+            workspace_id=auth.workspace_id,
             attempts=attempts,
             max_attempts=max_attempts,
         )
@@ -239,6 +240,7 @@ def _run_with_fallback(
     primary_module: str,
     fallback_module: str | None,
     providers: Sequence[ProviderTarget] | None = None,
+    workspace_id: str | None = None,
     attempts: list[dict[str, Any]] | None = None,
     max_attempts: int | None = None,
 ) -> tuple[dict[str, Any], str]:
@@ -255,6 +257,7 @@ def _run_with_fallback(
             primary_module=primary_module,
             fallback_module=fallback_module,
             providers=providers,
+            workspace_id=workspace_id,
             attempts=attempts,
             max_attempts=max_attempts,
         )

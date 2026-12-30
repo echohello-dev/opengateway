@@ -69,9 +69,11 @@ _PROVIDER_MODULE_TO_SETTINGS_BASE_URL = {
 }
 
 # Legacy prefix-based fallback when ``settings.routes`` is empty.
-# Mirrors ``opengateway/mojo/main.mojo::_select_provider_module`` and
-# ``opengateway/mojo/test_router.mojo::select_provider_module``. Drift
-# is guarded by ``tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router``.
+# Single source is ``opengateway/catalogue.py::PREFIX_TO_MODULE``. Mojo
+# delegates model routing to this Python bridge; the Mojo layer owns HTTP
+# routing (``opengateway/mojo/routes.mojo``). Drift between the bridge and
+# the catalogue prefix table is guarded by
+# ``tests/test_mojo_bridge.py::test_routing_rules_match_bridge_prefix_table``.
 _PREFIX_TO_MODULE = PREFIX_TO_MODULE
 
 

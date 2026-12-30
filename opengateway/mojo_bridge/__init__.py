@@ -14,6 +14,9 @@ Public surface (called from Mojo via ``Python.import_module``):
   dispatches to the unary or streaming path. Returns
   ``{"status", "body", "headers"}`` for JSON responses or
   ``{"status": 200, "handle": StreamHandle, "headers"}`` for streams.
+- ``handle_chat_completions_mojo(...)``: Mojo transport wrapper that
+  decodes flare's byte-preserving ``Request.text()`` string back to raw
+  UTF-8 bytes before calling :func:`handle_chat_completions`.
 - ``handle_chat(body, authorization, provider_module)``: envelope wrapper
   around :func:`chat_completion` returning ``{"status", "body",
   "headers"}`` so the Mojo layer never has to catch Python exceptions.
@@ -70,6 +73,7 @@ from opengateway.traces import TraceContext, new_trace, provider_name
 
 __all__ = [
     "handle_chat_completions",
+    "handle_chat_completions_mojo",
     "handle_chat",
     "handle_chat_stream",
     "handle_list_models",
@@ -88,6 +92,7 @@ __all__ = [
     "handle_http_request",
     "handle_http_request_mojo",
     "handle_dashboard_request",
+    "handle_dashboard_request_mojo",
     "DialectStreamHandle",
     "health_check",
     "authenticate_authorization",
@@ -97,6 +102,26 @@ __all__ = [
 ]
 
 logger = logging.getLogger("opengateway.mojo_bridge")
+
+
+def _mojo_raw_bytes(body_text: str | bytes | None) -> bytes:
+    """Recover raw HTTP bytes from Mojo's ``Request.text()`` string.
+
+    flare decodes each body byte to the Unicode codepoint with the same
+    numeric value (0..255), so a Python ``str`` received across the Mojo
+    boundary round-trips to the original bytes via latin-1. JSON/UTF-8
+    bodies are then decoded normally, and binary uploads stay byte-exact.
+    """
+    if body_text is None:
+        return b""
+    if isinstance(body_text, bytes):
+        return body_text
+    if not body_text:
+        return b""
+    try:
+        return body_text.encode("latin-1")
+    except UnicodeEncodeError:
+        return body_text.encode("utf-8")
 
 
 def _headers_from_mojo(
@@ -122,7 +147,7 @@ def _headers_from_mojo(
 
 
 def handle_chat_completions(
-    body_text: str,
+    body_text: str | bytes,
     authorization: str | None,
     fidelity_header: str | None = None,
     request_id: str | None = None,
@@ -204,12 +229,48 @@ def handle_chat_completions(
     )
 
 
-def _parse_json_object(body_text: str) -> dict[str, Any]:
+def handle_chat_completions_mojo(
+    body_text: str,
+    authorization: str | None,
+    fidelity_header: str | None = None,
+    request_id: str | None = None,
+    trace_header: str | None = None,
+    trace_text_header: str | None = None,
+    session_header: str | None = None,
+    project_header: str | None = None,
+    tags_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
+    max_attempts_header: str | None = None,
+) -> dict[str, Any]:
+    """Mojo-interop wrapper around :func:`handle_chat_completions`.
+
+    Accepts the latin-1-preserving string produced by flare's
+    ``Request.text()`` and converts it to raw bytes before the shared
+    parser runs, avoiding mojibake for non-ASCII UTF-8 JSON bodies.
+    """
+    return handle_chat_completions(
+        _mojo_raw_bytes(body_text),
+        authorization,
+        fidelity_header,
+        request_id,
+        trace_header,
+        trace_text_header,
+        session_header,
+        project_header,
+        tags_header,
+        provider_header,
+        provider_order_header,
+        max_attempts_header,
+    )
+
+
+def _parse_json_object(body_text: str | bytes) -> dict[str, Any]:
     if not body_text:
         raise InvalidJsonError("empty request body")
     try:
         payload = json.loads(body_text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise InvalidJsonError("request body must be a JSON object") from exc
     if not isinstance(payload, dict):
         raise InvalidJsonError("request body must be a JSON object")
@@ -315,13 +376,18 @@ def handle_chat_stream(
 def handle_dashboard_request(
     method: str,
     url: str,
-    body: str | None = None,
+    body: str | bytes | None = None,
     authorization: str | None = None,
     x_og_session: str | None = None,
     content_type: str | None = None,
     request_id: str | None = None,
+    accept: str | None = None,
+    x_og_ingest_token: str | None = None,
+    x_goog_api_key: str | None = None,
+    host: str | None = None,
+    x_forwarded_proto: str | None = None,
 ) -> dict[str, Any]:
-    """Serve dashboard assets and management routes from the Mojo server."""
+    """Serve dashboard assets, control plane, SCIM and docs from Mojo."""
     from opengateway.dashboard.routes import handle_dashboard_request as _handle
 
     return _handle(
@@ -332,6 +398,46 @@ def handle_dashboard_request(
         x_og_session,
         content_type,
         request_id,
+        accept,
+        x_og_ingest_token,
+        x_goog_api_key,
+        host,
+        x_forwarded_proto,
+    )
+
+
+def handle_dashboard_request_mojo(
+    method: str,
+    url: str,
+    body_text: str | None = None,
+    authorization: str | None = None,
+    x_og_session: str | None = None,
+    content_type: str | None = None,
+    request_id: str | None = None,
+    accept: str | None = None,
+    x_og_ingest_token: str | None = None,
+    x_goog_api_key: str | None = None,
+    host: str | None = None,
+    x_forwarded_proto: str | None = None,
+) -> dict[str, Any]:
+    """Mojo-interop wrapper around :func:`handle_dashboard_request`.
+
+    Recovers raw bytes from flare's byte-preserving ``Request.text()``
+    before handing the body to the in-process ASGI dispatcher.
+    """
+    return handle_dashboard_request(
+        method,
+        url,
+        _mojo_raw_bytes(body_text) if body_text else None,
+        authorization,
+        x_og_session,
+        content_type,
+        request_id,
+        accept,
+        x_og_ingest_token,
+        x_goog_api_key,
+        host,
+        x_forwarded_proto,
     )
 
 

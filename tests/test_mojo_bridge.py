@@ -1,6 +1,6 @@
 """Tests for the Python side of the Mojo bridge.
 
-The Mojo layer is exercised by the ``pixi run mojo test`` job in CI.
+The Mojo layer is exercised by ``bash scripts/mojo-test.sh`` in CI.
 These tests cover everything the Mojo handlers delegate into Python:
 auth, request validation, envelope wrapping, and provider dispatch.
 """
@@ -582,7 +582,7 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         assert hasattr(bridge, name), f"missing export: {name}"
 
 
-# ── Provider module routing (parallel to router.mojo logic) ─────────────────
+# ── Provider module routing (bridge ↔ catalogue prefix table) ───────────────
 
 
 @pytest.mark.parametrize(
@@ -596,8 +596,8 @@ def test_mojo_bridge_exports_expected_symbols() -> None:
         ("bedrock/anthropic.claude-3-sonnet", "opengateway.providers.bedrock"),
     ],
 )
-def test_routing_rules_match_mojo_router(model: str, expected_module: str) -> None:
-    """The Python bridge must agree with opengateway/mojo/router.mojo."""
+def test_routing_rules_match_bridge_prefix_table(model: str, expected_module: str) -> None:
+    """The Python bridge must agree with the catalogue prefix table."""
     actual = _route_model(model)
     assert actual == expected_module, f"model {model!r} should route to {expected_module}"
 
@@ -692,10 +692,7 @@ def test_handle_chat_stream_serves_routed_model_without_prefix(
 
 
 def _route_model(model: str) -> str:
-    """Python mirror of opengateway/mojo/router.mojo::select_provider_module.
-
-    Kept in lock-step with the Mojo source. Update both together.
-    """
+    """Legacy prefix mirror of ``opengateway.catalogue.PREFIX_TO_MODULE``."""
     if model.startswith("gpt-") or model.startswith("openai/"):
         return "opengateway.providers.openai"
     if model.startswith("claude-") or model.startswith("anthropic/"):

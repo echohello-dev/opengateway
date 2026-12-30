@@ -241,3 +241,14 @@ def _install_holding_provider(hold: threading.Event) -> None:
     module = types.ModuleType("opengateway.providers.fake")
     module.FakeProvider = FakeProvider  # type: ignore[attr-defined]
     sys.modules["opengateway.providers.fake"] = module
+
+
+def test_disabled_metrics_skips_bridge_token_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengateway.config import get_settings
+
+    monkeypatch.setenv("ENABLE_METRICS", "false")
+    get_settings.cache_clear()
+    observe_bridge_tokens("gpt-4", 12)
+    assert _token_total() == 0.0

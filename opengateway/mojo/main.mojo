@@ -1,19 +1,28 @@
 """OpenGateway Mojo entry point — single static-binary deployment.
 
-Hosts the OpenAI-compatible ``/v1/chat/completions`` endpoint on top of
-flare v0.9. Transport, routing, request-id propagation, structured
-logging, content negotiation, panic safety, and graceful drain are all
-native to flare.
+Hosts the full OpenGateway HTTP surface on top of flare v0.9. Transport,
+routing, request-id propagation, structured logging, content negotiation,
+panic safety, rate limiting, metrics, and graceful drain are native to
+flare / this Mojo layer.
 
-Provider HTTP calls, auth validation, and request-shape validation live
-in the Python bridge (``opengateway.mojo_bridge``). The boundary is a
-single synchronous function call (``bridge.handle_chat_completions``)
-that authenticates, parses and dispatches, returning an envelope dict.
-For ``stream: true`` the bridge spawns a background pump thread that
-feeds OpenAI-shaped SSE frames into a bounded queue; the Mojo reactor
-pulls one frame per writable edge through the ``PythonQueueSource``
-``ChunkSource`` below, with the queue's maxsize coupling upstream reads
-to downstream drain.
+The Mojo layer owns transport and routing:
+
+- ``opengateway/mojo/routes.mojo`` classifies every URL into a dispatch
+  category (health, metrics, chat completions, limits, dialect, FastAPI
+  management/long-tail, not-found).
+- ``GatewayRoutes`` stamps request ids, dispatches hot paths to native
+  handlers or the dedicated Python bridge, and sends dialect requests to
+  the streaming-capable dialect bridge.
+- Dashboard, control plane, observability, SCIM, alerts, router explain,
+  docs and unknown/method-mismatch requests go through the in-process
+  FastAPI ASGI bridge so their auth/RBAC/status/error shapes stay
+  identical to the dev server.
+
+Python (``opengateway.mojo_bridge``) owns auth, validation, provider
+dispatch and state. The boundary is a synchronous call returning an
+envelope dict; for ``stream: true`` the bridge spawns a pump thread that
+feeds SSE frames into a bounded queue which the Mojo reactor drains via
+``PythonQueueSource``.
 
 Run:
 
@@ -25,6 +34,7 @@ or build a static binary for production:
         -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo
 """
 from std.collections import Optional
+from std.ffi import c_int, OwnedDLHandle
 from std.os import getenv
 from std.time import perf_counter_ns
 
@@ -33,7 +43,6 @@ from flare.prelude import (
     Compress,
     HttpServer,
     Request,
-    RequestId,
     Response,
     Router,
     ok,
@@ -52,6 +61,18 @@ from flare.net import SocketAddr
 from std.python import Python, PythonObject
 from std.python._cpython import GILReleased
 
+from opengateway.mojo.routes import (
+    ROUTE_CHAT_COMPLETIONS,
+    ROUTE_DIALECT,
+    ROUTE_FASTAPI,
+    ROUTE_HEALTH,
+    ROUTE_LIMITS,
+    ROUTE_METRICS,
+    ROUTE_NOT_FOUND,
+    classify_path,
+    metrics_enabled,
+)
+
 
 # ── Bridge (lazily imported Python module) ──────────────────────────────────
 
@@ -59,6 +80,76 @@ from std.python._cpython import GILReleased
 @always_inline
 def _import_bridge() raises -> PythonObject:
     return Python.import_module("opengateway.mojo_bridge")
+
+
+# ── Python GIL management ───────────────────────────────────────────────────
+
+
+def _open_python_lib() raises -> OwnedDLHandle:
+    """Open the CPython shared library so worker threads can take the GIL.
+
+    Mojo's ``Python`` interop does not implicitly re-acquire the GIL on
+    reactor worker threads; ``serve`` releases the main thread's GIL so
+    Python pump threads can run, and each bridge call must wrap its
+    PythonObject work in ``PyGILState_Ensure`` / ``PyGILState_Release``.
+    The library is already mapped by the Mojo runtime; ``dlopen`` here is
+    just a refcount bump that yields callable symbols portably.
+    """
+    var candidates = List[String]()
+    var env_lib = getenv("MOJO_PYTHON_LIBRARY")
+    if env_lib.byte_length() > 0:
+        candidates.append(env_lib)
+    var names = List[String]()
+    names.append("libpython3.13.dylib")
+    names.append("libpython3.12.dylib")
+    names.append("libpython3.13.so.1.0")
+    names.append("libpython3.12.so.1.0")
+    names.append("libpython3.13.so")
+    names.append("libpython3.12.so")
+    var prefix = getenv("CONDA_PREFIX")
+    if prefix.byte_length() > 0:
+        for i in range(len(names)):
+            var candidate = String("")
+            candidate += prefix
+            candidate += "/lib/"
+            candidate += names[i]
+            candidates.append(candidate)
+    for i in range(len(names)):
+        candidates.append(names[i])
+    for i in range(len(candidates)):
+        try:
+            return OwnedDLHandle(candidates[i])
+        except Exception:
+            pass
+    raise Error("opengateway: could not locate libpython for GIL management")
+
+
+@always_inline
+def _gil_ensure(read lib: OwnedDLHandle) -> Int:
+    var ensure = lib.get_function[def() thin abi("C") -> c_int](
+        "PyGILState_Ensure"
+    )
+    return Int(ensure())
+
+
+@always_inline
+def _gil_release(read lib: OwnedDLHandle, state: Int):
+    var release = lib.get_function[def(c_int) thin abi("C") -> NoneType](
+        "PyGILState_Release"
+    )
+    release(c_int(state))
+
+
+def _render_bridge_token_metrics() raises -> String:
+    var lib = _open_python_lib()
+    var state = _gil_ensure(lib)
+    try:
+        var out = String(py=_import_bridge().render_token_metrics())
+        _gil_release(lib, state)
+        return out^
+    except:
+        _gil_release(lib, state)
+        raise Error("token metrics failed")
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -104,12 +195,11 @@ def _apply_headers(mut resp: Response, envelope: PythonObject) raises:
 
 
 def _code_framework_error(mut resp: Response) raises:
-    """Give flare-generated errors the ADR-005 coded envelope.
+    """Give any flare-generated error the ADR-005 coded envelope.
 
-    flare's ``RateLimit`` (429) and ``Router`` (404 / 405) answer before
-    any bridge code runs, with an empty or plain-text body. Bridge
-    errors are already JSON and pass through untouched. The bodies
-    match ``opengateway.errors.openai_error_body``.
+    The normal dispatch paths return coded JSON from the bridge or the
+    ASGI bridge, so this is a safety net for framework-level 404 / 405 /
+    429 responses. Bodies match ``opengateway.errors.openai_error_body``.
     """
     if resp.status < 400:
         return
@@ -152,12 +242,7 @@ def _code_framework_error(mut resp: Response) raises:
 
 
 def _internal_error_response() raises -> Response:
-    """Coded 500 envelope for an exception raised inside the stack.
-
-    ``CatchPanic`` sits outside ``AppShell`` and answers with plain text,
-    which would skip both the error code and the request-id headers.
-    Catching here first keeps the ADR-005 contract on panics too.
-    """
+    """Coded 500 envelope for an exception raised inside the stack."""
     var body = (
         String('{"error": {"message": "internal error", "type": ')
         + '"internal_error", "param": null, "code": "internal_error"}}'
@@ -180,6 +265,22 @@ def _string_to_bytes(s: String) raises -> List[UInt8]:
     for i in range(n):
         dst[i] = src[i]
     return out^
+
+
+def _request_id(req: Request) -> String:
+    """Return the inbound ``X-Request-Id`` or a fresh ``req-<ns>``."""
+    var id = req.headers.get("x-request-id")
+    if id.byte_length() == 0:
+        id = String("req-") + String(perf_counter_ns())
+    return id^
+
+
+def _stamp_request_ids(mut resp: Response, id: String) raises:
+    """Set the same id on ``x-request-id``, ``request-id`` and
+    ``x-og-request-id`` (ADR-005 §5)."""
+    resp.headers.set("X-Request-Id", id)
+    resp.headers.set("Request-Id", id)
+    resp.headers.set("X-OG-Request-Id", id)
 
 
 # ── Streaming chunk source ──────────────────────────────────────────────────
@@ -205,23 +306,36 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
 
     def next(mut self, cancel: Cancel) raises -> Optional[List[UInt8]]:
         while True:
-            if cancel.cancelled():
-                try:
-                    _ = self.handle.cancel()
-                except:
-                    pass
+            var lib = _open_python_lib()
+            var state = _gil_ensure(lib)
+            var code = 0
+            var frame = String("")
+            var cancelled = False
+            try:
+                if cancel.cancelled():
+                    cancelled = True
+                    try:
+                        _ = self.handle.cancel()
+                    except:
+                        pass
+                else:
+                    var result = self.handle.next_chunk(0.5)
+                    code = Int(py=result[0])
+                    if code != 2:
+                        frame = String(py=result[1])
+            except:
+                code = 2
+            _gil_release(lib, state)
+            if cancelled or code == 2:
                 return Optional[List[UInt8]]()
-            var result = self.handle.next_chunk(0.5)
-            var code = Int(py=result[0])
-            if code == 2:
-                return Optional[List[UInt8]]()
-            var frame = String(py=result[1])
             if frame.byte_length() == 0:
                 continue
             return Optional[List[UInt8]](_string_to_bytes(frame))
 
 
-def _serve_bridge_envelope(req: Request, envelope: PythonObject) raises -> Response:
+def _serve_bridge_envelope(
+    req: Request, envelope: PythonObject
+) raises -> Response:
     """Turn a bridge envelope into a JSON or streaming SSE response."""
     var status = Int(py=envelope["status"])
     if _has_key(envelope, "raw"):
@@ -247,11 +361,148 @@ def _serve_bridge_envelope(req: Request, envelope: PythonObject) raises -> Respo
     return err^
 
 
-# ── App shell (/metrics interception + typed stack alias) ───────────────────
+# ── Native endpoints ────────────────────────────────────────────────────────
+
+
+def health(req: Request) raises -> Response:
+    var resp = ok('{"status":"ok"}')
+    resp.headers.set("Content-Type", "application/json")
+    return resp^
+
+
+# ── Route dispatcher (inside the middleware stack) ──────────────────────────
+
+
+struct GatewayRoutes(Copyable, Defaultable, Handler, Movable):
+    """Route every request via ``routes.mojo`` and dispatch to its owner.
+
+    This is the innermost handler inside flare's ``Metrics -> RateLimit ->
+    StructuredLogger -> Compress`` stack, so every non-``/metrics`` request
+    is measured, rate-limited, logged and compressed. It computes the
+    canonical request id once, passes it to the bridge (so error bodies and
+    traces match the response headers), and stamps all three request-id
+    headers on the way out.
+    """
+
+    def __init__(out self):
+        pass
+
+    def serve(self, req: Request) raises -> Response:
+        var id = _request_id(req)
+        try:
+            var resp = self._dispatch_with_gil(req, id)
+            _stamp_request_ids(resp, id)
+            return resp^
+        except:
+            var err = _internal_error_response()
+            _stamp_request_ids(err, id)
+            return err^
+
+    def _dispatch_with_gil(self, req: Request, id: String) raises -> Response:
+        var route = classify_path(req.url)
+        if route == ROUTE_HEALTH and req.method == "GET":
+            # Pure Mojo hot path; no Python call or GIL needed.
+            return health(req)
+        var lib = _open_python_lib()
+        var state = _gil_ensure(lib)
+        try:
+            var resp = self._dispatch(req, id)
+            _gil_release(lib, state)
+            return resp^
+        except:
+            _gil_release(lib, state)
+            return _internal_error_response()
+
+    def _dispatch(self, req: Request, id: String) raises -> Response:
+        var bridge = _import_bridge()
+        var method = req.method
+        var url = req.url
+        var route = classify_path(url)
+        var body_text = req.text()
+
+        # ── Hot paths: native Mojo or dedicated bridge entry point ──────
+        if route == ROUTE_HEALTH and method == "GET":
+            return health(req)
+        if route == ROUTE_CHAT_COMPLETIONS and method == "POST":
+            var envelope = bridge.handle_chat_completions_mojo(
+                body_text,
+                req.headers.get("authorization"),
+                req.headers.get("x-og-fidelity"),
+                id,
+                req.headers.get("x-og-trace"),
+                req.headers.get("x-og-trace-text"),
+                req.headers.get("x-og-session-id"),
+                req.headers.get("x-og-project"),
+                req.headers.get("x-og-tags"),
+                req.headers.get("x-og-provider"),
+                req.headers.get("x-og-provider-order"),
+                req.headers.get("x-og-max-attempts"),
+            )
+            return _serve_bridge_envelope(req, envelope)
+        if route == ROUTE_LIMITS and method == "GET":
+            var envelope = bridge.handle_limits(
+                req.headers.get("authorization")
+            )
+            return _serve_bridge_envelope(req, envelope)
+
+        # ── Dialect / discovery / Gemini Files (streaming-capable) ──────
+        if route == ROUTE_DIALECT and (
+            method == "GET"
+            or method == "POST"
+            or method == "PUT"
+            or method == "PATCH"
+            or method == "DELETE"
+        ):
+            var envelope = bridge.handle_http_request_mojo(
+                method,
+                url,
+                body_text,
+                req.headers.get("authorization"),
+                req.headers.get("x-api-key"),
+                req.headers.get("x-goog-api-key"),
+                req.headers.get("anthropic-version"),
+                req.headers.get("anthropic-beta"),
+                req.headers.get("x-og-fidelity"),
+                req.headers.get("content-type"),
+                id,
+                req.headers.get("x-og-trace"),
+                req.headers.get("x-og-trace-text"),
+                req.headers.get("x-og-session-id"),
+                req.headers.get("x-og-project"),
+                req.headers.get("x-og-tags"),
+                req.headers.get("x-og-provider"),
+                req.headers.get("x-og-provider-order"),
+                req.headers.get("x-og-max-attempts"),
+                req.headers.get("x-goog-upload-file-name"),
+            )
+            return _serve_bridge_envelope(req, envelope)
+
+        # ── Management / dashboard / observability / SCIM / alerts /
+        #    router explain / docs / unknown paths / hot-path method
+        #    mismatches: in-process FastAPI ASGI bridge preserves the
+        #    exact route, auth, RBAC, status and error contract. ─────────
+        var envelope = bridge.handle_dashboard_request_mojo(
+            method,
+            url,
+            body_text,
+            req.headers.get("authorization"),
+            req.headers.get("x-og-session"),
+            req.headers.get("content-type"),
+            id,
+            req.headers.get("accept"),
+            req.headers.get("x-og-ingest-token"),
+            req.headers.get("x-goog-api-key"),
+            req.headers.get("host"),
+            req.headers.get("x-forwarded-proto"),
+        )
+        return _serve_bridge_envelope(req, envelope)
+
+
+# ── App shell (/metrics interception + safety net) ──────────────────────────
 
 
 comptime AppInner = Metrics[
-    RateLimit[StructuredLogger[Compress[RequestId[Router]]]]
+    RateLimit[StructuredLogger[Compress[GatewayRoutes]]]
 ]
 
 
@@ -259,18 +510,12 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
     """Outermost application handler.
 
     Intercepts ``GET /metrics`` before the middleware stack and renders
-    the ``Metrics`` registry as Prometheus text exposition, then appends
-    ``opengateway_tokens_total`` from the Python bridge. Everything
-    else delegates to the wrapped stack.
-
-    On the way out it stamps the three request-id headers on every
-    response (ADR-005 §5) and gives flare-generated 404 / 405 / 429
-    responses the coded error envelope.
-
-    The registry is shared across worker copies (the middleware holds
-    it as a heap address), so ``/metrics`` reports process-wide
-    counters; increments are non-atomic under ``num_workers > 1``,
-    which is acceptable for counters and documented in ADR-003.
+    the flare ``Metrics`` registry as Prometheus text exposition, then
+    appends ``opengateway_tokens_total`` from the Python bridge
+    (``ENABLE_METRICS=false`` returns a coded 404 like FastAPI).
+    Everything else delegates to the wrapped middleware + ``GatewayRoutes``
+    stack. Request ids are owned by ``GatewayRoutes``; this shell stamps
+    a fallback on responses that bypassed it (``/metrics``, panics).
     """
 
     var inner: AppInner
@@ -282,107 +527,28 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
         self.inner = inner^
 
     def serve(self, req: Request) raises -> Response:
-        var resp = self._serve_safely(req)
-        _code_framework_error(resp)
-        _set_request_ids(req, resp)
-        return resp^
-
-    def _serve_safely(self, req: Request) raises -> Response:
-        try:
-            var resp = self._serve(req)
-            return resp^
-        except:
-            return _internal_error_response()
-
-    def _serve(self, req: Request) raises -> Response:
-        var bridge = _import_bridge()
-        if (
-            req.url == "/dashboard"
-            or req.url == "/dashboard?"
-            or req.url.startswith("/dashboard/")
-            or req.url == "/admin/v1"
-            or req.url == "/admin/v1?"
-            or req.url.startswith("/admin/v1/")
-            or req.url == "/observability"
-            or req.url == "/observability?"
-            or req.url.startswith("/observability/")
-        ):
-            var dashboard_envelope = bridge.handle_dashboard_request(
-                req.method,
-                req.url,
-                req.text(),
-                req.headers.get("authorization"),
-                req.headers.get("x-og-session"),
-                req.headers.get("content-type"),
-                req.headers.get("x-request-id"),
-            )
-            return _serve_bridge_envelope(req, dashboard_envelope)
-        if req.url == "/v1/limits" or req.url.startswith("/v1/limits?"):
-            var limits_envelope = bridge.handle_limits(
-                req.headers.get("authorization")
-            )
-            var limits_status = Int(py=limits_envelope["status"])
-            var limits_body = String(py=limits_envelope["body"])
-            if limits_status == 200:
-                var limits_ok = _ok_json_from_string(limits_body)
-                _apply_headers(limits_ok, limits_envelope)
-                return limits_ok^
-            var limits_err = _build_error(limits_status, limits_body)
-            _apply_headers(limits_err, limits_envelope)
-            return limits_err^
-        if (
-            req.url == "/v1/responses"
-            or req.url.startswith("/v1/responses/")
-            or req.url == "/v1/messages"
-            or req.url.startswith("/v1/messages/")
-            or req.url.startswith("/v1/messages?")
-            or req.url.startswith("/upload/")
-            or req.url == "/v1/files"
-            or req.url.startswith("/v1/files/")
-            or req.url.startswith("/v1/files?")
-            or (req.url.startswith("/v1/models/") and req.method != "GET")
-            or (req.method != "GET" and (req.url == "/v1/models" or req.url.startswith("/v1/models?")))
-        ):
-            var envelope = bridge.handle_http_request_mojo(
-                req.method,
-                req.url,
-                req.text(),
-                req.headers.get("authorization"),
-                req.headers.get("x-api-key"),
-                req.headers.get("x-goog-api-key"),
-                req.headers.get("anthropic-version"),
-                req.headers.get("anthropic-beta"),
-                req.headers.get("x-og-fidelity"),
-                req.headers.get("content-type"),
-                req.headers.get("x-request-id"),
-                req.headers.get("x-og-trace"),
-                req.headers.get("x-og-trace-text"),
-                req.headers.get("x-og-session-id"),
-                req.headers.get("x-og-project"),
-                req.headers.get("x-og-tags"),
-                req.headers.get("x-og-provider"),
-                req.headers.get("x-og-provider-order"),
-                req.headers.get("x-og-max-attempts"),
-            )
-            return _serve_bridge_envelope(req, envelope)
-        if req.method == "GET" and (
-            req.url == "/v1/models"
-            or req.url.startswith("/v1/models/")
-            or req.url.startswith("/v1/models?")
-        ):
-            var envelope = bridge.handle_models_request(
-                req.url,
-                req.headers.get("authorization"),
-                req.headers.get("x-goog-api-key"),
-            )
-            return _serve_bridge_envelope(req, envelope)
-        if req.url == "/metrics":
+        var route = classify_path(req.url)
+        if route == ROUTE_METRICS and req.method == "GET":
+            var id = _request_id(req)
+            if not metrics_enabled(getenv("ENABLE_METRICS")):
+                var disabled = _build_error(
+                    404,
+                    String(
+                        '{"error": {"message": "Not Found", '
+                        '"type": "invalid_request_error", "param": null, '
+                        '"code": "not_found"}}'
+                    ),
+                )
+                disabled.headers.set("x-og-error-code", "not_found")
+                disabled.headers.set("x-should-retry", "false")
+                _stamp_request_ids(disabled, id)
+                return disabled^
             var body = self.inner.render()
             # Token totals are recorded in the bridge so the unary and
             # streaming paths share one counter. A bridge failure must
             # not hide flare's HTTP series.
             try:
-                var extra = String(py=_import_bridge().render_token_metrics())
+                var extra = _render_bridge_token_metrics()
                 body += extra
             except:
                 pass
@@ -390,83 +556,26 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
             resp.headers.set(
                 "Content-Type", "text/plain; version=0.0.4; charset=utf-8"
             )
+            _stamp_request_ids(resp, id)
             return resp^
-        return self.inner.serve(req)
 
-
-def _set_request_ids(req: Request, mut resp: Response) raises:
-    """Same id on ``x-request-id``, ``request-id`` and ``x-og-request-id``.
-
-    Prefers the id flare's ``RequestId`` already set (an echoed inbound
-    ``X-Request-Id`` or its generated ``req-<ns>``). Responses that never
-    reached ``RequestId`` (``/metrics``, flare's 429) fall back to the
-    inbound header, then a fresh ``req-<ns>``.
-    """
-    var id = resp.headers.get("x-request-id")
-    if id.byte_length() == 0:
-        id = req.headers.get("x-request-id")
-    if id.byte_length() == 0:
-        id = String("req-") + String(perf_counter_ns())
-    resp.headers.set("X-Request-Id", id)
-    resp.headers.set("Request-Id", id)
-    resp.headers.set("X-OG-Request-Id", id)
-
-
-# ── Routes ──────────────────────────────────────────────────────────────────
-
-
-def health(req: Request) raises -> Response:
-    var resp = ok('{"status":"ok"}\n')
-    resp.headers.set("Content-Type", "application/json")
-    return resp^
-
-
-def chat_completions(req: Request) raises -> Response:
-    """OpenAI-compatible chat completions — dispatch + SSE.
-
-    The bridge owns the whole request pipeline in a fixed order:
-    authenticate (before the body is parsed), parse, validate, resolve
-    the model, then dispatch. It returns an envelope
-    ``{"status", "body", "headers"}`` for JSON responses, or
-    ``{"status": 200, "handle": StreamHandle, "headers"}`` for streams,
-    so the Mojo layer never catches Python exceptions and both servers
-    share one error taxonomy (ADR-005).
-    """
-    var auth_header = req.headers.get("authorization")
-    var fidelity_header = req.headers.get("x-og-fidelity")
-    var bridge = _import_bridge()
-    var envelope = bridge.handle_chat_completions(
-        req.text(),
-        auth_header,
-        fidelity_header,
-        req.headers.get("x-request-id"),
-        req.headers.get("x-og-trace"),
-        req.headers.get("x-og-trace-text"),
-        req.headers.get("x-og-session-id"),
-        req.headers.get("x-og-project"),
-        req.headers.get("x-og-tags"),
-        req.headers.get("x-og-provider"),
-        req.headers.get("x-og-provider-order"),
-    )
-    var status = Int(py=envelope["status"])
-
-    if status == 200 and _has_key(envelope, "handle"):
-        var source = PythonQueueSource(envelope["handle"])
-        var resp = stream_response[PythonQueueSource](source^, 200)
-        resp.headers.set("Content-Type", "text/event-stream")
-        resp.headers.set("Cache-Control", "no-cache")
-        resp.headers.set("X-Accel-Buffering", "no")
-        _apply_headers(resp, envelope)
+        var resp = self._serve_safely(req)
+        _code_framework_error(resp)
+        var id = resp.headers.get("x-request-id")
+        if id.byte_length() == 0:
+            id = _request_id(req)
+        _stamp_request_ids(resp, id)
         return resp^
 
-    var body_json = String(py=envelope["body"])
-    if status == 200:
-        var ok_resp = _ok_json_from_string(body_json)
-        _apply_headers(ok_resp, envelope)
-        return ok_resp^
-    var err = _build_error(status, body_json)
-    _apply_headers(err, envelope)
-    return err^
+    def _serve_safely(self, req: Request) raises -> Response:
+        try:
+            var resp = self.inner.serve(req)
+            return resp^
+        except:
+            return _internal_error_response()
+
+
+# ── Server entry point ──────────────────────────────────────────────────────
 
 
 def _env_int(name: String, default: Int) -> Int:
@@ -480,9 +589,6 @@ def _env_int(name: String, default: Int) -> Int:
         return default
 
 
-# ── Server entry point ──────────────────────────────────────────────────────
-
-
 def serve(
     host: String = "0.0.0.0",
     port: Int = 8080,
@@ -493,38 +599,21 @@ def serve(
     Middleware ordering (outside-in):
 
     - CatchPanic: convert any raise in the inner stack to a sanitised 500.
-    - AppShell: intercept ``GET /metrics`` and render the registry;
-      everything else delegates inward.
+    - AppShell: intercept ``GET /metrics`` (and ``ENABLE_METRICS``) then
+      delegate to the middleware stack; stamps a fallback request id.
     - Metrics: Prometheus counters / latency histogram for every
-      request, including rate-limit 429s.
+      non-``/metrics`` request, native and bridge alike.
     - RateLimit: token-bucket admission gate, tuned by
       ``RATE_LIMIT_RPS`` / ``RATE_LIMIT_BURST`` (0 = disabled).
-      Approximately global across workers (shared atomic cell).
-    - StructuredLogger: one JSON-per-line log record per response.
+    - StructuredLogger: one JSON-per-line log record per response,
+      including the request id stamped by ``GatewayRoutes``.
     - Compress: gzip / brotli content negotiation on buffered bodies.
-      Streaming responses pass through untouched (``len(resp.body)``
-      is zero when ``body_stream`` is set, below the 1024-byte
-      minimum).
-    - RequestId: inject / propagate ``X-Request-Id``; close to the
-      router so the id propagates through every header + log line.
-    - Router: the application dispatcher.
+    - GatewayRoutes: request-id ownership, route dispatch, bridge calls
+      and coded error handling for every endpoint.
 
-    ``HTTP3_ENABLED=1`` was planned to bind a UDP/QUIC listener in
-    addition to the TCP/TLS one, but the flare reactor-side h3 driver
-    (the one ``tick_http3_once`` / ``pump_http3_handler_once`` /
-    ``emit_http3_response`` test helpers expose) is not yet integrated
-    into ``serve()`` at the pinned commit, so binding without driving
-    the socket would silently accept no packets. We surface a clear
-    error instead. See ADR-003 follow-up 6.
+    ``HTTP3_ENABLED=1`` raises loudly because flare's reactor-side h3
+    driver is not integrated into ``serve()`` at the pinned commit.
     """
-    # Guard for ADR-003 #6: HTTP3_ENABLED was wired to bind_with_http3
-    # in an earlier iteration, but at the pinned flare commit the
-    # reactor's main ``serve()`` does not drive the h3 UDP loop
-    # (``tick_http3_once`` / ``pump_http3_handler_once`` are test-only
-    # entry points). The HTTP/3 listener exists on ``bind`` but never
-    # processes datagrams. Refuse loudly rather than bind a port that
-    # silently accepts nothing -- a flapping h3 path is worse than a
-    # documented "pending upstream integration".
     if getenv("HTTP3_ENABLED").byte_length() > 0:
         raise Error(
             "opengateway: HTTP3_ENABLED is set but flare's reactor-"
@@ -534,11 +623,8 @@ def serve(
             "pin once the reactor integration lands upstream."
         )
 
-    var router = Router()
-    router.get("/health", health)
-    router.post("/v1/chat/completions", chat_completions)
-
-    var app = StructuredLogger(Compress(RequestId(router^)))
+    var routes = GatewayRoutes()
+    var app = StructuredLogger(Compress(routes^))
     var limited = RateLimit(
         app^,
         rate_per_sec=_env_int("RATE_LIMIT_RPS", 0),
@@ -551,9 +637,7 @@ def serve(
 
     # TLS termination (ADR-003 follow-up 4): when TLS_CERT_FILE /
     # TLS_KEY_FILE are set, bind over HTTPS via flare's reactor-native
-    # TLS state machine (``HttpServer.bind_tls`` + ``serve_tls``). The
-    # plain reactor remains the default for deployments that terminate
-    # TLS at the edge LB.
+    # TLS state machine (``HttpServer.bind_tls`` + ``serve_tls``).
     var tls_cert = getenv("TLS_CERT_FILE")
     var tls_key = getenv("TLS_KEY_FILE")
     var tls_enabled = tls_cert.byte_length() > 0 and tls_key.byte_length() > 0
