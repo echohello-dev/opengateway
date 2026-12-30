@@ -1,0 +1,66 @@
+{{- if and (eq (include "opengateway.databaseEnabled" .) "true") (eq .Values.migrations.mode "hook") }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "opengateway.fullname" . }}-migrate
+  labels:
+    {{- include "opengateway.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "opengateway.componentLabels" (dict "root" . "component" "migrate") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "opengateway.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "opengateway.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -m
+            - opengateway.migrate
+            - migrate
+          envFrom:
+            - configMapRef:
+                name: {{ include "opengateway.fullname" . }}-config
+          env:
+            {{- if .Values.postgres.enabled }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "opengateway.postgresSecretName" . }}
+                  key: database-url
+            {{- else if .Values.postgres.external.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.external.existingSecret }}
+                  key: {{ .Values.postgres.external.existingSecretKey }}
+            {{- else }}
+            - name: DATABASE_URL
+              value: {{ .Values.postgres.external.url | quote }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+{{- end }}

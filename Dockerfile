@@ -1,5 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
+ARG VERSION=0.1.0
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+
+
 # ── Stage 1: build the Mojo static binary ────────────────────────────────────
 # `max-nightly` provides the Mojo toolchain. flare is built from a pinned
 # git tag via pixi-build so the image is reproducible.
@@ -45,6 +50,18 @@ RUN rm -rf /src/opengateway/__pycache__ \
 # Py_NewRef → _Py_NewRef and breaks the symbol resolution).
 FROM python:3.12-slim AS runtime
 
+ARG VERSION
+ARG VCS_REF
+ARG BUILD_DATE
+LABEL org.opencontainers.image.title="OpenGateway" \
+      org.opencontainers.image.description="OpenAI-compatible AI gateway" \
+      org.opencontainers.image.url="https://github.com/echohello-dev/opengateway" \
+      org.opencontainers.image.source="https://github.com/echohello-dev/opengateway" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
 WORKDIR /app
 
 # Install the Python dependencies the bridge imports at runtime
@@ -73,13 +90,25 @@ COPY --from=builder $(find /opt/conda -name libflare_rustls_quic.so -print -quit
 # imports ``opengateway.mojo_bridge`` which transitively imports
 # ``opengateway.providers.*`` — so PYTHONPATH must include /app.
 ENV PYTHONPATH=/app \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HOST=0.0.0.0 \
+    PORT=8080 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/tmp \
+    TMPDIR=/tmp
 
-# Match the non-root UID the prior image used.
-RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
-USER appuser
+# Match the non-root UID/GID the chart and ADR-012 expect (1000:1000).
+RUN groupadd -g 1000 appgroup \
+    && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin appuser \
+    && chown -R 1000:1000 /app
+USER 1000:1000
 
 EXPOSE 8080
+
+# Liveness hint for plain Docker/Compose. Kubernetes uses the chart's
+# httpGet probes instead.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD python -c "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2); assert r.status == 200 and json.loads(r.read()).get('status') == 'ok'"
 
 # The Mojo binary prints "listening on <addr>" then blocks in the
 # reactor loop until SIGTERM. SIGINT also works (flare installs a
