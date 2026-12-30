@@ -89,6 +89,34 @@ the stream completes with a usage object).
   the ingress/NetworkPolicy level to monitoring scrapers if exposed
   publicly; `/health` can remain reachable for probes/LB checks.
 
+## Dashboard and management UI
+
+The web dashboard is served at `/dashboard` with immutable versioned assets
+(`/dashboard/assets/...?v=<version>`) and calls `/admin/v1/...` and
+`/observability/...` on the same origin. Serve it over HTTPS and never expose
+plaintext management traffic on a public network:
+
+- Terminate TLS at the ingress/LB (chart default) or use the Mojo in-binary
+  `TLS_CERT_FILE`/`TLS_KEY_FILE` path; use `https://<gateway-host>/dashboard`.
+- `GET /dashboard` is `no-cache` and carries a strict
+  `Content-Security-Policy` (`default-src 'self'; script-src 'self';
+  style-src 'self'; connect-src 'self'; frame-ancestors 'none'`). Do not add
+  inline scripts or external asset origins at the proxy; if TLS terminates at
+  the gateway, `https://` already satisfies the same-origin policy.
+- Dashboard sessions are bearer tokens in `sessionStorage`, sent as
+  `X-OG-Session`; ensure proxies forward `X-OG-Session`, `Authorization` and
+  `X-Request-Id` and do not log or cache them. Do not cache `/admin/v1` or
+  `/observability` responses at shared caches.
+- Restrict `/dashboard`, `/admin/v1` and `/observability` at the ingress or
+  NetworkPolicy to trusted operator networks when the gateway also serves
+  public model traffic. `/observability/status` and `/health` are public;
+  trace reads and all management routes require credentials.
+- Review changes use `409 review_required` and digest acknowledgement; do not
+  strip error bodies or `409` responses in proxy error pages.
+
+See [../dashboard.md](../dashboard.md) for flows, bootstrap/invite sign-in,
+server-side workspace/role scoping and accessibility notes.
+
 ## NetworkPolicy and ingress
 
 The chart's gateway NetworkPolicy allows ingress on the gateway port

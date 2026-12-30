@@ -463,6 +463,94 @@ class ControlPlaneService:
     def authorize_workspace(self, principal: AdminPrincipal, workspace_id: str, scope: str) -> None:
         self.authorize_scope(principal, scope, workspace_id=workspace_id)
 
+    def accessible_workspace_ids(self, principal: AdminPrincipal) -> set[str] | None:
+        """Workspace ids the principal may reach; ``None`` means org-wide."""
+        if principal.kind in {"root", "legacy_admin"}:
+            return None
+        if principal.workspace_id:
+            return {str(principal.workspace_id)}
+        if not principal.session or not principal.user_id:
+            return None
+        _scopes, org_roles, workspace_scopes = self.authorization_active_roles(principal)
+        if org_roles & {"owner", "admin"}:
+            return None
+        return set(workspace_scopes)
+
+    def principal_context(self, principal: AdminPrincipal) -> dict[str, Any]:
+        """Dashboard session context: roles, scopes and accessible workspaces."""
+        with _STATE_LOCK:
+            state = self._load()
+            now = _now()
+            user = (
+                state.get("users", {}).get(principal.user_id)
+                if principal.session and principal.user_id
+                else None
+            )
+            org_roles = set(principal.org_roles)
+            scopes = set(principal.scopes)
+            workspace_roles: dict[str, list[str]] = {}
+            if principal.session and principal.user_id:
+                if user is None or user.get("status") != "active":
+                    org_roles = set()
+                    scopes = set()
+                else:
+                    scopes_frozen, org_roles_frozen, _workspace_scopes = self.session_scopes(
+                        state, principal.user_id, now=now
+                    )
+                    scopes = set(scopes_frozen)
+                    org_roles = set(org_roles_frozen)
+                    for assignment in state.get("role_assignments", {}).values():
+                        if assignment.get("user_id") != principal.user_id:
+                            continue
+                        if assignment.get("scope") != "workspace":
+                            continue
+                        if not _assignment_active(assignment, now):
+                            continue
+                        workspace_id = str(assignment.get("workspace_id"))
+                        role = str(assignment.get("role"))
+                        roles = workspace_roles.setdefault(workspace_id, [])
+                        if role not in roles:
+                            roles.append(role)
+            if principal.kind in {"root", "legacy_admin"}:
+                allowed: set[str] | None = None
+            elif principal.workspace_id:
+                allowed = {str(principal.workspace_id)}
+            elif (
+                not principal.session
+                or not principal.user_id
+                or bool(org_roles & {"owner", "admin"})
+            ):
+                allowed = None
+            else:
+                allowed = set(workspace_roles)
+            workspaces = [
+                dict(workspace)
+                for workspace in state.get("workspaces", {}).values()
+                if allowed is None or workspace.get("id") in allowed
+            ]
+            workspaces.sort(
+                key=lambda item: (str(item.get("name") or ""), str(item.get("id") or ""))
+            )
+            return {
+                "principal": {
+                    "kind": principal.kind,
+                    "id": principal.id,
+                    "label": principal.label,
+                    "session": principal.session,
+                    "preset": principal.preset,
+                    "workspace_id": principal.workspace_id,
+                    "user_id": principal.user_id,
+                    "scopes": sorted(scopes),
+                    "org_roles": sorted(org_roles),
+                    "workspace_roles": {
+                        key: sorted(value) for key, value in sorted(workspace_roles.items())
+                    },
+                },
+                "user": dict(user) if user is not None else None,
+                "workspaces": workspaces,
+                "org_wide": allowed is None,
+            }
+
     # ── Lookup helpers for gateway auth ──────────────────────────────────
 
     def lookup_inference_key(self, key_hash: str) -> dict[str, Any] | None:
@@ -721,6 +809,7 @@ class ControlPlaneService:
         slug: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         if status is not None and status not in {"active", "paused", "archived"}:
             raise ControlPlaneValidationError("status filter must be active, paused or archived")
@@ -730,6 +819,11 @@ class ControlPlaneService:
             state = self._load()
             items = []
             for workspace in state["workspaces"].values():
+                if (
+                    allowed_workspace_ids is not None
+                    and workspace.get("id") not in allowed_workspace_ids
+                ):
+                    continue
                 if status is not None and workspace.get("status") != status:
                     continue
                 if purpose is not None and workspace.get("purpose") != purpose:
@@ -1285,13 +1379,26 @@ class ControlPlaneService:
         status: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
+        self_user_id: str | None = None,
     ) -> dict[str, Any]:
         if status is not None and status not in {"active", "disabled"}:
             raise ControlPlaneValidationError("status filter must be active or disabled")
         with _STATE_LOCK:
             state = self._load()
+            visible_user_ids: set[str] | None = None
+            if allowed_workspace_ids is not None:
+                visible_user_ids = {
+                    str(assignment.get("user_id"))
+                    for assignment in state.get("role_assignments", {}).values()
+                    if assignment.get("workspace_id") in allowed_workspace_ids
+                }
+                if self_user_id:
+                    visible_user_ids.add(self_user_id)
             items = []
             for user in state["users"].values():
+                if visible_user_ids is not None and user.get("id") not in visible_user_ids:
+                    continue
                 if status is not None and user.get("status") != status:
                     continue
                 if email is not None and user.get("email") != email.strip().lower():
@@ -1423,6 +1530,7 @@ class ControlPlaneService:
         status: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         if status is not None and status not in {"pending", "accepted", "revoked", "expired"}:
             raise ControlPlaneValidationError("invalid invite status filter")
@@ -1431,6 +1539,11 @@ class ControlPlaneService:
             now = _now()
             items = []
             for invite in state["invites"].values():
+                if (
+                    allowed_workspace_ids is not None
+                    and invite.get("workspace_id") not in allowed_workspace_ids
+                ):
+                    continue
                 computed = _invite_status(invite, now)
                 if status is not None and computed != status:
                     continue
@@ -1534,7 +1647,11 @@ class ControlPlaneService:
                 invite["id"],
                 details={"user_id": user["id"], "email": email},
             )
-            return {"user": dict(user), "role_assignments": created_roles}
+            return {
+                "user": dict(user),
+                "role_assignments": created_roles,
+                "invite_id": invite["id"],
+            }
 
         return self._atomic(_mutate)
 
@@ -1620,6 +1737,8 @@ class ControlPlaneService:
         active: bool | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
+        self_user_id: str | None = None,
     ) -> dict[str, Any]:
         if active is not None and not isinstance(active, bool):
             raise ControlPlaneValidationError("active must be a boolean")
@@ -1628,6 +1747,15 @@ class ControlPlaneService:
             now = _now()
             items = []
             for assignment in state["role_assignments"].values():
+                if allowed_workspace_ids is not None:
+                    in_scope = assignment.get("workspace_id") in allowed_workspace_ids
+                    own_org_role = (
+                        bool(self_user_id)
+                        and assignment.get("user_id") == self_user_id
+                        and assignment.get("workspace_id") is None
+                    )
+                    if not in_scope and not own_org_role:
+                        continue
                 if user_id is not None and assignment.get("user_id") != user_id:
                     continue
                 if workspace_id is not None and assignment.get("workspace_id") != workspace_id:
@@ -1646,9 +1774,20 @@ class ControlPlaneService:
         page, next_cursor = _paginate(items, cursor=cursor, limit=limit)
         return {"role_assignments": page, "next_cursor": next_cursor}
 
-    def list_user_roles(self, user_id: str) -> dict[str, Any]:
+    def list_user_roles(
+        self,
+        user_id: str,
+        *,
+        allowed_workspace_ids: set[str] | None = None,
+        self_user_id: str | None = None,
+    ) -> dict[str, Any]:
         self.get_user(user_id)
-        return self.list_role_assignments(user_id=user_id, limit=200)
+        return self.list_role_assignments(
+            user_id=user_id,
+            limit=200,
+            allowed_workspace_ids=allowed_workspace_ids,
+            self_user_id=self_user_id,
+        )
 
     def revoke_role(self, actor: AdminPrincipal, assignment_id: str) -> dict[str, Any]:
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
@@ -1657,6 +1796,16 @@ class ControlPlaneService:
                 raise ControlPlaneNotFoundError("role assignment not found")
             if assignment.get("revoked_at") is not None:
                 raise ControlPlaneValidationError("role assignment is already revoked")
+            if assignment.get("scope") == "workspace":
+                workspace_id = assignment.get("workspace_id")
+                if workspace_id is not None:
+                    self.authorize_workspace(actor, str(workspace_id), "roles:write")
+            elif actor.kind in {"session", "admin_key"}:
+                allowed = self.accessible_workspace_ids(actor)
+                if allowed is not None:
+                    raise PermissionDeniedError(
+                        "organisation admin role required to revoke organisation roles"
+                    )
             if assignment.get("scope") == "org" and assignment.get("role") in {
                 "owner",
                 "admin",
@@ -1789,6 +1938,7 @@ class ControlPlaneService:
         name: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         if status is not None and status not in KEY_STATUSES:
             raise ControlPlaneValidationError(
@@ -1801,6 +1951,11 @@ class ControlPlaneService:
             state = self._load()
             items = []
             for key in state["keys"].values():
+                if (
+                    allowed_workspace_ids is not None
+                    and key.get("workspace_id") not in allowed_workspace_ids
+                ):
+                    continue
                 if workspace_id is not None and key.get("workspace_id") != workspace_id:
                     continue
                 if kind is not None and key.get("kind") != kind:
@@ -2212,6 +2367,7 @@ class ControlPlaneService:
         workspace_id: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         if status is not None and status not in KEY_STATUSES:
             raise ControlPlaneValidationError("invalid admin key status filter")
@@ -2220,6 +2376,11 @@ class ControlPlaneService:
             state = self._load()
             items = []
             for record in state["admin_keys"].values():
+                if (
+                    allowed_workspace_ids is not None
+                    and record.get("workspace_id") not in allowed_workspace_ids
+                ):
+                    continue
                 if preset is not None and record.get("preset") != preset:
                     continue
                 if workspace_id is not None and record.get("workspace_id") != workspace_id:
@@ -2304,6 +2465,46 @@ class ControlPlaneService:
                     preset=record.get("preset"),
                 )
         return None
+
+    def create_invite_session(
+        self, *, user_id: str, invite_id: str, ttl_hours: int = 12
+    ) -> dict[str, Any]:
+        """Issue a dashboard session for a freshly accepted invite."""
+        if ttl_hours < 1 or ttl_hours > 24 * 30:
+            raise ControlPlaneValidationError("ttl_hours must be between 1 and 720")
+        token = f"sess_{secrets.token_urlsafe(32)}"
+        now_dt = _now()
+        now = _iso(now_dt)
+        expires = _iso(now_dt + timedelta(hours=ttl_hours))
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            user = state["users"].get(user_id)
+            if user is None or user.get("status") != "active":
+                raise ControlPlaneNotFoundError("user not found")
+            session = {
+                "id": _new_id("ses"),
+                "user_id": user_id,
+                "token_hash": _hash_secret(token),
+                "created_at": now,
+                "expires_at": expires,
+                "revoked_at": None,
+                "created_by": f"invite:{invite_id}",
+            }
+            state["sessions"][session["id"]] = session
+            self._audit(
+                state,
+                None,
+                "session.create",
+                "session",
+                session["id"],
+                details={"user_id": user_id, "via": "invite", "invite_id": invite_id},
+            )
+            result = _public_session(session, _now())
+            result["session_token"] = token
+            result["user"] = dict(user)
+            return result
+
+        return self._atomic(_mutate)
 
     def create_session(
         self,

@@ -87,6 +87,7 @@ __all__ = [
     "handle_gemini_files_request",
     "handle_http_request",
     "handle_http_request_mojo",
+    "handle_dashboard_request",
     "DialectStreamHandle",
     "health_check",
     "authenticate_authorization",
@@ -311,6 +312,29 @@ def handle_chat_stream(
         return _map_exception(exc)
 
 
+def handle_dashboard_request(
+    method: str,
+    url: str,
+    body: str | None = None,
+    authorization: str | None = None,
+    x_og_session: str | None = None,
+    content_type: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Serve dashboard assets and management routes from the Mojo server."""
+    from opengateway.dashboard.routes import handle_dashboard_request as _handle
+
+    return _handle(
+        method,
+        url,
+        body,
+        authorization,
+        x_og_session,
+        content_type,
+        request_id,
+    )
+
+
 def _map_exception(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, ProviderAdapterMissingError):
         logger.warning(
@@ -346,6 +370,7 @@ _DIALECT_EXPORTS = {
     "handle_gemini_request",
     "handle_http_request",
     "handle_http_request_mojo",
+    "handle_dashboard_request",
     "handle_api_request",
     "handle_gemini_files",
     "handle_anthropic_messages",
