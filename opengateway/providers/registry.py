@@ -1,6 +1,7 @@
 """Hosted Chat Completions endpoints. See docs/providers.md for specifications."""
 
 HOSTED_BASE_URLS = {
+    "ai21": "https://api.ai21.com/studio/v1",
     "aiml": "https://api.aimlapi.com/v1",
     "baseten": "https://inference.baseten.co/v1",
     "byteplus": "https://ark.ap-southeast.bytepluses.com/api/v3",

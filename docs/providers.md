@@ -24,6 +24,7 @@ Each ID links to provider documentation. Defaults select one service or region, 
 
 | Route ID and reference | API root |
 |---|---|
+| [`ai21`](https://docs.ai21.com/reference/jamba-1-6-api-ref) | `https://api.ai21.com/studio/v1` |
 | [`aiml`](https://docs.aimlapi.com/capabilities/models-comparsion) | `https://api.aimlapi.com/v1` |
 | [`baseten`](https://docs.baseten.co/reference/inference-api/chat-completions) | `https://inference.baseten.co/v1` |
 | [`byteplus`](https://docs.byteplus.com/en/docs/ModelArk/deepseek-v4-1-flash) | `https://ark.ap-southeast.bytepluses.com/api/v3` |
@@ -77,7 +78,7 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 |---|---|---|
 | Abliteration | L | Check chat spec |
 | AI/ML API | L | `aiml` |
-| AI21 | T L | Check chat spec |
+| AI21 | T L | `ai21` |
 | Aleph Alpha | L | Check chat spec |
 | Alibaba Cloud | V | Check chat spec |
 | Amazon Nova | L | Native / account |
