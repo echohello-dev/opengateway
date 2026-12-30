@@ -52,13 +52,28 @@ from opengateway.errors import (
     KeyExpiredError,
     ManagedByScimError,
     PermissionDeniedError,
+    RateLimitedError,
     ReviewRequiredError,
     SessionRequiredError,
     SsoRequiredError,
 )
 from opengateway.keys import generate_key
+from opengateway.secure_storage import open_text, seal_text
 
 _STATE_LOCK = threading.RLock()
+_DEVICE_RATE_LOCK = threading.Lock()
+_DEVICE_CREATE_WINDOW_SECONDS = 60.0
+_DEVICE_CREATE_MAX_PER_WINDOW = 20
+_DEVICE_POLL_LAST: dict[str, float] = {}
+_DEVICE_CREATE_TIMES: dict[str, list[float]] = {}
+
+
+def reset_device_rate_limits() -> None:
+    """Reset in-memory device login rate limiters (used by tests)."""
+    with _DEVICE_RATE_LOCK:
+        _DEVICE_POLL_LAST.clear()
+        _DEVICE_CREATE_TIMES.clear()
+
 
 _POLICY_FIELDS = (
     "model_allowlist",
@@ -73,6 +88,8 @@ _LIMIT_FIELDS = ("rpm_limit", "tpm_limit")
 _BUDGET_FIELDS = ("max_budget", "max_cost_usd")
 DEVICE_CODE_TTL_SECONDS = 600
 DEVICE_POLL_INTERVAL_SECONDS = 2.0
+DEVICE_APPROVED_TTL_SECONDS = 300
+DEVICE_ADMIN_KEY_TTL_DAYS = 30
 _DEVICE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -492,6 +509,26 @@ class ControlPlaneService:
     def authorize_workspace(self, principal: AdminPrincipal, workspace_id: str, scope: str) -> None:
         self.authorize_scope(principal, scope, workspace_id=workspace_id)
 
+    def require_org_scope(self, principal: AdminPrincipal) -> None:
+        """Require an organisation-wide principal (owner/admin/root/org key).
+
+        Workspace-scoped admin keys and workspace-only dashboard sessions are
+        rejected with ``permission_denied``.
+        """
+        if self.accessible_workspace_ids(principal) is not None:
+            raise PermissionDeniedError("organisation owner or admin role required")
+
+    def require_org_admin_authority(self, principal: AdminPrincipal) -> None:
+        """Require root/legacy admin or an active org owner/admin session."""
+        if principal.kind in {"root", "legacy_admin"}:
+            return
+        if principal.session:
+            self.require_dashboard_session(principal, require_org_admin=True)
+            return
+        raise SessionRequiredError(
+            "a signed-in dashboard session with organisation owner or admin role is required"
+        )
+
     def current_org_id(self) -> str | None:
         """Return the configured organisation id."""
         with _STATE_LOCK:
@@ -795,6 +832,7 @@ class ControlPlaneService:
         purpose: str = "project",
         policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self.require_org_scope(actor)
         slug = _string(slug, "slug", min_length=2, max_length=64).lower()
         if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in slug):
             raise ControlPlaneValidationError("slug must contain lowercase letters, digits or -")
@@ -1503,9 +1541,15 @@ class ControlPlaneService:
             raise ControlPlaneValidationError("workspace_role is required with workspace_id")
         if workspace_role is not None:
             workspace_role = normalize_workspace_role(workspace_role)
+        if org_role is not None:
+            self.require_org_admin_authority(actor)
         sensitive = (org_role in {"owner", "admin"}) or (workspace_role == "workspace_admin")
-        if sensitive:
+        if sensitive and not (org_role is not None and actor.kind in {"root", "legacy_admin"}):
             self.require_dashboard_session(actor, require_org_admin=True, workspace_id=workspace_id)
+        elif sensitive and actor.kind in {"root", "legacy_admin"}:
+            # Root remains a break-glass bootstrap credential for org invites,
+            # but never bypass the explicit org-admin check above.
+            pass
         token = f"inv_{secrets.token_urlsafe(24)}"
         now = self._now_iso()
         expires = _optional_timestamp(expires_at) or _iso(_now() + timedelta(days=7))
@@ -1592,10 +1636,18 @@ class ControlPlaneService:
         return {"invites": page, "next_cursor": next_cursor}
 
     def revoke_invite(self, actor: AdminPrincipal, invite_id: str) -> dict[str, Any]:
+        allowed = self.accessible_workspace_ids(actor)
+
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             invite = state["invites"].get(invite_id)
             if invite is None:
                 raise ControlPlaneNotFoundError("invite not found")
+            if allowed is not None:
+                workspace_id = invite.get("workspace_id")
+                # Scoped principals cannot touch org invites or other
+                # workspaces' invites.
+                if invite.get("org_role") is not None or workspace_id not in allowed:
+                    raise ControlPlaneNotFoundError("invite not found")
             if invite.get("status") != "pending":
                 raise ControlPlaneValidationError("only a pending invite can be revoked")
             invite["status"] = "revoked"
@@ -2343,6 +2395,14 @@ class ControlPlaneService:
                 f"preset must be one of {', '.join(sorted(ADMIN_KEY_PRESETS))}"
             )
         preset_scopes = ADMIN_KEY_PRESETS[preset]
+        if workspace_id is not None:
+            # Clamp workspace-scoped keys to workspace-relevant scopes even
+            # when the caller picks a broader preset such as admin/operator.
+            workspace_safe = frozenset(ADMIN_KEY_PRESETS["workspace-admin"]) | {
+                "audit:read",
+                "observability:read",
+            }
+            preset_scopes = preset_scopes & workspace_safe
         if scopes is None:
             effective_scopes = preset_scopes
         else:
@@ -2658,15 +2718,44 @@ class ControlPlaneService:
 
         return self._atomic(_mutate)
 
+    @staticmethod
+    def _workspace_scoped_user_ids(
+        state: dict[str, Any], allowed_workspace_ids: set[str]
+    ) -> set[str]:
+        visible: set[str] = set()
+        for assignment in state.get("role_assignments", {}).values():
+            if assignment.get("workspace_id") in allowed_workspace_ids:
+                user_id = assignment.get("user_id")
+                if user_id:
+                    visible.add(str(user_id))
+        for key in state.get("keys", {}).values():
+            if key.get("workspace_id") in allowed_workspace_ids:
+                owner = key.get("owner_user_id")
+                if owner:
+                    visible.add(str(owner))
+        return visible
+
     def list_sessions(
-        self, *, user_id: str | None = None, cursor: str | None = None, limit: int = 50
+        self,
+        *,
+        user_id: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         now = _now()
         with _STATE_LOCK:
             state = self._load()
+            visible_users = (
+                self._workspace_scoped_user_ids(state, allowed_workspace_ids)
+                if allowed_workspace_ids is not None
+                else None
+            )
             items = []
             for session in state["sessions"].values():
                 if user_id is not None and session.get("user_id") != user_id:
+                    continue
+                if visible_users is not None and session.get("user_id") not in visible_users:
                     continue
                 public = _public_session(session, now)
                 items.append(public)
@@ -2675,10 +2764,24 @@ class ControlPlaneService:
         return {"sessions": page, "next_cursor": next_cursor}
 
     def revoke_session(self, actor: AdminPrincipal, session_id: str) -> dict[str, Any]:
+        allowed = self.accessible_workspace_ids(actor)
+
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             session = state["sessions"].get(session_id)
             if session is None:
                 raise ControlPlaneNotFoundError("session not found")
+            if allowed is not None:
+                visible_users = self._workspace_scoped_user_ids(state, allowed)
+                target_user = str(session.get("user_id") or "")
+                own_user = (
+                    actor.session
+                    and actor.user_id is not None
+                    and str(actor.user_id) == target_user
+                )
+                if target_user not in visible_users and not own_user:
+                    raise PermissionDeniedError(
+                        "session is outside this principal's workspace scope"
+                    )
             if session.get("revoked_at") is None:
                 session["revoked_at"] = self._now_iso()
                 self._audit(state, actor, "session.revoke", "session", session_id)
@@ -2727,6 +2830,7 @@ class ControlPlaneService:
         preset: str = "operator",
         ttl_seconds: int = DEVICE_CODE_TTL_SECONDS,
         interval_seconds: float = DEVICE_POLL_INTERVAL_SECONDS,
+        source: str | None = None,
     ) -> dict[str, Any]:
         if preset not in ADMIN_KEY_PRESETS:
             raise ControlPlaneValidationError(
@@ -2743,8 +2847,36 @@ class ControlPlaneService:
         user_code = "-".join(
             "".join(secrets.choice(_DEVICE_CODE_ALPHABET) for _ in range(4)) for _ in range(2)
         )
+        source_key = str(source or "unknown")
+        with _DEVICE_RATE_LOCK:
+            cutoff = now_dt.timestamp() - _DEVICE_CREATE_WINDOW_SECONDS
+            timestamps = [
+                item for item in _DEVICE_CREATE_TIMES.get(source_key, []) if item >= cutoff
+            ]
+            if len(timestamps) >= _DEVICE_CREATE_MAX_PER_WINDOW:
+                retry_after = max(
+                    1.0, timestamps[0] + _DEVICE_CREATE_WINDOW_SECONDS - now_dt.timestamp()
+                )
+                raise RateLimitedError(
+                    "device login request rate limit exceeded",
+                    retry_after_s=retry_after,
+                )
+            timestamps.append(now_dt.timestamp())
+            _DEVICE_CREATE_TIMES[source_key] = timestamps
 
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            codes = state["device_codes"]
+            self._prune_device_codes(codes, now_dt)
+            pending = sum(
+                1
+                for item in codes.values()
+                if self._device_status(item, now_dt) in {"pending", "approved"}
+            )
+            if pending >= 500:
+                raise RateLimitedError(
+                    "too many pending device login requests",
+                    retry_after_s=5.0,
+                )
             record = {
                 "id": _new_id("dev"),
                 "device_code_hash": _hash_secret(device_code),
@@ -2760,9 +2892,10 @@ class ControlPlaneService:
                 "approved_at": None,
                 "approved_by": None,
                 "admin_key_id": None,
-                "token_secret": None,
+                "approved_expires_at": None,
+                "token_secret_enc": None,
             }
-            state["device_codes"][record["id"]] = record
+            codes[record["id"]] = record
             self._audit(
                 state,
                 None,
@@ -2811,12 +2944,14 @@ class ControlPlaneService:
             if record is None:
                 raise ControlPlaneNotFoundError("unknown device code")
             status = self._device_status(record, now_dt)
-            if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now_dt:
-                record["status"] = "expired"
-                raise ControlPlaneValidationError("device code has expired")
             if status != "pending":
                 raise ControlPlaneValidationError(f"device code is {status}")
-            chosen_preset = preset or str(record.get("preset") or "operator")
+            requested_preset = str(record.get("preset") or "operator")
+            if preset is None and requested_preset == "admin":
+                raise ControlPlaneValidationError(
+                    "approving a requested admin preset requires an explicit preset selection"
+                )
+            chosen_preset = preset or requested_preset
             if chosen_preset not in ADMIN_KEY_PRESETS:
                 raise ControlPlaneValidationError(
                     f"preset must be one of {', '.join(sorted(ADMIN_KEY_PRESETS))}"
@@ -2859,7 +2994,7 @@ class ControlPlaneService:
                 "key_hash": _hash_secret(secret),
                 "fingerprint": _fingerprint(secret),
                 "status": "active",
-                "expires_at": None,
+                "expires_at": _iso(now_dt + timedelta(days=DEVICE_ADMIN_KEY_TTL_DAYS)),
                 "created_at": now,
                 "updated_at": now,
                 "created_by": actor.id,
@@ -2871,9 +3006,13 @@ class ControlPlaneService:
             record["preset"] = chosen_preset
             record["scopes"] = sorted(effective_scopes)
             record["approved_at"] = now
+            record["approved_expires_at"] = _iso(
+                now_dt + timedelta(seconds=DEVICE_APPROVED_TTL_SECONDS)
+            )
             record["approved_by"] = actor.to_actor()
             record["admin_key_id"] = key_record["id"]
-            record["token_secret"] = secret
+            record.pop("token_secret", None)
+            record["token_secret_enc"] = seal_text(secret, self.settings.root_key)
             self._audit(
                 state,
                 actor,
@@ -2904,6 +3043,41 @@ class ControlPlaneService:
         token_hash = _hash_secret(device_code)
         now_dt = _now()
 
+        # Pending/denied/expired polls are read-only: they must not rewrite the
+        # shared control-plane document. Only an approved code is consumed in
+        # a transaction so exactly one poller receives the token.
+        with _STATE_LOCK:
+            state = self._load()
+            existing = None
+            for candidate in state.get("device_codes", {}).values():
+                if candidate.get("device_code_hash") == token_hash:
+                    existing = candidate
+                    break
+        if existing is None:
+            raise ControlPlaneNotFoundError("unknown device code")
+        existing_status = self._device_status(existing, now_dt)
+        if existing_status == "pending":
+            interval = float(existing.get("interval_seconds") or 2.0)
+            with _DEVICE_RATE_LOCK:
+                last = _DEVICE_POLL_LAST.get(token_hash)
+                if last is not None:
+                    elapsed = now_dt.timestamp() - last
+                    if elapsed < interval:
+                        raise RateLimitedError(
+                            "device authorization polling is too fast",
+                            retry_after_s=max(0.5, interval - elapsed),
+                        )
+                _DEVICE_POLL_LAST[token_hash] = now_dt.timestamp()
+            public = _public_device(existing, now_dt)
+            public["interval"] = interval
+            return public
+        if existing_status != "approved" and not (
+            existing_status == "expired" and str(existing.get("status") or "") == "approved"
+        ):
+            public = _public_device(existing, now_dt)
+            public["status"] = existing_status
+            return public
+
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             record = None
             for candidate in state["device_codes"].values():
@@ -2913,11 +3087,22 @@ class ControlPlaneService:
             if record is None:
                 raise ControlPlaneNotFoundError("unknown device code")
             status = self._device_status(record, now_dt)
-            if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now_dt:
+            if status == "expired":
                 record["status"] = "expired"
-                status = "expired"
+                record.pop("token_secret", None)
+                record.pop("token_secret_enc", None)
+                return _public_device(record, now_dt)
             if status == "approved":
-                token = record.pop("token_secret", None)
+                sealed = record.pop("token_secret_enc", None)
+                legacy = record.pop("token_secret", None)
+                try:
+                    token = (
+                        open_text(sealed, self.settings.root_key)
+                        if sealed is not None
+                        else (str(legacy) if legacy is not None else None)
+                    )
+                except Exception:
+                    token = None
                 record["status"] = "consumed"
                 record["consumed_at"] = _iso(now_dt)
                 admin_key = None
@@ -2943,18 +3128,17 @@ class ControlPlaneService:
                     result["status"] = "consumed"
                     result.pop("token", None)
                 return result
-            public = _public_device(record, now_dt)
-            if status == "pending":
-                public["interval"] = float(record.get("interval_seconds") or 2.0)
-            return public
+            return _public_device(record, now_dt)
 
         return self._atomic(_mutate)
 
     def deny_device_code(self, actor: AdminPrincipal, *, user_code: str) -> dict[str, Any]:
-        if actor.kind not in {"root", "legacy_admin"} and not actor.session:
-            raise SessionRequiredError(
-                "a dashboard owner/admin session or root key is required to deny device login"
-            )
+        if actor.kind not in {"root", "legacy_admin"}:
+            if not actor.session:
+                raise SessionRequiredError(
+                    "a dashboard owner/admin session or root key is required to deny device login"
+                )
+            self.require_dashboard_session(actor, require_org_admin=True)
         code = _string(user_code, "user_code").upper().replace(" ", "")
         if "-" not in code and len(code) == 8:
             code = f"{code[:4]}-{code[4:]}"
@@ -2963,7 +3147,7 @@ class ControlPlaneService:
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             for candidate in state["device_codes"].values():
                 if candidate.get("user_code") == code:
-                    if candidate.get("status") == "pending":
+                    if self._device_status(candidate, now_dt) == "pending":
                         candidate["status"] = "denied"
                         self._audit(
                             state,
@@ -2977,12 +3161,67 @@ class ControlPlaneService:
 
         return self._atomic(_mutate)
 
+    def get_device_request(self, user_code: str) -> dict[str, Any] | None:
+        """Public details for the browser approval page (no secret material)."""
+        if not user_code:
+            return None
+        code = _string(user_code, "user_code").upper().replace(" ", "")
+        if "-" not in code and len(code) == 8:
+            code = f"{code[:4]}-{code[4:]}"
+        now_dt = _now()
+        with _STATE_LOCK:
+            state = self._load()
+            for candidate in state.get("device_codes", {}).values():
+                if candidate.get("user_code") == code:
+                    return {
+                        "user_code": code,
+                        "client_name": candidate.get("client_name"),
+                        "preset": candidate.get("preset"),
+                        "status": self._device_status(candidate, now_dt),
+                        "expires_at": candidate.get("expires_at"),
+                    }
+        return None
+
     @staticmethod
     def _device_status(record: dict[str, Any], now: datetime) -> str:
         status = str(record.get("status") or "pending")
-        if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now:
+        try:
+            if status == "pending":
+                if _parse_timestamp(str(record["expires_at"])) <= now:
+                    return "expired"
+            elif status == "approved":
+                approved_expires = record.get("approved_expires_at")
+                if approved_expires and _parse_timestamp(str(approved_expires)) <= now:
+                    return "expired"
+                if not approved_expires and _parse_timestamp(str(record["expires_at"])) <= now:
+                    return "expired"
+        except ControlPlaneValidationError:
             return "expired"
         return status
+
+    @staticmethod
+    def _prune_device_codes(codes: dict[str, Any], now: datetime) -> None:
+        stale_before = now - timedelta(hours=1)
+        for key, record in list(codes.items()):
+            status = str(record.get("status") or "pending")
+            try:
+                expires = _parse_timestamp(str(record.get("expires_at")))
+            except ControlPlaneValidationError:
+                expires = stale_before
+            if status in {"expired", "denied", "consumed"}:
+                codes.pop(key, None)
+                continue
+            if status == "approved":
+                approved = record.get("approved_expires_at")
+                try:
+                    approved_expires = _parse_timestamp(str(approved)) if approved else expires
+                except ControlPlaneValidationError:
+                    approved_expires = stale_before
+                if approved_expires <= now:
+                    codes.pop(key, None)
+                continue
+            if expires <= stale_before:
+                codes.pop(key, None)
 
     def authz_matrix(self) -> dict[str, Any]:
         return {
@@ -3055,7 +3294,9 @@ class ControlPlaneService:
         try:
             return bool(self._sso_effective_settings()["require_sso"])
         except Exception:
-            return bool(self.settings.sso_require_sso)
+            # Fail closed: malformed stored SSO settings must not silently
+            # disable require-SSO.
+            return True
 
     def _sso_provider_config(
         self,
@@ -3109,10 +3350,75 @@ class ControlPlaneService:
         }
 
     def sso_public_config(self) -> dict[str, Any]:
-        return self._sso_settings_public()
+        """Sign-in metadata safe for unauthenticated browsers."""
+        full = self._sso_settings_public()
+        public_keys = (
+            "enabled",
+            "configured",
+            "preset",
+            "presets",
+            "display_name",
+            "issuer",
+            "client_id",
+            "client_secret_configured",
+            "redirect_uri",
+            "post_login_redirect",
+            "scopes",
+            "recovery_endpoint",
+            "require_sso",
+            "session_ttl_hours",
+        )
+        return {key: full[key] for key in public_keys if key in full}
 
     def sso_settings(self) -> dict[str, Any]:
         return self._sso_settings_public()
+
+    def _configured_sso_redirect_uri(self) -> str | None:
+        configured = self.settings.sso_redirect_uri
+        if configured:
+            return configured
+        public_url = self.settings.public_url
+        if public_url:
+            return public_url.rstrip("/") + "/admin/v1/sso/callback"
+        return None
+
+    def _validated_post_login_redirect(self) -> str | None:
+        redirect = self.settings.sso_post_login_redirect
+        if not redirect:
+            return None
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(redirect)
+        if not parsed.scheme and not parsed.netloc:
+            if not redirect.startswith("/") or redirect.startswith("//") or "\\" in redirect:
+                raise ControlPlaneValidationError(
+                    "SSO_POST_LOGIN_REDIRECT must be a same-origin path or URL"
+                )
+            return redirect
+        allowed_origins: set[tuple[str, str]] = set()
+        for candidate in (self._configured_sso_redirect_uri(), self.settings.public_url or ""):
+            if candidate:
+                parts = urlsplit(candidate)
+                if parts.scheme and parts.netloc:
+                    allowed_origins.add((parts.scheme.lower(), parts.netloc.lower()))
+        if not allowed_origins:
+            raise ControlPlaneValidationError(
+                "SSO_POST_LOGIN_REDIRECT requires a configured same-origin SSO_REDIRECT_URI "
+                "or PUBLIC_URL"
+            )
+        if (
+            parsed.username
+            or parsed.password
+            or (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+            )
+            not in allowed_origins
+        ):
+            raise ControlPlaneValidationError(
+                "SSO_POST_LOGIN_REDIRECT must be same-origin with the gateway"
+            )
+        return redirect
 
     def begin_sso_login(self, *, redirect_uri: str | None = None) -> dict[str, Any]:
         if not self.settings.sso_enabled:
@@ -3120,11 +3426,14 @@ class ControlPlaneService:
         with _STATE_LOCK:
             state = self._load()
         effective = self._sso_effective_settings(state)
-        target_redirect = redirect_uri or self.settings.sso_redirect_uri
-        if not target_redirect:
+        configured_redirect = self._configured_sso_redirect_uri()
+        if configured_redirect is None:
+            raise ControlPlaneValidationError("SSO_REDIRECT_URI (or PUBLIC_URL) must be configured")
+        if redirect_uri is not None and redirect_uri != configured_redirect:
             raise ControlPlaneValidationError(
-                "SSO_REDIRECT_URI is required or redirect_uri must be supplied"
+                "redirect_uri does not match the configured SSO redirect URI"
             )
+        target_redirect = configured_redirect
         config = self._sso_provider_config(redirect_uri=target_redirect, settings=effective)
         if not oidc.configured(config):
             raise ControlPlaneValidationError("SSO is not configured")
@@ -3196,6 +3505,7 @@ class ControlPlaneService:
         state = _string(state, "state")
         state_hash = _hash_secret(state)
         now_dt = _now()
+        post_login_redirect = self._validated_post_login_redirect()
 
         def _consume(state_doc: dict[str, Any]) -> dict[str, Any]:
             record = None
@@ -3454,7 +3764,7 @@ class ControlPlaneService:
                 "workspace_roles": workspace_roles,
                 "workspace_scopes": {key: sorted(value) for key, value in workspace_scopes.items()},
                 "identity": dict(identity),
-                "redirect": self.settings.sso_post_login_redirect,
+                "redirect": post_login_redirect,
             }
 
         return self._atomic(_mutate)
@@ -4558,6 +4868,13 @@ def _public_device(record: dict[str, Any], now: datetime) -> dict[str, Any]:
     status = str(record.get("status") or "pending")
     if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now:
         status = "expired"
+    approved_expires = record.get("approved_expires_at")
+    if status == "approved" and approved_expires:
+        try:
+            if _parse_timestamp(str(approved_expires)) <= now:
+                status = "expired"
+        except ControlPlaneValidationError:
+            status = "expired"
     result = {
         "id": record.get("id"),
         "user_code": record.get("user_code"),

@@ -62,6 +62,8 @@ _SECRET_PREFIX_RE = re.compile(
     r"sk-[a-z0-9_-]{6,}"
     r"|sk_(?:live|test)_[a-z0-9]{8,}"
     r"|sess_[a-z0-9_-]{8,}"
+    r"|scim_[a-z0-9_-]{16,}"
+    r"|inv_[a-z0-9_-]{24,}"
     r"|eyJ[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{6,}"
     r"|gh[pousr]_[a-z0-9]{10,}"
     r"|github_pat_[a-z0-9_]{10,}"
@@ -81,14 +83,18 @@ _DSN_PASSWORD_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)
 
 
 def _normalise_key(key: str) -> str:
-    return key.strip().lower().replace("-", "_")
+    # Convert camelCase field names to snake_case before normalising.
+    spaced = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", key.strip())
+    return spaced.lower().replace("-", "_")
 
 
 def is_sensitive_field(key: str) -> bool:
     norm = _normalise_key(key)
     if norm in _SENSITIVE_EXACT:
         return True
-    return norm.endswith(
+    if norm in {"token_source", "credential_source", "credential_source_name"}:
+        return False
+    if norm.endswith(
         (
             "_secret",
             "_token",
@@ -102,7 +108,28 @@ def is_sensitive_field(key: str) -> bool:
             "_webhook_url",
             "_credential",
         )
-    )
+    ):
+        return True
+    compact = norm.replace("_", "")
+    if compact.endswith("tokens"):
+        return False
+    if any(
+        marker in compact
+        for marker in (
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "webhook",
+            "authorization",
+            "privatekey",
+            "apikey",
+        )
+    ):
+        return True
+    if "credential" in compact:
+        return not compact.endswith("choices")
+    return False
 
 
 def looks_like_secret(value: str) -> bool:
@@ -137,17 +164,26 @@ def mask_secret(value: Any) -> Any:
     return MASK
 
 
+_REVEAL_PATHS = {
+    ("data", "key", "secret"),
+    ("data", "admin_key", "secret"),
+    ("data", "invite", "token"),
+    ("data", "scim_token", "token"),
+}
+
+
 def mask_data(
     value: Any,
     *,
     reveal_secret_fields: bool = False,
     _ancestor_sensitive: bool = False,
+    _path: tuple[str, ...] = (),
 ) -> Any:
     """Return a structurally-copied value with secrets masked.
 
-    ``reveal_secret_fields`` only permits the one-time ``secret`` field on
-    dedicated key-create/rotate commands; all other secret fields and
-    key-like values still mask.
+    ``reveal_secret_fields`` only permits the exact one-time field for
+    allowlisted commands (for example ``data.key.secret``); all other secret
+    fields and key-like values still mask.
     """
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -161,6 +197,7 @@ def mask_data(
                 item,
                 reveal_secret_fields=reveal_secret_fields,
                 _ancestor_sensitive=_ancestor_sensitive,
+                _path=_path,
             )
             for item in value
         ]
@@ -170,6 +207,7 @@ def mask_data(
                 item,
                 reveal_secret_fields=reveal_secret_fields,
                 _ancestor_sensitive=_ancestor_sensitive,
+                _path=_path,
             )
             for item in value
         ]
@@ -178,8 +216,22 @@ def mask_data(
         for raw_key, item in value.items():
             key = str(raw_key)
             norm = _normalise_key(key)
+            field_path = (*_path, norm)
             sensitive = _ancestor_sensitive or is_sensitive_field(key)
-            if reveal_secret_fields and norm in {"secret", "token"} and not _ancestor_sensitive:
+            if (
+                sensitive
+                and norm == "credential"
+                and isinstance(item, str)
+                and " " in item
+                and not looks_like_secret(item)
+            ):
+                sensitive = False
+            if (
+                reveal_secret_fields
+                and field_path[-3:] in _REVEAL_PATHS
+                and not _ancestor_sensitive
+                and isinstance(item, str)
+            ):
                 result[key] = item
                 continue
             if sensitive and not isinstance(item, (dict, list, tuple)):
@@ -189,6 +241,7 @@ def mask_data(
                 item,
                 reveal_secret_fields=reveal_secret_fields,
                 _ancestor_sensitive=sensitive,
+                _path=field_path,
             )
         return result
     # Fail closed for anything not known to be JSON-safe.

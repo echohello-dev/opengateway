@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -136,7 +138,12 @@ async def list_sessions(
             and not (principal.org_roles & {"owner", "admin"})
         ):
             user_id = principal.user_id
-        return service.list_sessions(user_id=user_id, cursor=cursor, limit=limit)
+        return service.list_sessions(
+            user_id=user_id,
+            cursor=cursor,
+            limit=limit,
+            allowed_workspace_ids=service.accessible_workspace_ids(principal),
+        )
     except Exception as exc:
         raise _handle(exc) from exc
 
@@ -896,10 +903,17 @@ async def revoke_admin_key(
 
 
 def _base_url(request: Request) -> str:
+    settings = _service().settings
+    if settings.public_url:
+        return settings.public_url.rstrip("/")
     try:
         return str(request.base_url).rstrip("/")
     except Exception:
         return ""
+
+
+def _client_source(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 
 @router.post("/device/codes")
@@ -910,6 +924,7 @@ async def create_device_code(request: Request) -> JSONResponse:
         result = service.create_device_code(
             client_name=str(body.get("client_name") or "og CLI"),
             preset=str(body.get("preset") or "operator"),
+            source=_client_source(request),
         )
     except Exception as exc:
         raise _handle(exc) from exc
@@ -921,19 +936,40 @@ async def create_device_code(request: Request) -> JSONResponse:
 
 
 @router.get("/device/verify", response_class=HTMLResponse)
-async def device_verify_page(user_code: str = "") -> HTMLResponse:
+async def device_verify_page(request: Request, user_code: str = "") -> HTMLResponse:
     import html
 
+    service = _service()
+    try:
+        details = service.get_device_request(user_code) or {}
+    except Exception:
+        details = {}
     code = html.escape(user_code)
+    client_name = html.escape(str(details.get("client_name") or "unknown client"))
+    requested_preset = html.escape(str(details.get("preset") or "operator"))
+    status = html.escape(str(details.get("status") or "unknown"))
+    warning = ""
+    use_requested_option = '<option value="">Use requested preset</option>'
+    if details.get("preset") == "admin":
+        warning = (
+            "<p><strong>Warning:</strong> this request asks for the <code>admin</code> "
+            "preset. Select the preset explicitly to approve it.</p>"
+        )
+        use_requested_option = ""
+    nonce = secrets.token_urlsafe(16)
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenGateway device login</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}}
+<style nonce="{nonce}">body{{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}}
 input,select,button{{display:block;width:100%;padding:.6rem;margin:.5rem 0;font:inherit}}
-button{{cursor:pointer}}pre{{background:#f4f4f4;padding:1rem;overflow:auto}}</style>
+button{{cursor:pointer}}pre{{background:#f4f4f4;padding:1rem;overflow:auto}}
+.warning{{background:#fff4e5;padding:.75rem;border:1px solid #f0b429}}</style>
 </head><body>
 <h1>Approve OpenGateway CLI login</h1>
+<p>Request details: client <code>{client_name}</code>, requested preset
+<code>{requested_preset}</code>, status <code>{status}</code>.</p>
+{warning}
 <p>Enter the code shown by <code>og auth login</code>. You approve with your own
 master key or dashboard session; the CLI never reads it.</p>
 <form id="approve-form">
@@ -942,7 +978,7 @@ master key or dashboard session; the CLI never reads it.</p>
 <input id="credential" name="credential" type="password" autocomplete="off" required></label>
 <label>Token preset
 <select id="preset" name="preset">
-<option value="">Use requested preset</option>
+{use_requested_option}
 <option value="operator">operator</option>
 <option value="admin">admin</option>
 <option value="viewer">viewer</option>
@@ -953,7 +989,7 @@ master key or dashboard session; the CLI never reads it.</p>
 <button type="submit">Approve</button>
 </form>
 <pre id="result" hidden></pre>
-<script>
+<script nonce="{nonce}">
 document.getElementById('approve-form').addEventListener('submit', async (event) => {{
   event.preventDefault();
   const code = document.getElementById('user_code').value;
@@ -973,7 +1009,16 @@ document.getElementById('approve-form').addEventListener('submit', async (event)
   catch (_) {{ out.textContent = text; }}
 }});
 </script></body></html>"""
-    return HTMLResponse(content=page)
+    headers = {
+        "Content-Security-Policy": (
+            f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+            "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+    }
+    return HTMLResponse(content=page, headers=headers)
 
 
 @router.post("/device/approve")
@@ -1047,11 +1092,47 @@ async def get_sso_public_config() -> dict[str, Any]:
     return _service().sso_public_config()
 
 
+SSO_STATE_COOKIE = "og_sso_state"
+
+
+def _request_is_secure(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _set_sso_state_cookie(response: Response, request: Request, state: str) -> None:
+    service = _service()
+    response.set_cookie(
+        key=SSO_STATE_COOKIE,
+        value=state,
+        max_age=max(1, int(service.settings.sso_state_ttl_seconds)),
+        httponly=True,
+        secure=_request_is_secure(request),
+        samesite="lax",
+        path="/admin/v1/sso",
+    )
+
+
+def _clear_sso_state_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=SSO_STATE_COOKIE,
+        path="/admin/v1/sso",
+        httponly=True,
+        samesite="lax",
+    )
+
+
 @router.get("/sso/settings")
 async def get_sso_settings(
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
+    try:
+        service.require_org_scope(principal)
+    except Exception as exc:
+        raise _handle(exc) from exc
     return {"settings": service.sso_settings()}
 
 
@@ -1075,20 +1156,22 @@ async def begin_sso_login(
     redirect_uri: str | None = None,
     format: str | None = None,
 ) -> Response:
-    if redirect_uri is None:
-        redirect_uri = str(request.base_url).rstrip("/") + "/admin/v1/sso/callback"
     service = _service()
     try:
         result = service.begin_sso_login(redirect_uri=redirect_uri)
     except Exception as exc:
         raise _handle(exc) from exc
     if format == "json" or "application/json" in request.headers.get("accept", ""):
-        return JSONResponse(content=result)
-    return RedirectResponse(url=result["authorization_url"], status_code=302)
+        response: Response = JSONResponse(content=result)
+    else:
+        response = RedirectResponse(url=result["authorization_url"], status_code=302)
+    _set_sso_state_cookie(response, request, str(result["state"]))
+    return response
 
 
 @router.get("/sso/callback")
 async def complete_sso_login(
+    request: Request,
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
@@ -1099,6 +1182,9 @@ async def complete_sso_login(
         raise InvalidRequestError(f"OIDC provider returned an error: {detail}")
     if not code or not state:
         raise InvalidRequestError("code and state query parameters are required")
+    cookie_state = request.cookies.get(SSO_STATE_COOKIE)
+    if not cookie_state or not hmac.compare_digest(cookie_state, state):
+        raise InvalidRequestError("invalid or missing SSO state cookie")
     service = _service()
     try:
         result = service.complete_sso_login(code=code, state=state)
@@ -1107,15 +1193,25 @@ async def complete_sso_login(
     redirect = result.get("redirect")
     if isinstance(redirect, str) and redirect:
         token = result.get("session_token")
-        return RedirectResponse(url=f"{redirect}#session_token={token}", status_code=302)
-    return JSONResponse(content=result)
+        response: Response = RedirectResponse(
+            url=f"{redirect}#session_token={token}", status_code=302
+        )
+    else:
+        response = JSONResponse(content=result)
+    _clear_sso_state_cookie(response)
+    return response
 
 
 @router.get("/sso/identities")
 async def list_sso_identities(
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
-    return _service().list_sso_identities()
+    service = _service()
+    try:
+        service.require_org_scope(principal)
+    except Exception as exc:
+        raise _handle(exc) from exc
+    return service.list_sso_identities()
 
 
 @router.delete("/sso/identities/{identity_id}")
@@ -1174,10 +1270,11 @@ async def list_scim_tokens(
     status: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
     service = _service()
     try:
+        service.require_org_scope(principal)
         return service.list_scim_tokens(status=status, cursor=cursor, limit=limit)
     except Exception as exc:
         raise _handle(exc) from exc
@@ -1210,9 +1307,14 @@ async def revoke_scim_token(
 @router.get("/disable-holds")
 async def list_disable_holds(
     active: bool | None = None,
-    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+    principal: AdminPrincipal = Depends(require_scope("roles:read")),
 ) -> dict[str, Any]:
-    return _service().list_disable_holds(active=active)
+    service = _service()
+    try:
+        service.require_org_scope(principal)
+    except Exception as exc:
+        raise _handle(exc) from exc
+    return service.list_disable_holds(active=active)
 
 
 @router.post("/users/{user_id}/disable-hold/release")

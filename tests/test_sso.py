@@ -438,3 +438,99 @@ def test_require_sso_confirmation_and_break_glass_recovery(
     )
     assert confirmed.status_code == 200
     assert confirmed.json()["settings"]["group_role_map"] == {"engineering": {"org_role": "member"}}
+
+
+def test_sso_rejects_redirect_uri_override_and_requires_state_cookie(
+    client: TestClient, idp: _IdP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_idp(monkeypatch, idp)
+    from opengateway.control_plane.service import ControlPlaneService
+
+    service = ControlPlaneService()
+    before = len(service._load().get("sso_auth_requests", {}))
+    rejected = client.get(
+        "/admin/v1/sso/login",
+        params={"redirect_uri": "https://evil.example/cb"},
+        follow_redirects=False,
+    )
+    assert rejected.status_code == 400
+    assert rejected.json()["error"]["code"] == "invalid_request"
+    assert len(service._load().get("sso_auth_requests", {})) == before
+
+    # Start a legitimate login, follow the IdP, then complete the callback
+    # from a browser/client that does not hold the state cookie.
+    start = client.get("/admin/v1/sso/login", follow_redirects=False)
+    assert start.status_code == 302
+    assert "og_sso_state=" in start.headers.get("set-cookie", "")
+    assert "HttpOnly" in start.headers.get("set-cookie", "")
+    idp_response = httpx.get(start.headers["location"], follow_redirects=False)
+    callback_url = urlparse(idp_response.headers["location"])
+    cookie_less = TestClient(app)
+    missing_cookie = cookie_less.get(f"{callback_url.path}?{callback_url.query}")
+    assert missing_cookie.status_code == 400
+    assert missing_cookie.json()["error"]["code"] == "invalid_request"
+    # The rejected callback did not consume the state; the initiating client
+    # can still finish, and the state cookie is cleared afterwards.
+    completed = client.get(f"{callback_url.path}?{callback_url.query}")
+    assert completed.status_code == 200, completed.text
+    replay = client.get(f"{callback_url.path}?{callback_url.query}")
+    assert replay.status_code == 400
+
+
+def test_sso_rejects_external_post_login_redirect(
+    client: TestClient, idp: _IdP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_idp(monkeypatch, idp, SSO_POST_LOGIN_REDIRECT="https://evil.example/phish")
+    failed = _attempt_login(client, idp)
+    assert failed.status_code == 400
+    assert failed.json()["error"]["code"] == "invalid_request"
+    assert "same-origin" in failed.json()["error"]["message"]
+
+    _configure_idp(
+        monkeypatch,
+        idp,
+        SSO_POST_LOGIN_REDIRECT="http://testserver/dashboard",
+    )
+    start = client.get("/admin/v1/sso/login", follow_redirects=False)
+    idp_response = httpx.get(start.headers["location"], follow_redirects=False)
+    callback_url = urlparse(idp_response.headers["location"])
+    callback = client.get(f"{callback_url.path}?{callback_url.query}", follow_redirects=False)
+    assert callback.status_code == 302
+    assert callback.headers["location"].startswith(
+        "http://testserver/dashboard#session_token=sess_"
+    )
+
+
+def test_sso_public_config_hides_org_role_mapping_and_settings_require_org_scope(
+    client: TestClient, idp: _IdP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_idp(monkeypatch, idp)
+    public = client.get("/admin/v1/sso/config").json()
+    assert "group_role_map" not in public
+    assert "allowed_email_domains" not in public
+    owner = _session(client)
+    workspace = client.post(
+        "/admin/v1/workspaces", json={"slug": "sso-scope", "name": "Scope"}, headers=owner
+    ).json()["workspace"]
+    invite = client.post(
+        "/admin/v1/invites",
+        json={
+            "email": "ws-viewer@example.com",
+            "workspace_id": workspace["id"],
+            "workspace_role": "workspace_viewer",
+        },
+        headers=owner,
+    ).json()["invite"]
+    accepted = client.post(
+        "/dashboard/api/invites/accept", json={"token": invite["token"], "name": "Viewer"}
+    )
+    assert accepted.status_code == 200, accepted.text
+    viewer_headers = {"Authorization": f"Bearer {accepted.json()['session_token']}"}
+    for path in (
+        "/admin/v1/sso/settings",
+        "/admin/v1/sso/identities",
+        "/admin/v1/scim-tokens",
+        "/admin/v1/disable-holds",
+    ):
+        denied = client.get(path, headers=viewer_headers)
+        assert denied.status_code == 403, (path, denied.text)

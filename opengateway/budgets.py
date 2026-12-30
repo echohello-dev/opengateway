@@ -48,6 +48,12 @@ from opengateway.errors import (
     PriceUnavailableError,
     RateLimitedError,
 )
+from opengateway.secure_storage import (
+    open_config,
+    seal_config,
+    secure_sqlite_connection,
+    secure_sqlite_path,
+)
 
 logger = logging.getLogger("opengateway.budgets")
 
@@ -704,11 +710,16 @@ def _row_to_alert(row: Any) -> dict[str, Any]:
 
 
 def _row_to_channel(row: Any) -> dict[str, Any]:
+    stored_config = _decode_json(row["config"], {})
+    try:
+        config = open_config(stored_config, get_settings().root_key)
+    except Exception:
+        config = stored_config
     return {
         "id": str(row["id"]),
         "name": str(row["name"]),
         "kind": str(row["kind"]),
-        "config": _decode_json(row["config"], {}),
+        "config": config,
         "recipient_role": str(row["recipient_role"]),
         "workspace_id": row["workspace_id"],
         "org_id": row["org_id"],
@@ -1062,6 +1073,10 @@ class _SQLGovernanceStore:
         )
 
     def save_channel(self, channel: dict[str, Any]) -> None:
+        try:
+            stored_config = seal_config(channel.get("config", {}), get_settings().root_key)
+        except Exception:
+            stored_config = channel.get("config", {})
         self._execute(
             """
             INSERT INTO governance_alert_channels (
@@ -1081,7 +1096,7 @@ class _SQLGovernanceStore:
                 channel["id"],
                 channel["name"],
                 channel["kind"],
-                _encode_json(channel.get("config", {})),
+                _encode_json(stored_config),
                 channel.get("recipient_role", "admin"),
                 channel.get("workspace_id"),
                 channel.get("org_id"),
@@ -1185,10 +1200,9 @@ class _SQLGovernanceStore:
 class SQLiteGovernanceStore(_SQLGovernanceStore):
     def __init__(self, path: str) -> None:
         self._lock = threading.RLock()
+        self._path = path
         if path != ":memory:":
-            parent = os.path.dirname(os.path.abspath(path))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
+            secure_sqlite_path(path)
         self._conn = sqlite3.connect(
             path,
             check_same_thread=False,
@@ -1197,6 +1211,8 @@ class SQLiteGovernanceStore(_SQLGovernanceStore):
         )
         self._conn.row_factory = sqlite3.Row
         self.ensure_schema()
+        if path != ":memory:":
+            secure_sqlite_connection(path)
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

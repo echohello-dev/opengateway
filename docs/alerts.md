@@ -58,10 +58,13 @@ alerts) are hidden from scoped principals by default. Alert-delivery list
 and retry endpoints enforce the same workspace boundary; cross-workspace
 retry requests return `404 not_found`.
 Control-plane dashboard sessions map active organisation roles (`owner`,
-`admin`, `viewer`, `member`). Inference keys inherit their owning user's
-active organisation/workspace role from the control-plane key lookup;
-otherwise non-admin virtual-key rows may carry a `role` column or default
-to `workspace_developer`.
+`admin`, `viewer`, `member`). Sessions with no organisation role map to their
+workspace roles (`workspace_admin`, `workspace_developer`,
+`workspace_viewer`) and never default to `admin`; `workspace_viewer` sees
+metadata only for its own workspace and never organisation-scoped alerts.
+Inference keys inherit their owning user's active organisation/workspace role
+from the control-plane key lookup; otherwise non-admin virtual-key rows may
+carry a `role` column or default to `workspace_developer`.
 
 ## Delivery channels and environment
 
@@ -92,6 +95,16 @@ matrix above: recipients who cannot see the alert are skipped, and
 recipients without amount access receive a redacted message. Email
 channels accept `to` (string/list) or `recipients` (list of addresses or
 `{"address", "role", ...}` objects).
+
+Channel administration is scope-aware: workspace-scoped principals may only
+create/update channels in their own workspace(s), cannot create org-wide
+channels (`workspace_id: null`), and cannot assign `admin`/`owner`/`finance`
+to workspace-scoped channels (default is `workspace_viewer`). Channel
+workspace/org scope is immutable after creation and duplicate caller-chosen
+`channel_id`s are rejected. Channel summaries recursively omit nested
+secret keys (for example `headers.Authorization`, `password`, `token`) and
+report `has_secrets: true`. Stored channel configs are sealed at rest in
+SQLite (see [control-plane.md](control-plane.md) for the storage key note).
 
 ### Local test sinks
 

@@ -27,7 +27,6 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Protocol
 
 from opengateway.async_utils import run_sync
@@ -54,6 +53,8 @@ _TEXT_FIELDS = ("prompt_text", "response_text", "tool_text")
 
 _state_lock = threading.Lock()
 _runtime_recording = True
+_runtime_recording_loaded = False
+_runtime_recording_refreshed = 0.0
 _degraded = False
 _last_error: str | None = None
 _last_sweep_monotonic = 0.0
@@ -64,9 +65,12 @@ _store_key: tuple[Any, ...] | None = None
 
 def reset_observability_state() -> None:
     """Reset runtime toggle and health state. Used by tests."""
-    global _runtime_recording, _degraded, _last_error, _last_sweep_monotonic
+    global _runtime_recording, _runtime_recording_loaded, _runtime_recording_refreshed
+    global _degraded, _last_error, _last_sweep_monotonic
     with _state_lock:
         _runtime_recording = True
+        _runtime_recording_loaded = False
+        _runtime_recording_refreshed = 0.0
         _degraded = False
         _last_error = None
         _last_sweep_monotonic = 0.0
@@ -83,6 +87,37 @@ def recording_enabled(settings: Settings | None = None) -> bool:
     settings = settings or get_settings()
     if settings.trace_enabled is not None:
         return bool(settings.trace_enabled)
+    global _runtime_recording, _runtime_recording_loaded, _runtime_recording_refreshed
+    refresh_after = max(0.0, float(getattr(settings, "trace_recording_refresh_seconds", 1.0)))
+    now = time.monotonic()
+    should_refresh = False
+    with _state_lock:
+        if (
+            not _runtime_recording_loaded
+            or refresh_after <= 0.0
+            or now - _runtime_recording_refreshed >= refresh_after
+        ):
+            should_refresh = True
+            _runtime_recording_refreshed = now
+    if should_refresh:
+        try:
+            store = get_trace_store(settings)
+            getter = getattr(store, "get_runtime_flag", None)
+            if callable(getter):
+                raw = getter("recording")
+                if raw is not None:
+                    with _state_lock:
+                        _runtime_recording = str(raw).lower() not in {"false", "0", "off", "no"}
+                with _state_lock:
+                    _runtime_recording_loaded = True
+            else:
+                with _state_lock:
+                    _runtime_recording_loaded = True
+        except Exception:
+            # Store failures should not disable recording silently; keep the
+            # last known local value (or default true) and let health record it.
+            with _state_lock:
+                _runtime_recording_loaded = True
     with _state_lock:
         return _runtime_recording
 
@@ -92,9 +127,19 @@ def set_runtime_recording(enabled: bool, settings: Settings | None = None) -> bo
     settings = settings or get_settings()
     if recording_pinned(settings):
         return False
-    global _runtime_recording
+    global _runtime_recording, _runtime_recording_loaded, _runtime_recording_refreshed
+    value = bool(enabled)
     with _state_lock:
-        _runtime_recording = bool(enabled)
+        _runtime_recording = value
+        _runtime_recording_loaded = True
+        _runtime_recording_refreshed = time.monotonic()
+    try:
+        store = get_trace_store(settings)
+        setter = getattr(store, "set_runtime_flag", None)
+        if callable(setter):
+            setter("recording", "true" if value else "false")
+    except Exception as exc:
+        logger.warning("trace_runtime_toggle_persist_failed error_type=%s", type(exc).__name__)
     return True
 
 
@@ -794,10 +839,12 @@ class SQLiteTraceStore:
     kind = "sqlite"
 
     def __init__(self, path: str, retention: RetentionPolicy | None = None) -> None:
+        from opengateway.secure_storage import secure_sqlite_connection, secure_sqlite_path
+
         self.path = path
         self.retention = retention or RetentionPolicy()
         if path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            secure_sqlite_path(path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(
             path,
@@ -813,6 +860,27 @@ class SQLiteTraceStore:
             self._conn.execute(_SQLITE_INDEX_TS)
             self._conn.execute(_SQLITE_INDEX_SESSION)
             self._conn.execute(_SQLITE_INDEX_REQUEST)
+            self._conn.execute(_SQLITE_RUNTIME_SCHEMA)
+            if path != ":memory:":
+                secure_sqlite_connection(path)
+
+    def get_runtime_flag(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM trace_runtime_settings WHERE key = ?", (key,)
+            ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_runtime_flag(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO trace_runtime_settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
 
     def insert(self, record: Mapping[str, Any]) -> None:
         stored = {key: value for key, value in record.items() if not key.startswith("_")}
@@ -972,6 +1040,12 @@ _SQLITE_INDEX_REQUEST = (
     "CREATE INDEX IF NOT EXISTS idx_traces_request_id "
     "ON traces (json_extract(payload, '$.request_id'));"
 )
+_SQLITE_RUNTIME_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trace_runtime_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
 
 
 _PG_SCHEMA = """
@@ -993,6 +1067,10 @@ CREATE INDEX IF NOT EXISTS idx_trace_entries_created_at ON trace_entries (create
 CREATE INDEX IF NOT EXISTS idx_trace_entries_session ON trace_entries (session_id);
 CREATE INDEX IF NOT EXISTS idx_trace_entries_request_id
     ON trace_entries (((payload::jsonb) ->> 'request_id'));
+CREATE TABLE IF NOT EXISTS trace_runtime_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -1138,6 +1216,43 @@ class PostgresTraceStore:
 
     def list_by_session(self, session_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
         return self.list_recent(limit=limit, session_id=session_id)
+
+    def get_runtime_flag(self, key: str) -> str | None:
+        return run_sync(self._get_runtime_flag(key))
+
+    async def _get_runtime_flag(self, key: str) -> str | None:
+        import asyncpg
+
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            await self._ensure_schema(conn)
+            row = await conn.fetchrow(
+                "SELECT value FROM trace_runtime_settings WHERE key = $1", key
+            )
+            return str(row["value"]) if row is not None else None
+        finally:
+            await conn.close()
+
+    def set_runtime_flag(self, key: str, value: str) -> None:
+        run_sync(self._set_runtime_flag(key, value))
+
+    async def _set_runtime_flag(self, key: str, value: str) -> None:
+        import asyncpg
+
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            await self._ensure_schema(conn)
+            await conn.execute(
+                """
+                INSERT INTO trace_runtime_settings (key, value)
+                VALUES ($1, $2)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                """,
+                key,
+                value,
+            )
+        finally:
+            await conn.close()
 
     def sweep(self, now: float | None = None) -> int:
         return run_sync(self._sweep(now))
@@ -1317,6 +1432,49 @@ def record_trace(
 # ── Read paths and status ───────────────────────────────────────────────────
 
 
+def sweep_retention(
+    *,
+    now: float | None = None,
+    store: TraceStore | None = None,
+    settings: Settings | None = None,
+) -> int:
+    """Run a trace retention sweep independent of request writes."""
+    settings = settings or get_settings()
+    try:
+        target = store or get_trace_store(settings)
+        sweep_fn = getattr(target, "sweep", None)
+        if sweep_fn is None:
+            return 0
+        deleted = int(sweep_fn(now))
+    except Exception as exc:
+        _mark_degraded(exc)
+        logger.warning("trace_retention_sweep_failed error_type=%s", type(exc).__name__)
+        return 0
+    _mark_ok()
+    return deleted
+
+
+def _retention_cutoff(settings: Settings) -> float | None:
+    max_age_days = float(settings.trace_retention_days)
+    if max_age_days <= 0:
+        return None
+    return time.time() - max_age_days * 86400.0
+
+
+def _record_within_retention(record: Mapping[str, Any], cutoff: float | None) -> bool:
+    if cutoff is None:
+        return True
+    created = record.get("created_at")
+    if created is None:
+        created = record.get("started_at")
+    if not isinstance(created, (int, float, str)):
+        return True
+    try:
+        return float(created) >= cutoff
+    except (TypeError, ValueError):
+        return True
+
+
 def get_trace(request_id: str) -> dict[str, Any] | None:
     settings = get_settings()
     try:
@@ -1326,6 +1484,8 @@ def get_trace(request_id: str) -> dict[str, Any] | None:
         _mark_degraded(exc)
         logger.warning("trace_store_read_failed error_type=%s", type(exc).__name__)
         raise
+    if record is not None and not _record_within_retention(record, _retention_cutoff(settings)):
+        return None
     _mark_ok()
     return record
 
@@ -1354,6 +1514,8 @@ def list_traces(
         _mark_degraded(exc)
         logger.warning("trace_store_list_failed error_type=%s", type(exc).__name__)
         raise
+    cutoff = _retention_cutoff(settings)
+    traces = [item for item in traces if _record_within_retention(item, cutoff)]
     _mark_ok()
     return traces
 
@@ -1367,6 +1529,8 @@ def session_traces(session_id: str, *, limit: int = 200) -> list[dict[str, Any]]
         _mark_degraded(exc)
         logger.warning("trace_store_session_failed error_type=%s", type(exc).__name__)
         raise
+    cutoff = _retention_cutoff(settings)
+    traces = [item for item in traces if _record_within_retention(item, cutoff)]
     _mark_ok()
     return traces
 
@@ -1414,5 +1578,6 @@ def observability_status() -> dict[str, Any]:
         },
         "audit": audit_state,
         "last_error": _last_error_value(),
-        "per_replica": True,
+        "per_replica": backend == "sqlite",
+        "runtime_toggle_scope": "shared_store",
     }

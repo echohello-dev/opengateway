@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8080)
     workers: int = Field(default=1)
+    public_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PUBLIC_URL", "public_url"),
+    )
 
     # Auth
     root_key: str = Field(default="sk-root-change-me")
@@ -396,6 +400,20 @@ class Settings(BaseSettings):
     trace_retention_bytes: int = Field(default=512 * 1024 * 1024)
     trace_retention_max_count: int | None = Field(default=None)
     trace_sweep_interval_seconds: float = Field(default=0.0)
+    trace_recording_refresh_seconds: float = Field(
+        default=1.0,
+        validation_alias=AliasChoices(
+            "TRACE_RECORDING_REFRESH_SECONDS", "trace_recording_refresh_seconds"
+        ),
+    )
+    # Background retention sweeps run in every replica even when no writes
+    # occur. ``0`` disables the timer (startup sweep still runs).
+    retention_sweep_interval_seconds: float = Field(
+        default=60.0,
+        validation_alias=AliasChoices(
+            "RETENTION_SWEEP_INTERVAL_SECONDS", "retention_sweep_interval_seconds"
+        ),
+    )
 
     # Stored OpenAI Responses state (issue #128). Responses are stored by
     # default and available through ``previous_response_id`` until the TTL

@@ -26,6 +26,9 @@ from opengateway.otel import reset_otel_exporter
 _GATEWAY_ENV_VARS = (
     "ROOT_KEY",
     "REQUIRE_AUTH",
+    "PUBLIC_URL",
+    "RETENTION_SWEEP_INTERVAL_SECONDS",
+    "TRACE_RECORDING_REFRESH_SECONDS",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENAI_BASE_URL",
@@ -243,6 +246,7 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
         monkeypatch.delenv(var, raising=False)
     from opengateway.alerts import reset_delivery_state
     from opengateway.budgets import reset_concurrency_state, reset_store_cache
+    from opengateway.control_plane.service import reset_device_rate_limits
     from opengateway.response_store import reset_response_store_cache
     from opengateway.traces import reset_observability_state, reset_trace_store_cache
 
@@ -251,6 +255,7 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_store_cache()
     reset_concurrency_state()
     reset_delivery_state()
+    reset_device_rate_limits()
     reset_response_store_cache()
     reset_audit_store_cache()
     reset_audit_state()

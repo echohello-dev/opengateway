@@ -67,19 +67,28 @@ further (never widen it). `GET /admin/v1/authz` returns the live matrix.
 | `credential-admin` | `workspaces:read`, `providers:read`, `credentials:read`, `credentials:write`. |
 | `workspace-admin` | `workspaces:read`, `workspaces:write`, `keys:read`, `keys:write`, `policies:read`, `policies:write`, `roles:read`, `roles:write`, `providers:read`, `usage:read`. |
 
-An admin key with `workspace_id` is restricted to that workspace. A session
-whose org role is `owner`/`admin` acts org-wide; other sessions reach only
-workspaces where they hold an active workspace role. Workspace roles grant
+An admin key with `workspace_id` is restricted to that workspace, and its
+preset scopes are clamped to workspace-relevant scopes (`workspace-admin`
+plus `audit:read`/`observability:read`) even if a broader preset is requested.
+A session whose org role is `owner`/`admin` acts org-wide; other sessions reach
+only workspaces where they hold an active workspace role. Workspace roles grant
 inside that workspace only.
 
+Creating workspaces, listing SSO settings/identities, SCIM tokens or disable
+holds, and provider credential management require an organisation-wide
+principal. Workspace-only dashboard sessions are rejected with
+`403 permission_denied` on those routes.
+
 List endpoints enforce that boundary: workspace, key, user/role/invite,
-admin-key, budget/spend, alert/delivery, audit and trace list/detail reads
-filter to accessible workspaces; requesting or mutating another workspace
-returns `403 permission_denied` (cross-workspace trace, delivery-retry and
-admin-key reads return `404 not_found` to avoid an existence oracle). Global
-alert evaluation/delivery processing requires organisation scope. Audit
-events carry a workspace id derived from their target so workspace-scoped
-principals only see their own events. Global routing configuration reads require
+admin-key, budget/spend, alert/delivery, audit, session and trace
+list/detail reads filter to accessible workspaces; requesting or mutating
+another workspace returns `403 permission_denied` (cross-workspace trace,
+delivery-retry, invite-revoke and admin-key reads return `404 not_found` to
+avoid an existence oracle). Session list/revoke is limited to users with
+roles/keys in the principal's accessible workspaces. Global alert
+evaluation/delivery processing requires organisation scope. Audit events
+carry a workspace id derived from their target so workspace-scoped principals
+only see their own events. Global routing configuration reads require
 `providers:read`, and router/strategy mutations require `providers:write`
 (owner/admin/operator or `admin` preset; workspace roles are read-only).
 
@@ -100,6 +109,9 @@ principals only see their own events. Global routing configuration reads require
   `owner`/`admin` role: granting org `owner`/`admin`, granting
   `workspace_admin`, creating/rotating/revoking admin keys, and applying
   policy files. Admin keys and the root key receive `403 session_required`.
+- Any invite carrying a non-null `org_role` requires organisation admin
+  authority (root or an org owner/admin dashboard session); workspace admins
+  cannot grant org-wide roles or revoke org/other-workspace invites.
 
 ## Persistence and configuration
 
@@ -107,6 +119,13 @@ principals only see their own events. Global routing configuration reads require
 |---|---|---|
 | `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | SQLite control-plane state path for dev/tests. |
+
+Local SQLite stores create/tighten their directory to `0700` and database
+files (including WAL/SHM sidecars) to `0600`. Sensitive persisted values
+(approved device-login handoff tokens and alert channel secrets) are sealed
+with a key derived from `ROOT_KEY`; rotating `ROOT_KEY` invalidates pending
+handoff tokens and requires re-saving stored channel secrets. Keep SQLite
+backups protected as well.
 
 Every control-plane mutation is applied inside one store transaction
 (`BEGIN IMMEDIATE` in SQLite, `SELECT ... FOR UPDATE` in Postgres), so

@@ -53,10 +53,19 @@ class Profile:
         }
 
 
+def _tighten_permissions(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        os.chmod(path.parent, 0o700)
+    with contextlib.suppress(OSError):
+        if path.exists():
+            os.chmod(path, 0o600)
+
+
 def _load_raw() -> dict[str, Any]:
     path = credentials_path()
     if not path.exists():
         return {"version": 1, "profiles": {}}
+    _tighten_permissions(path)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):

@@ -143,6 +143,9 @@ class ApiClient:
         session_header: str | None = None,
     ) -> None:
         self.base_url = validate_base_url(base_url)
+        parts = urlsplit(self.base_url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        self._base_path = parts.path.rstrip("/")
         headers: dict[str, str] = {
             "Accept": "application/json",
             "User-Agent": "og-cli/1",
@@ -152,7 +155,7 @@ class ApiClient:
         elif session_header:
             headers["X-OG-Session"] = session_header
         kwargs: dict[str, Any] = {
-            "base_url": self.base_url,
+            "base_url": origin,
             "headers": headers,
             "timeout": timeout,
             "follow_redirects": False,
@@ -189,10 +192,11 @@ class ApiClient:
                 for key, value in query.items()
                 if value is not None
             }
+        request_path = f"{self._base_path}{path}" if self._base_path else path
         try:
             response = self._client.request(
                 method=method.upper(),
-                url=path,
+                url=request_path,
                 params=params,
                 json=body if body is not None and method.upper() != "GET" else None,
                 headers=headers,

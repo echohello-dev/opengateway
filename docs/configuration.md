@@ -62,7 +62,10 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `TRACE_RETENTION_DAYS` | `30` | Trace retention max age. |
 | `TRACE_RETENTION_BYTES` | `536870912` | Trace retention max total payload bytes (512 MiB). |
 | `TRACE_RETENTION_MAX_COUNT` | _(unset)_ | Optional trace retention max record count. |
-| `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
+| `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Write-triggered retention sweep throttle (`0` = every write). |
+| `RETENTION_SWEEP_INTERVAL_SECONDS` | `60` | Background trace/audit retention sweep timer (`0` disables timer; startup sweep still runs). |
+| `TRACE_RECORDING_REFRESH_SECONDS` | `1` | Refresh interval for replicas reading the shared runtime recording toggle. |
+| `PUBLIC_URL` | _(unset)_ | Public gateway origin used for device verification links and derived SSO callback URI. |
 | `BUDGET_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `BUDGET_DB_PATH` | `.opengateway/budgets.sqlite3` | Embedded SQLite budget/spend/alert database path. |
 | `BUDGET_KEY_CONCURRENCY` | `32` | Concurrent request cap per key while a budget applies. |
