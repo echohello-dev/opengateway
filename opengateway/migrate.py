@@ -21,6 +21,7 @@ import os
 import sys
 from collections.abc import Sequence
 
+from opengateway.control_plane.store import ensure_control_plane_schema
 from opengateway.mojo_bridge.db import PostgresVirtualKeyStore
 
 DATABASE_URL_ENV = "DATABASE_URL"
@@ -43,6 +44,7 @@ REQUIRED_VIRTUAL_KEY_COLUMNS = frozenset(
         "rpm_limit",
         "created_at",
         "revoked_at",
+        "workspace_id",
     }
 )
 
@@ -80,6 +82,7 @@ def migrate(database_url: str) -> None:
     """Apply the idempotent schema and migrations."""
     store = PostgresVirtualKeyStore(database_url)
     asyncio.run(store.ensure_schema())
+    asyncio.run(ensure_control_plane_schema(database_url))
 
 
 def check(database_url: str) -> list[str]:

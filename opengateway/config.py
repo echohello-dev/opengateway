@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     # Database (unset = root-key-only auth, no persistence)
     database_url: str | None = Field(default=None)
     database_pool_size: int = Field(default=10)
+    # Control-plane state (ADR-009 / #138): auto uses Postgres when
+    # DATABASE_URL is set, otherwise embedded SQLite.
+    control_plane_store: str = Field(default="auto")
+    control_plane_db_path: str = Field(default=".opengateway/control-plane.sqlite3")
 
     # Redis (unset = no distributed rate limiting)
     redis_url: str | None = Field(default=None)
