@@ -600,7 +600,14 @@ def test_stream_falls_back_only_before_first_frame(
         provider_module="opengateway.providers.openai",
     )
     assert envelope["status"] == 200
-    assert _drain_stream(envelope["handle"]) == [f"data: {expected_frame}\n\n", "data: [DONE]\n\n"]
+    frames = _drain_stream(envelope["handle"])
+    # A failure after the first frame is reported in-stream, never retried.
+    errors = [frame for frame in frames if '"error"' in frame]
+    assert len(errors) == (1 if expected_frame == "frame-from-openai" else 0)
+    assert [f for f in frames if f not in errors] == [
+        f"data: {expected_frame}\n\n",
+        "data: [DONE]\n\n",
+    ]
 
 
 def test_stream_does_not_swallow_non_retryable_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -889,7 +896,10 @@ def test_fastapi_stream_falls_back_only_before_first_frame(
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
     assert response.headers["x-accel-buffering"] == "no"
-    assert response.text == f"data: {expected_frame}\n\ndata: [DONE]\n\n"
+    frames = response.text.split("\n\n")[:-1]
+    errors = [frame for frame in frames if '"error"' in frame]
+    assert len(errors) == (1 if expected_frame == "frame-from-openai" else 0)
+    assert [f for f in frames if f not in errors] == [f"data: {expected_frame}", "data: [DONE]"]
     assert fallback_calls == expected_fallback_calls
     assert closed == expected_closed
 

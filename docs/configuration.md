@@ -75,12 +75,36 @@ Both servers return a failed chat as one JSON object. The body is not a framewor
 | 401 | `authentication_error` | The bearer token is missing or invalid. Auth is checked before the body. |
 | 403 | `permission_error` | The model is outside the key's allow-list. |
 | 429 | `rate_limit_error` | Token budget, USD cost cap, per-key RPM, or per-key TPM. |
-| 502 | `upstream_error` | The provider call failed. |
+| 502 | `upstream_error` | The provider call failed. `error.code` says why. |
 | 503 | `configuration_error` | The route matched, but the provider cannot be called. Both servers: that provider has no API key, or the primary adapter module is not installed. |
 
 A missing API key on a shipped primary adapter is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
 
 A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `configuration_error` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response. This is separate from a missing API key on a shipped adapter.
+
+### Upstream failure codes
+
+A provider failure is 502 `upstream_error` with the message `upstream provider error` on both servers, streaming or not. The upstream's own message is not forwarded. When a fallback ran, `code` describes the last provider tried.
+
+| `code` | Cause | Same request may succeed later |
+|---|---|---|
+| `upstream_auth_failed` | The provider rejected the gateway's credential (401 or 403). | No |
+| `upstream_rejected` | Another 4xx from the provider, except 429. | No |
+| `upstream_rate_limited` | The provider answered 429. | Yes |
+| `upstream_timeout` | No reply within `DEFAULT_TIMEOUT`. | Yes |
+| `upstream_unavailable` | A 5xx, a refused or dropped connection. | Yes |
+| `upstream_invalid_response` | A non-streaming reply that was not JSON, or a stream that closed with no data. | Unknown |
+| `upstream_error` | Any other provider failure. | Unknown |
+
+A stream that fails after its first frame has already answered 200, so it ends with one error event and then `[DONE]`:
+
+```text
+data: {"error": {"message": "upstream provider error", "type": "upstream_error", "code": "upstream_unavailable"}}
+
+data: [DONE]
+```
+
+These codes cover provider failures only. Other rows in the table above carry no `code` yet, and no retry headers are sent; [issue #127](https://github.com/echohello-dev/opengateway/issues/127) tracks the full taxonomy, so these names may change.
 
 ## Optional authentication
 
@@ -147,11 +171,11 @@ The reservation is an upper bound, the same bias as the cost cap. Prompt tokens 
 
 ## Provider fallback
 
-When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
+When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. A stream that closes with no data is retried the same way. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
 That single fallback attempt is the only retry. The primary provider is not retried or backed off, and a route without a `fallback` returns the failure straight away.
 
-Streaming falls back only before the first frame is queued. Mid-stream errors log a warning and emit the canonical `[DONE]` terminator; the client sees a clean stream end, not a silent provider swap mid-flight.
+Streaming falls back only before the first frame is queued. Both servers wait for that frame before answering, so a stream that never starts is a JSON error, not a 200. The wait is capped at twice `DEFAULT_TIMEOUT` plus 5 seconds across both providers, keep-alive comments included; at the cap the upstream read is cancelled and the client gets `upstream_timeout`. Mid-stream errors are never retried: the client gets an error event and `[DONE]` (see [upstream failure codes](#upstream-failure-codes)).
 
 ## Request id
 

@@ -47,7 +47,7 @@ def _clear_settings_cache() -> Any:
 
 def _error(response: Any) -> dict[str, str]:
     body = response.json()["error"]
-    assert set(body) == {"message", "type"}
+    assert set(body) - {"code"} == {"message", "type"}
     return body
 
 
@@ -242,6 +242,7 @@ def test_fastapi_upstream_failure_is_upstream_error(
     assert _error(response) == {
         "message": "upstream provider error",
         "type": "upstream_error",
+        "code": "upstream_error",
     }
 
 
@@ -273,4 +274,5 @@ def test_fastapi_stream_upstream_failure_is_json_envelope(
     assert _error(response) == {
         "message": "upstream provider error",
         "type": "upstream_error",
+        "code": "upstream_error",
     }

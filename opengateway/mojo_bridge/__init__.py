@@ -37,6 +37,8 @@ from opengateway.errors import (
     ProviderAdapterMissingError,
     ProviderNotConfiguredError,
     error_envelope,
+    upstream_envelope,
+    upstream_error_code,
 )
 from opengateway.log_setup import configure_logging
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
@@ -220,7 +222,7 @@ def _map_exception(exc: Exception) -> dict[str, Any]:
         return {"status": 503, "body": _error_body("configuration_error", str(exc))}
     if isinstance(exc, RuntimeError):
         logger.exception("upstream provider failure")
-        return {"status": 502, "body": _error_body("upstream_error", "upstream provider error")}
+        return {"status": 502, "body": _json_dumps(upstream_envelope(upstream_error_code(exc)))}
     logger.exception("unhandled error in mojo bridge")
     return {"status": 500, "body": _error_body("internal_error", "internal error")}
 

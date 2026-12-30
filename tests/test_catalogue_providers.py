@@ -205,11 +205,8 @@ def test_upstream_auth_failure_is_502_without_key_or_fallback(
     upstream.failing = {API_ROOTS[name]}
     upstream.status = 401
     status, text = send(stream)
-    # The bridge has already committed to SSE when the upstream answers.
-    if send is _bridge and stream:
-        assert (status, text) == (200, "data: [DONE]\n\n")
-    else:
-        assert status == 502, text
+    assert status == 502, text
+    assert "upstream_auth_failed" in text
     assert _key(name) not in text
     assert len(upstream.seen) == 1
 

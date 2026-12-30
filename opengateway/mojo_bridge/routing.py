@@ -18,6 +18,7 @@ between the streaming and non-streaming paths:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
@@ -26,7 +27,7 @@ from typing import Any
 import httpx
 
 from opengateway.config import RouteRule, get_settings
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.errors import ProviderNotConfiguredError, UpstreamError, upstream_error_code
 from opengateway.providers.base import BaseProvider
 from opengateway.providers.registry import HOSTED_BASE_URLS, hosted_name
 
@@ -313,9 +314,12 @@ async def _provider_chat(provider_module: str, body: dict[str, Any]) -> _OpenAIE
             # the bridge should return 502 upstream_error, not 500
             # internal_error, since this is the provider failing, not
             # us.
-            raise RuntimeError(
-                f"upstream provider {provider_module} returned {exc.response.status_code}"
+            raise UpstreamError(
+                f"upstream provider {provider_module} returned {exc.response.status_code}",
+                upstream_error_code(exc),
             ) from exc
+        if isinstance(exc, json.JSONDecodeError):
+            raise _provider_failure(provider_module, exc) from exc
         raise
     finally:
         await _close_provider(provider)
@@ -350,19 +354,21 @@ async def chat_with_fallback(
         try:
             result = await _provider_chat(fallback_module, body)
             return result, fallback_module
-        except ProviderNotConfiguredError as missing_key:
+        except ProviderNotConfiguredError:
             # The primary already failed. A fallback with no key is still
             # an upstream failure, not a missing-key configuration error.
-            failure = _provider_failure(fallback_module, missing_key)
+            failure = _provider_failure(fallback_module, primary_exc.original)
             raise failure from primary_exc.original
         except _RetryableError as fallback_exc:
             failure = _provider_failure(fallback_module, fallback_exc.original)
             raise failure from primary_exc.original
 
 
-def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
-    """Build the ``RuntimeError`` the bridge maps to 502. Caller does the raise."""
-    return RuntimeError(f"upstream provider {provider_module} failed: {exc!r}")
+def _provider_failure(provider_module: str, exc: BaseException) -> UpstreamError:
+    """Build the error both servers map to 502. Caller does the raise."""
+    return UpstreamError(
+        f"upstream provider {provider_module} failed: {exc!r}", upstream_error_code(exc)
+    )
 
 
 # ── Streaming variant (pre-first-frame fallback only) ─────────────────────
@@ -379,6 +385,13 @@ class StreamFallbackError(Exception):
         super().__init__(str(original))
         self.original = original
         self.on_fallback = on_fallback
+
+
+def first_frame_deadline_s() -> float:
+    """Longest wait for a stream's first frame: one provider timeout for the
+    primary, one for the fallback, and some slack.
+    """
+    return 2 * get_settings().default_timeout + 5.0
 
 
 async def chat_stream_with_fallback(
@@ -401,6 +414,11 @@ async def chat_stream_with_fallback(
         _to_chat_request,
     )
 
+    # One deadline for both attempts, applied only until the first frame. It
+    # cancels the pending read, so a provider that sends nothing but
+    # keep-alives is closed and, being out of time, not retried.
+    deadline = asyncio.get_running_loop().time() + first_frame_deadline_s()
+
     # ── Primary attempt ─────────────────────────────────────────────────
     primary = _instantiate_provider(primary_module, body)
     primary_failed: BaseException | None = None
@@ -409,9 +427,8 @@ async def chat_stream_with_fallback(
     try:
         request = _to_chat_request(body, stream=True)
         primary_iter = primary.chat_stream(request)
-        first = await _anext_or_none(primary_iter)
-        if first is None:
-            return
+        async with asyncio.timeout_at(deadline):
+            first = await _first_chunk(primary_iter)
         primary_started = True
         yield first
         if cancel.is_set():
@@ -422,7 +439,10 @@ async def chat_stream_with_fallback(
             yield chunk
         return
     except Exception as exc:
-        if primary_started or not is_retryable_error(exc):
+        # Nothing has been sent, so an empty stream is as safe to retry as a
+        # dropped connection.
+        retryable = is_retryable_error(exc) or isinstance(exc, _EmptyStreamError)
+        if primary_started or not retryable:
             raise StreamFallbackError(exc, on_fallback=False) from exc
         primary_failed = exc
         logger.info(
@@ -454,9 +474,8 @@ async def chat_stream_with_fallback(
     try:
         request = _to_chat_request(body, stream=True)
         fallback_iter = fallback.chat_stream(request)
-        first = await _anext_or_none(fallback_iter)
-        if first is None:
-            return
+        async with asyncio.timeout_at(deadline):
+            first = await _first_chunk(fallback_iter)
         yield first
         if cancel.is_set():
             return
@@ -470,6 +489,23 @@ async def chat_stream_with_fallback(
         if fallback_iter is not None:
             await fallback_iter.aclose()
         await _close_provider(fallback)
+
+
+class _EmptyStreamError(UpstreamError):
+    """The provider closed a stream before sending any data."""
+
+    def __init__(self) -> None:
+        super().__init__("upstream stream ended with no data", "upstream_invalid_response")
+
+
+async def _first_chunk(iterator: AsyncGenerator[str, None]) -> str:
+    """Pull the first frame. A stream that ends without one is a failure,
+    not an empty success.
+    """
+    first = await _anext_or_none(iterator)
+    if first is None:
+        raise _EmptyStreamError
+    return first
 
 
 def _instantiate_provider(provider_module: str, body: dict[str, Any]) -> BaseProvider:
