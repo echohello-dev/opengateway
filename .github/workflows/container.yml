@@ -1,0 +1,76 @@
+name: Container Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build and publish hardened image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Normalize image name
+        id: image
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          repo="${repo,,}"
+          echo "name=ghcr.io/${owner}/${repo}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push with SBOM and provenance attestations
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          VERSION: ${{ github.ref_name }}
+          VCS_REF: ${{ github.sha }}
+          BUILD_DATE: ${{ steps.image.outputs.date }}
+        run: |
+          set -euo pipefail
+          docker buildx create --use --name opengateway-builder >/dev/null 2>&1 || true
+          tags=(
+            "--tag=${IMAGE}:sha-${GITHUB_SHA::12}"
+            "--tag=${IMAGE}:${GITHUB_REF_NAME}"
+          )
+          if [ "${GITHUB_REF_TYPE}" = "branch" ] && [ "${GITHUB_REF_NAME}" = "main" ]; then
+            tags+=("--tag=${IMAGE}:main" "--tag=${IMAGE}:latest")
+          fi
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --provenance=mode=max \
+            --sbom=true \
+            --build-arg VERSION="${VERSION}" \
+            --build-arg VCS_REF="${VCS_REF}" \
+            --build-arg BUILD_DATE="${BUILD_DATE}" \
+            --label org.opencontainers.image.revision="${VCS_REF}" \
+            "${tags[@]}" \
+            .
+
+      - name: Record immutable digest
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE}:sha-${GITHUB_SHA::12}" --format '{{json .Manifest}}' > /tmp/manifest.json
+          digest=$(python3 -c 'import json; print(json.load(open("/tmp/manifest.json"))["digest"])')
+          echo "Image ${IMAGE}@${digest}" >> "$GITHUB_STEP_SUMMARY"

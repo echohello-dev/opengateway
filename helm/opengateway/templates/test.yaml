@@ -1,0 +1,51 @@
+{{- if .Values.helmTest.enabled }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "opengateway.fullname" . }}-test
+  labels:
+    {{- include "opengateway.componentLabels" (dict "root" . "component" "test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test-success
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: health-check
+      image: {{ default (include "opengateway.image" .) .Values.helmTest.image }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      env:
+        - name: GATEWAY_URL
+          value: "http://{{ include "opengateway.fullname" . }}:{{ .Values.service.port }}/health"
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+      command:
+        - python
+        - -c
+        - |
+          import json
+          import os
+          import sys
+          import urllib.request
+          url = os.environ["GATEWAY_URL"]
+          with urllib.request.urlopen(url, timeout=10) as resp:
+              body = json.loads(resp.read().decode())
+              status = resp.status
+          if status != 200 or body.get("status") != "ok":
+              print(f"unhealthy: status={status} body={body}", file=sys.stderr)
+              sys.exit(1)
+          print(f"ok: {url} -> {body}")
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir:
+        sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+{{- end }}

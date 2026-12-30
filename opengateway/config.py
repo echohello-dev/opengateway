@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from typing import Any
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -38,6 +39,10 @@ class RouteRule(BaseSettings):
     input_price_per_1k: float = 0.0
     output_price_per_1k: float = 0.0
     max_output_tokens: int | None = None
+    # Optional capability overrides for the model route. Keys match
+    # ``opengateway.capabilities.ModelCapabilities`` fields, e.g.
+    # ``{"tools": false, "structured_output": true}``.
+    capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
 class Settings(BaseSettings):
@@ -106,6 +111,20 @@ class Settings(BaseSettings):
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
+
+    # Request traces (ADR-010 / issue #141).
+    # ``trace_enabled`` is tri-state: unset (None) records metadata by
+    # default and allows the runtime/dashboard toggle; an explicit
+    # ``TRACE_ENABLED=true|false`` pins recording and the toggle is
+    # refused.
+    trace_enabled: bool | None = Field(default=None)
+    trace_capture_text: bool = Field(default=False)
+    trace_store: str = Field(default="auto")
+    trace_db_path: str = Field(default=".opengateway/traces.sqlite3")
+    trace_retention_days: float = Field(default=30.0)
+    trace_retention_bytes: int = Field(default=512 * 1024 * 1024)
+    trace_retention_max_count: int | None = Field(default=None)
+    trace_sweep_interval_seconds: float = Field(default=0.0)
 
     @field_validator("routes", mode="before")
     @classmethod

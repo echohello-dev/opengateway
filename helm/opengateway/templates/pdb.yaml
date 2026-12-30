@@ -1,0 +1,17 @@
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "opengateway.fullname" . }}
+  labels:
+    {{- include "opengateway.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+spec:
+  {{- if .Values.pdb.maxUnavailable }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "opengateway.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 6 }}
+{{- end }}

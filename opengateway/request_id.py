@@ -58,6 +58,11 @@ class RequestIdMiddleware:
         inbound = raw_headers if isinstance(raw_headers, list) else []
         request_id = request_id_from_headers(inbound)
         encoded = request_id.encode("latin-1")
+        state = scope.get("state")
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+        else:
+            scope["state"] = {"request_id": request_id}
         started = False
 
         async def send_wrapper(message: Message) -> None:

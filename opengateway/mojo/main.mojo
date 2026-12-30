@@ -326,8 +326,19 @@ def chat_completions(req: Request) raises -> Response:
     share one error taxonomy (ADR-005).
     """
     var auth_header = req.headers.get("authorization")
+    var fidelity_header = req.headers.get("x-og-fidelity")
     var bridge = _import_bridge()
-    var envelope = bridge.handle_chat_completions(req.text(), auth_header)
+    var envelope = bridge.handle_chat_completions(
+        req.text(),
+        auth_header,
+        fidelity_header,
+        req.headers.get("x-request-id"),
+        req.headers.get("x-og-trace"),
+        req.headers.get("x-og-trace-text"),
+        req.headers.get("x-og-session-id"),
+        req.headers.get("x-og-project"),
+        req.headers.get("x-og-tags"),
+    )
     var status = Int(py=envelope["status"])
 
     if status == 200 and _has_key(envelope, "handle"):
@@ -472,4 +483,9 @@ def serve(
 
 
 def main() raises:
-    serve(host="127.0.0.1", port=8080, num_workers=1)
+    var host = getenv("HOST")
+    if host.byte_length() == 0:
+        host = String("127.0.0.1")
+    var port = _env_int("PORT", 8080)
+    var workers = _env_int("WORKERS", 1)
+    serve(host=host, port=port, num_workers=workers)

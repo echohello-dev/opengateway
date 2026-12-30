@@ -39,6 +39,14 @@ _GATEWAY_ENV_VARS = (
     "PROVIDER_KEY_POOLS_FILE",
     "PROVIDER_KEY_POOLS_JSON",
     "WORKLOAD_IDENTITIES_JSON",
+    "TRACE_ENABLED",
+    "TRACE_CAPTURE_TEXT",
+    "TRACE_STORE",
+    "TRACE_DB_PATH",
+    "TRACE_RETENTION_DAYS",
+    "TRACE_RETENTION_BYTES",
+    "TRACE_RETENTION_MAX_COUNT",
+    "TRACE_SWEEP_INTERVAL_SECONDS",
 )
 
 
@@ -47,10 +55,16 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     monkeypatch.chdir(tmp_path)
     for var in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    from opengateway.traces import reset_observability_state, reset_trace_store_cache
+
+    reset_trace_store_cache()
+    reset_observability_state()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()
     yield
+    reset_trace_store_cache()
+    reset_observability_state()
     get_settings.cache_clear()
     reset_pool_manager()
     reset_workload_cache()

@@ -26,7 +26,9 @@ Both servers return the OpenAI Chat Completions shape on
 
 `message` and `type` are unchanged from earlier releases, except where a
 status changed (see [Changes from earlier releases](#changes-from-earlier-releases)).
-`code` is new. `param` is always `null` for now.
+`code` is new. `param` is `null` except on `unsupported` (strict fidelity),
+where it names the unsupported field, and `structured_output_failed`,
+where it is `response_format`.
 
 Every error response also carries `x-og-error-code: <code>`, so a client
 can read the code without parsing the body.
@@ -64,12 +66,14 @@ dialects.
 | `not_found` | 404 | no | `invalid_request_error` | No such endpoint. |
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |
 | `review_required` | 409 | no | `invalid_request_error` | *Reserved.* An operator has to review the request before it runs. |
-| `unsupported` | 422 | no | `invalid_request_error` | *Reserved.* The route does not support a requested field (strict fidelity). |
+| `setting_pinned` | 409 | no | `invalid_request_error` | A runtime toggle (for example trace recording) tried to change a setting pinned by the environment. |
+| `unsupported` | 422 | no | `invalid_request_error` | The route does not support a requested field (strict fidelity), or the field cannot be degraded safely (streaming, images/files, context overflow). `param` names the field. |
 | `provider_not_served` | 422 | no | `invalid_request_error` | *Reserved.* The requested provider does not serve this model. |
 | `rate_limited` | 429 | yes | `rate_limit_error` | Per-key RPM, or the server's admission limiter on the Mojo binary. |
 | `internal_error` | 500 | yes | `internal_error` | An unexpected gateway failure. |
 | `upstream_error` | 502 | yes | `upstream_error` | The upstream provider failed, and so did the fallback if one is set. |
 | `invalid_upstream_response` | 502 | yes | `upstream_error` | *Reserved.* The upstream answered with something the gateway could not translate. |
+| `structured_output_failed` | 502 | no | `upstream_error` | The response for a requested `response_format` (`json_object` / `json_schema`) was not valid JSON or failed schema enforcement. Carries `x-og-structured-output: failed`. |
 | `provider_unavailable` | 503 | yes | `upstream_error` | *Reserved.* Every provider for the model is unavailable. |
 | `limits_unavailable` | 503 | yes | `rate_limit_error` | *Reserved.* The limit store is unreachable and the key fails closed. |
 | `continuation_unavailable` | 503 | yes | `upstream_error` | *Reserved.* The stored conversation state needed to continue is unavailable. |
@@ -118,6 +122,13 @@ The HTTP status is already `200` at that point, so check for an `error`
 frame before `[DONE]`. Anthropic streams will use `event: error` with the
 Anthropic error body. Gemini streams will use a `data:` frame with the
 Google error object.
+
+A structured-output request (`response_format` `json_object` /
+`json_schema`) whose streamed content fails JSON or schema validation ends
+with the same `data: {"error": ...}` frame carrying
+`code: "structured_output_failed"` before `[DONE]`. Non-streaming failures
+use the `502 structured_output_failed` envelope and the
+`x-og-structured-output: failed` header.
 
 ## Request ids
 
