@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Any
 
-from opengateway.config import RouteRule, get_settings
+from opengateway.config import RouteRule
 from opengateway.errors import (
     UPSTREAM_MESSAGE,
     ProviderNotConfiguredError,
@@ -49,6 +49,7 @@ from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     chat_stream_with_fallback,
+    first_frame_deadline_s,
     resolve_route,
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
@@ -65,8 +66,9 @@ _EOF = 2
 
 _QUEUE_MAXSIZE = 64
 _DONE_FRAME = "data: [DONE]\n\n"
-# Slack on top of one provider timeout for the primary and one for the fallback.
-_FIRST_FRAME_SLACK_S = 5.0
+# The generator cancels itself at its first-frame deadline. The waiting thread
+# allows it this much longer, as a backstop against a stuck pump.
+_PUMP_GRACE_S = 5.0
 
 
 def _extract_usage(chunk: str) -> dict[str, int] | None:
@@ -355,7 +357,7 @@ def start_streaming_chat(
         route=route,
     )
     handle.start()
-    handle.wait_until_started(2 * get_settings().default_timeout + _FIRST_FRAME_SLACK_S)
+    handle.wait_until_started(first_frame_deadline_s() + _PUMP_GRACE_S)
     return {"status": 200, "handle": handle}
 
 
