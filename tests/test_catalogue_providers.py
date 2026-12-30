@@ -23,6 +23,14 @@ API_ROOTS = {
     "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
     "bytez": "https://api.bytez.com/models/v2/openai/v1",
     "clf": "https://api.clfaigateway.dev/v1",
+    "compactifai": "https://api.compactif.ai/v1",
+    "coralbricks": "https://inference.coralbricks.ai/v1",
+    "coreweave": "https://api.inference.wandb.ai/v1",
+    "crusoe": "https://api.inference.crusoecloud.com/v1",
+    "cysuo": "https://api.cysuo.com/v1",
+    "edenai": "https://api.edenai.run/v3",
+    "elorian": "https://api.elorian.ai/v1",
+    "empiriolabs": "https://api.empiriolabs.ai/v1",
 }
 
 PEER = "groq"

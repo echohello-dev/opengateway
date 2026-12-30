@@ -36,10 +36,18 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`clf`](https://clfaigateway.dev/docs) | `https://api.clfaigateway.dev/v1` |
 | [`cohere`](https://docs.cohere.com/docs/compatibility-api) | `https://api.cohere.ai/compatibility/v1` |
 | [`cometapi`](https://apidoc.cometapi.com/guides/change-base-url-to-cometapi) | `https://api.cometapi.com/v1` |
+| [`compactifai`](https://docs.compactif.ai/api_reference/) | `https://api.compactif.ai/v1` |
+| [`coralbricks`](https://www.coralbricks.ai/docs/getting-started) | `https://inference.coralbricks.ai/v1` |
+| [`coreweave`](https://docs.coreweave.com/products/inference/serverless/api-reference) | `https://api.inference.wandb.ai/v1` |
+| [`crusoe`](https://support.crusoecloud.com/hc/en-us/articles/56524456657947-LLM-Capabilities-Image-Text-Browser-Control-in-MI) | `https://api.inference.crusoecloud.com/v1` |
+| [`cysuo`](https://cysuo.com/en/docs/api-reference/guide) | `https://api.cysuo.com/v1` |
 | [`dashscope`](https://www.alibabacloud.com/help/en/model-studio/base-url) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
 | [`deepinfra`](https://docs.deepinfra.com/chat/overview) | `https://api.deepinfra.com/v1/openai` |
 | [`deepseek`](https://api-docs.deepseek.com/) | `https://api.deepseek.com` |
 | [`digitalocean`](https://docs.digitalocean.com/products/inference/reference/api/agent-inference/) | `https://inference.do-ai.run/v1` |
+| [`edenai`](https://www.edenai.co/docs/v3/llms/chat-completions) | `https://api.edenai.run/v3` |
+| [`elorian`](https://platform.elorian.ai/docs) | `https://api.elorian.ai/v1` |
+| [`empiriolabs`](https://docs.empiriolabs.ai/getting-started) | `https://api.empiriolabs.ai/v1` |
 | [`featherless`](https://featherless.ai/docs/quickstart-guide) | `https://api.featherless.ai/v1` |
 | [`fireworks`](https://docs.fireworks.ai/tools-sdks/openai-compatibility) | `https://api.fireworks.ai/inference/v1` |
 | [`friendli`](https://learn.friendli.ai/articles/2289276183-q8-2-i-get-a-404-on-v1-chat-completions) | `https://api.friendli.ai/serverless/v1` |
@@ -120,29 +128,29 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Cloudflare | B | Native / account |
 | Cloudflare Workers AI | C L | Native / account |
 | Codestral API [Mistral AI] | L | Unverified |
-| Cognition | L | Check chat spec |
+| Cognition | L | No public API |
 | Cohere | T B V C L | `cohere` |
 | CometAPI | L | `cometapi` |
-| CompactifAI | L | Check chat spec |
-| CoralBricks | L | Check chat spec |
-| CoreWeave | T L | Check chat spec |
-| CoreWeave (wandb) | L | Check chat spec |
-| Crusoe | T V L | Check chat spec |
-| Custom API Server (Custom Format) | L | Check chat spec |
-| Custom Endpoints | T | Check chat spec |
-| Cysuo | L | Check chat spec |
+| CompactifAI | L | `compactifai` |
+| CoralBricks | L | `coralbricks` |
+| CoreWeave | T L | `coreweave` |
+| CoreWeave (wandb) | L | `coreweave` |
+| Crusoe | T V L | `crusoe` |
+| Custom API Server (Custom Format) | L | Custom root (`hosted_*`) |
+| Custom Endpoints | T | Custom root (`hosted_*`) |
+| Cysuo | L | `cysuo` |
 | Dashscope API (Qwen models) | L | `dashscope` |
 | Databricks | T B L | Native / account |
-| DataRobot | L | Check chat spec |
+| DataRobot | L | Custom root (`hosted_*`) |
 | Deepgram | T V C L | Speech |
 | DeepInfra | T V L | `deepinfra` |
 | DeepSeek | B V C L | `deepseek` |
 | DigitalOcean | V | `digitalocean` |
 | Docker Model Runner | L | Separate work |
-| Eden AI | L | Check chat spec |
+| Eden AI | L | `edenai` |
 | ElevenLabs | T B V C L | Speech |
-| Elorian | V | Check chat spec |
-| EmpirioLabs AI | L | Check chat spec |
+| Elorian | V | `elorian` |
+| EmpirioLabs AI | L | `empiriolabs` |
 | Exa | V | Retrieval / agents |
 | Fal AI | C L | Media |
 | Featherless AI | L | `featherless` |
