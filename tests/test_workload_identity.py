@@ -281,3 +281,116 @@ def test_workload_identity_takes_precedence_and_never_falls_back(
         principals = response.json()["principals"]
         assert principals[0]["provider"] == "openai"
         assert "signed-workload-jwt" not in response.text
+
+
+def test_workload_identity_precedence_for_every_provider_without_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kek = Path.cwd() / "kek.bin"
+    generate_kek_file(kek)
+    token_file = _write_token_file("multi.jwt")
+    monkeypatch.setenv("ROOT_KEY", "sk-root-good")
+    monkeypatch.setenv("CREDENTIAL_KEK_FILE", str(kek))
+    monkeypatch.setenv("CREDENTIAL_STORE_PATH", str(Path.cwd() / "creds.json"))
+    monkeypatch.setenv(
+        "WORKLOAD_IDENTITIES_JSON",
+        json.dumps(
+            [
+                {
+                    "id": "wi-openai",
+                    "provider": "openai",
+                    "token_file": str(token_file),
+                    "audience": "https://gateway.example",
+                    "exchange_url": "https://exchange.test/openai",
+                },
+                {
+                    "id": "wi-anthropic",
+                    "provider": "anthropic",
+                    "token_file": str(token_file),
+                    "audience": "https://gateway.example",
+                    "exchange_url": "https://exchange.test/anthropic",
+                },
+                {
+                    "id": "wi-bedrock",
+                    "provider": "bedrock",
+                    "token_file": str(token_file),
+                    "role_arn": "arn:aws:iam::123:role/og",
+                    "region": "us-east-1",
+                    "exchange_url": "https://exchange.test/bedrock",
+                },
+                {
+                    "id": "wi-vertex",
+                    "provider": "vertex",
+                    "token_file": str(token_file),
+                    "project": "my-project",
+                    "exchange_url": "https://exchange.test/vertex",
+                },
+            ]
+        ),
+    )
+    get_settings.cache_clear()
+    service = get_credential_service()
+    saved = {
+        "openai": ("OPENAI_API_KEY", "stored-openai", "key"),
+        "anthropic": ("ANTHROPIC_API_KEY", "stored-anthropic", "key"),
+        "bedrock": ("AWS_BEARER_TOKEN_BEDROCK", "stored-bedrock", "bearer-token"),
+        "vertex": ("VERTEX_ACCESS_TOKEN", "stored-vertex", "bearer-token"),
+    }
+    for provider, (name, value, kind) in saved.items():
+        service.save_credential(name=name, provider=provider, kind=kind, value=value)
+        monkeypatch.setenv(name, f"env-{provider}")
+
+    modules = {
+        "openai": "opengateway.providers.openai",
+        "anthropic": "opengateway.providers.anthropic",
+        "bedrock": "opengateway.providers.bedrock",
+        "vertex": "opengateway.providers.vertex",
+    }
+
+    # Missing/failing token exchange must fail, never fall back to stored/env keys.
+    monkeypatch.setattr(
+        "opengateway.credentials.workload.httpx.post",
+        lambda *args, **kwargs: httpx.Response(503, json={"error": "unavailable"}),
+    )
+    for _provider, module in modules.items():
+        reset_workload_cache()
+        with pytest.raises(WorkloadIdentityError):
+            service.resolve_provider_credential(module)
+        with pytest.raises(WorkloadIdentityError):
+            service.preflight_provider_credential(module)
+
+    bedrock_xml = """
+<AssumeRoleWithWebIdentityResponse>
+  <AssumeRoleWithWebIdentityResult>
+    <Credentials>
+      <AccessKeyId>ASIAWORKLOAD</AccessKeyId>
+      <SecretAccessKey>secret-workload</SecretAccessKey>
+      <SessionToken>session-workload</SessionToken>
+      <Expiration>2030-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+</AssumeRoleWithWebIdentityResponse>
+"""
+
+    def success_post(
+        url: str, data: dict[str, str], headers: dict[str, str], timeout: float
+    ) -> Any:
+        if "bedrock" in url:
+            return httpx.Response(200, text=bedrock_xml)
+        return httpx.Response(
+            200,
+            json={"access_token": f"workload-{url.rsplit('/', 1)[-1]}", "expires_in": 3600},
+        )
+
+    monkeypatch.setattr("opengateway.credentials.workload.httpx.post", success_post)
+    for provider, module in modules.items():
+        reset_workload_cache()
+        dispatched = service.resolve_provider_credential(module)
+        assert dispatched is not None
+        assert dispatched.source == "workload_identity"
+        if provider == "bedrock":
+            assert dispatched.api_key == "ASIAWORKLOAD:secret-workload:session-workload"
+        else:
+            assert dispatched.api_key == f"workload-{provider}"
+        assert service.preflight_provider_credential(module) == dispatched.api_key
+        assert dispatched.api_key not in {"stored-" + provider, "env-" + provider}

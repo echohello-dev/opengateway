@@ -126,6 +126,15 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "A signed-in dashboard session is required for this sensitive operation.",
         ),
         _spec(
+            "sso_required",
+            403,
+            False,
+            "permission_error",
+            "permission_error",
+            "PERMISSION_DENIED",
+            "Local dashboard session sign-in is disabled because SSO is required.",
+        ),
+        _spec(
             "price_unavailable",
             403,
             False,
@@ -178,6 +187,24 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "invalid_request_error",
             "ABORTED",
             "Request needs operator review before it can run. Reserved.",
+        ),
+        _spec(
+            "email_taken",
+            409,
+            False,
+            "invalid_request_error",
+            "invalid_request_error",
+            "ABORTED",
+            "A user or invite with this email already exists.",
+        ),
+        _spec(
+            "managed_by_scim",
+            409,
+            False,
+            "invalid_request_error",
+            "invalid_request_error",
+            "ABORTED",
+            "The user is managed by SCIM and cannot be changed through manual control-plane operations.",
         ),
         _spec(
             "setting_pinned",
@@ -439,6 +466,18 @@ class KeyExpiredError(GatewayError, PermissionError):
 
 class SessionRequiredError(GatewayError, PermissionError):
     code = "session_required"
+
+
+class SsoRequiredError(GatewayError, PermissionError):
+    code = "sso_required"
+
+
+class EmailTakenError(GatewayError, PermissionError):
+    code = "email_taken"
+
+
+class ManagedByScimError(GatewayError, PermissionError):
+    code = "managed_by_scim"
 
 
 class ReviewRequiredError(GatewayError):

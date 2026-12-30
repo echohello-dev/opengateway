@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from opengateway.control_plane.auth import require_admin, require_dashboard, require_scope
 from opengateway.control_plane.errors import (
@@ -794,6 +794,195 @@ async def revoke_admin_key(
     try:
         service.authorize_scope(principal, "admin_keys:write")
         return {"admin_key": service.revoke_admin_key(principal, admin_key_id)}
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+# ── OIDC SSO ────────────────────────────────────────────────────────────────
+
+
+@router.get("/sso/config")
+async def get_sso_public_config() -> dict[str, Any]:
+    """Public SSO provider metadata for the dashboard sign-in button."""
+    return _service().sso_public_config()
+
+
+@router.get("/sso/settings")
+async def get_sso_settings(
+    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+) -> dict[str, Any]:
+    service = _service()
+    return {"settings": service.sso_settings()}
+
+
+@router.put("/sso/settings")
+async def update_sso_settings(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_scope("roles:write")),
+) -> dict[str, Any]:
+    body = await _read_object(request)
+    acknowledge = body.pop("acknowledge", None)
+    service = _service()
+    try:
+        return service.update_sso_settings(principal, body, acknowledge=acknowledge)
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.get("/sso/login")
+async def begin_sso_login(
+    request: Request,
+    redirect_uri: str | None = None,
+    format: str | None = None,
+) -> Response:
+    if redirect_uri is None:
+        redirect_uri = str(request.base_url).rstrip("/") + "/admin/v1/sso/callback"
+    service = _service()
+    try:
+        result = service.begin_sso_login(redirect_uri=redirect_uri)
+    except Exception as exc:
+        raise _handle(exc) from exc
+    if format == "json" or "application/json" in request.headers.get("accept", ""):
+        return JSONResponse(content=result)
+    return RedirectResponse(url=result["authorization_url"], status_code=302)
+
+
+@router.get("/sso/callback")
+async def complete_sso_login(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+) -> Response:
+    if error:
+        detail = error_description or error
+        raise InvalidRequestError(f"OIDC provider returned an error: {detail}")
+    if not code or not state:
+        raise InvalidRequestError("code and state query parameters are required")
+    service = _service()
+    try:
+        result = service.complete_sso_login(code=code, state=state)
+    except Exception as exc:
+        raise _handle(exc) from exc
+    redirect = result.get("redirect")
+    if isinstance(redirect, str) and redirect:
+        token = result.get("session_token")
+        return RedirectResponse(url=f"{redirect}#session_token={token}", status_code=302)
+    return JSONResponse(content=result)
+
+
+@router.get("/sso/identities")
+async def list_sso_identities(
+    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+) -> dict[str, Any]:
+    return _service().list_sso_identities()
+
+
+@router.delete("/sso/identities/{identity_id}")
+async def unlink_sso_identity(
+    identity_id: str,
+    principal: AdminPrincipal = Depends(require_scope("roles:write")),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return {"identity": service.unlink_sso_identity(principal, identity_id)}
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.post("/sso/recovery")
+async def create_sso_recovery_session(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> JSONResponse:
+    body = await _read_object(request)
+    service = _service()
+    try:
+        result = service.create_recovery_session(
+            principal,
+            reason=str(body.get("reason") or ""),
+            confirm=str(body.get("confirm") or ""),
+        )
+    except Exception as exc:
+        raise _handle(exc) from exc
+    return JSONResponse(status_code=201, content=result)
+
+
+# ── SCIM tokens and disable holds ───────────────────────────────────────────
+
+
+@router.post("/scim-tokens")
+async def create_scim_token(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> JSONResponse:
+    body = await _read_object(request, allow_empty=True)
+    service = _service()
+    try:
+        token = service.create_scim_token(
+            principal,
+            name=body.get("name", "scim"),
+            expires_at=body.get("expires_at"),
+        )
+    except Exception as exc:
+        raise _handle(exc) from exc
+    return JSONResponse(status_code=201, content={"scim_token": token})
+
+
+@router.get("/scim-tokens")
+async def list_scim_tokens(
+    status: str | None = None,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return service.list_scim_tokens(status=status, cursor=cursor, limit=limit)
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.post("/scim-tokens/{token_id}/rotate")
+async def rotate_scim_token(
+    token_id: str,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return {"scim_token": service.rotate_scim_token(principal, token_id)}
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.post("/scim-tokens/{token_id}/revoke")
+async def revoke_scim_token(
+    token_id: str,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return {"scim_token": service.revoke_scim_token(principal, token_id)}
+    except Exception as exc:
+        raise _handle(exc) from exc
+
+
+@router.get("/disable-holds")
+async def list_disable_holds(
+    active: bool | None = None,
+    _principal: AdminPrincipal = Depends(require_scope("roles:read")),
+) -> dict[str, Any]:
+    return _service().list_disable_holds(active=active)
+
+
+@router.post("/users/{user_id}/disable-hold/release")
+async def release_disable_hold(
+    user_id: str,
+    principal: AdminPrincipal = Depends(require_scope("roles:write")),
+) -> dict[str, Any]:
+    service = _service()
+    try:
+        return {"user": service.release_user_disable_hold(principal, user_id)}
     except Exception as exc:
         raise _handle(exc) from exc
 

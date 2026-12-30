@@ -16,6 +16,8 @@ Operational guide for deploying OpenGateway on Kubernetes with the
 | [troubleshooting.md](troubleshooting.md) | Common install, migration, KEK, networking and streaming failures |
 | [config-file-mode.md](config-file-mode.md) | Decision and supported posture for config-file / static mode and batch jobs |
 | [supply-chain.md](supply-chain.md) | Container build metadata, SBOM/provenance attestations, digest pinning |
+| [../sso.md](../sso.md) | Dashboard OIDC SSO setup, break-glass recovery and identity trust boundaries |
+| [../scim.md](../scim.md) | SCIM 2.0 provisioning tokens, disable holds and group role/budget mapping |
 
 ## Gateway capability notes
 

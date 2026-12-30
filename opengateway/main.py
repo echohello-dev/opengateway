@@ -59,6 +59,7 @@ from opengateway.config import get_settings
 from opengateway.control_plane.auth import require_scope
 from opengateway.control_plane.principal import AdminPrincipal
 from opengateway.control_plane.routes import router as control_plane_router
+from opengateway.control_plane.scim_routes import router as scim_router
 from opengateway.dialects import anthropic as anthropic_dialect
 from opengateway.dialects import gemini as gemini_dialect
 from opengateway.dialects import responses as responses_dialect
@@ -522,6 +523,7 @@ app.add_middleware(HttpMetricsMiddleware)
 # Outermost, so health, metrics, errors, and streams all carry the id.
 app.add_middleware(RequestIdMiddleware)
 app.include_router(control_plane_router)
+app.include_router(scim_router)
 
 
 def gateway_error_response(error: GatewayError) -> JSONResponse:

@@ -220,7 +220,10 @@ Validation rules (enforced when settings/config are parsed):
 
 Tokens are read from `token_file` fresh and exchanged on demand; successful
 exchanges are cached until shortly before expiry, failures are not cached and
-are never replaced with a stored/environment key. Invalid/missing token files
+are never replaced with a stored/environment key. Tests cover all four
+providers and prove both dispatch resolution and the upload preflight fail
+with `WorkloadIdentityError`/`503 provider_not_configured` rather than falling
+back to a saved or environment key. Invalid/missing token files
 and provider errors map to `503 provider_not_configured`
 (`configuration_error`) with a `workload identity unavailable for provider ...`
 message; the raw token is never put in the error or logs. The OpenAI and

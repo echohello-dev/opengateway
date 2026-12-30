@@ -38,8 +38,11 @@ The response contains `session_token` once, plus the session metadata and
 user. Pass it as `Authorization: Bearer sess_...`. Sessions expire (default
 12h), can be listed (`GET /admin/v1/sessions`) and revoked
 (`DELETE /admin/v1/sessions/{id}`). Admin keys cannot mint sessions
-(`session_required`). Without SSO (#140), the root key is the local
-bootstrap path for the first session.
+(`session_required`). When SSO is not configured, the root key is the local
+bootstrap path for the first session. With `require_sso` enabled, local
+session creation returns `403 sso_required`; sign in through OIDC SSO
+([sso.md](sso.md)) or use the audited root-key break-glass endpoint
+`POST /admin/v1/sso/recovery`.
 
 ### Admin-key presets (least privilege)
 
@@ -171,6 +174,32 @@ responses are the only places a secret appears. Usage updates key
 | `GET` | `/admin/v1/users/{id}/roles` | Assignments for a user. |
 | `GET` | `/admin/v1/role-assignments` | List; filters `user_id`, `workspace_id`, `role`, `scope`, `active`. |
 | `DELETE` | `/admin/v1/role-assignments/{id}` | Revoke assignment (takes effect immediately). |
+
+## SSO, SCIM and disable holds
+
+OIDC SSO configuration, login/callback endpoints, group-to-role mapping,
+account linking, require-SSO confirmation and break-glass recovery are
+documented in [sso.md](sso.md). SCIM 2.0 token create/rotate/revoke,
+`/scim/v2/Users` and `/scim/v2/Groups`, disable holds and conflict codes are
+documented in [scim.md](scim.md).
+
+| Method | Path | Behaviour |
+|---|---|---|
+| `GET` | `/admin/v1/sso/config` | Public non-secret SSO provider config and presets. |
+| `GET`/`PUT` | `/admin/v1/sso/settings` | Read/update sign-in settings; PUT is dashboard-session-only and requires `acknowledge` confirmation digest (`409 review_required`). |
+| `GET` | `/admin/v1/sso/login` | Start OIDC authorization-code flow (PKCE + state + nonce). |
+| `GET` | `/admin/v1/sso/callback` | Complete OIDC login and create a dashboard session. |
+| `GET`/`DELETE` | `/admin/v1/sso/identities[/{id}]` | List/unlink linked SSO identities. |
+| `POST` | `/admin/v1/sso/recovery` | Root-key break-glass session (`confirm: "break-glass"`, audited). |
+| `POST`/`GET` | `/admin/v1/scim-tokens` | Create/list SCIM provisioning tokens (create requires dashboard session; secret shown once). |
+| `POST` | `/admin/v1/scim-tokens/{id}/rotate` | Rotate SCIM token secret (dashboard session required). |
+| `POST` | `/admin/v1/scim-tokens/{id}/revoke` | Revoke SCIM token (dashboard session required). |
+| `GET` | `/admin/v1/disable-holds` | List SCIM disable holds (`?active=true`). |
+| `POST` | `/admin/v1/users/{id}/disable-hold/release` | Explicitly release a disable hold (dashboard session required). |
+
+SCIM-managed users reject manual `PATCH /admin/v1/users/{id}` and invites for
+their email with `409 managed_by_scim`; existing manual-user invite conflicts
+return `409 email_taken`. See [errors.md](errors.md) for the stable codes.
 
 ## Admin keys, audit and observability
 

@@ -192,6 +192,8 @@ A few principles we hold ourselves to. They're non-negotiable.
 | [docs/budgets.md](docs/budgets.md) | Multi-scope budgets, UTC windows, limits endpoint, headers, overrun guidance |
 | [docs/alerts.md](docs/alerts.md) | Budget threshold alerts, inbox visibility, SMTP/Slack channels, retries |
 | [docs/provider-credentials.md](docs/provider-credentials.md) | Encrypted provider credentials, KEK/KMS, key pools, workload identity, rotation |
+| [docs/sso.md](docs/sso.md) | Dashboard OIDC SSO, Entra ID/Okta setup, group mapping, account linking, require-SSO, recovery |
+| [docs/scim.md](docs/scim.md) | SCIM 2.0 tokens, Users/Groups provisioning, disable holds, conflict codes, group budgets |
 | [docs/errors.md](docs/errors.md) | Stable error codes, retry headers, streaming errors, request ids |
 | [docs/fidelity.md](docs/fidelity.md) | Fidelity policies, capability metadata, degradation report, structured-output failures |
 | [docs/release-process.md](docs/release-process.md) | release-please flow, conventional commits, PyPI trusted publisher |

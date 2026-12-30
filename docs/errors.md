@@ -70,8 +70,11 @@ dialects.
 | `not_found` | 404 | no | `invalid_request_error` | No such endpoint. |
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |
 | `review_required` | 409 | no | `invalid_request_error` | An operator has to review the request before it runs. Control-plane mutations include a review payload and digest. |
+| `email_taken` | 409 | no | `invalid_request_error` | A user or invite with this email already exists. |
+| `managed_by_scim` | 409 | no | `invalid_request_error` | The user is managed by SCIM and cannot be changed through manual control-plane operations. |
 | `setting_pinned` | 409 | no | `invalid_request_error` | A runtime toggle (for example trace recording) tried to change a setting pinned by the environment. |
 | `session_required` | 403 | no | `permission_error` | A sensitive control-plane change needs a signed-in dashboard session; admin keys are refused. |
+| `sso_required` | 403 | no | `permission_error` | Local dashboard session sign-in is disabled because SSO is required. Use OIDC SSO or the audited break-glass recovery endpoint. |
 | `unsupported` | 422 | no | `invalid_request_error` | The route does not support a requested field (strict fidelity), or the field cannot be degraded safely (streaming, images/files, context overflow). `param` names the field. |
 | `provider_not_served` | 422 | no | `invalid_request_error` | No provider allowed by `x-og-provider` can serve the model. Lists available providers in the message and `x-og-available-providers` header. |
 | `rate_limited` | 429 | yes | `rate_limit_error` | Per-key RPM, or the server's admission limiter on the Mojo binary. |

@@ -68,6 +68,17 @@ def _default_state() -> dict[str, Any]:
         "keys": {},
         "admin_keys": {},
         "sessions": {},
+        "sso": {
+            "require_sso": None,
+            "group_role_map": None,
+            "allowed_email_domains": None,
+            "default_org_role": None,
+            "groups_claim": None,
+        },
+        "sso_identities": {},
+        "sso_auth_requests": {},
+        "scim_tokens": {},
+        "scim_groups": {},
         "audit": [],
     }
 
@@ -94,6 +105,10 @@ def normalise_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         "keys",
         "admin_keys",
         "sessions",
+        "sso_identities",
+        "sso_auth_requests",
+        "scim_tokens",
+        "scim_groups",
     ):
         if not isinstance(state.get(collection), dict):
             state[collection] = {}
@@ -101,6 +116,12 @@ def normalise_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         state["audit"] = []
     if not isinstance(state.get("org"), dict):
         state["org"] = _default_state()["org"]
+    if not isinstance(state.get("sso"), dict):
+        state["sso"] = _default_state()["sso"]
+    else:
+        defaults = _default_state()["sso"]
+        for key, value in defaults.items():
+            state["sso"].setdefault(key, value)
     state["version"] = STATE_VERSION
     return state
 

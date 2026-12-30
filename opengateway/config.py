@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import AliasChoices, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from opengateway.credentials.models import (
     KeyPool,
@@ -164,6 +164,142 @@ class Settings(BaseSettings):
     workload_identities: list[WorkloadIdentityPrincipal] = Field(
         default_factory=list,
         validation_alias=AliasChoices("WORKLOAD_IDENTITIES_JSON", "workload_identities"),
+    )
+
+    # OIDC SSO for the dashboard (ADR-009 / issue #140).
+    # ``SSO_ENABLED`` defaults to true so configuring an issuer and client id
+    # is enough to enable the flow; set false for an explicit kill switch.
+    sso_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("SSO_ENABLED", "OIDC_ENABLED", "sso_enabled"),
+    )
+    sso_preset: str = Field(
+        default="generic",
+        validation_alias=AliasChoices("SSO_PRESET", "OIDC_PRESET", "sso_preset"),
+    )
+    sso_display_name: str = Field(
+        default="OpenID Connect",
+        validation_alias=AliasChoices("SSO_DISPLAY_NAME", "sso_display_name"),
+    )
+    sso_issuer: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SSO_ISSUER", "OIDC_ISSUER", "sso_issuer"),
+    )
+    sso_client_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SSO_CLIENT_ID", "OIDC_CLIENT_ID", "sso_client_id"),
+    )
+    sso_client_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "SSO_CLIENT_SECRET", "OIDC_CLIENT_SECRET", "sso_client_secret"
+        ),
+    )
+    sso_redirect_uri: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SSO_REDIRECT_URI", "OIDC_REDIRECT_URI", "sso_redirect_uri"),
+    )
+    sso_post_login_redirect: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "SSO_POST_LOGIN_REDIRECT", "OIDC_POST_LOGIN_REDIRECT", "sso_post_login_redirect"
+        ),
+    )
+    sso_scopes: str = Field(
+        default="openid profile email",
+        validation_alias=AliasChoices("SSO_SCOPES", "OIDC_SCOPES", "sso_scopes"),
+    )
+    sso_groups_claim: str = Field(
+        default="groups",
+        validation_alias=AliasChoices("SSO_GROUPS_CLAIM", "OIDC_GROUPS_CLAIM", "sso_groups_claim"),
+    )
+    sso_group_role_map: Annotated[dict[str, object], NoDecode] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices(
+            "SSO_GROUP_ROLE_MAP_JSON", "OIDC_GROUP_ROLE_MAP_JSON", "sso_group_role_map"
+        ),
+    )
+    sso_allowed_email_domains: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            "SSO_ALLOWED_EMAIL_DOMAINS",
+            "OIDC_ALLOWED_EMAIL_DOMAINS",
+            "sso_allowed_email_domains",
+        ),
+    )
+    sso_default_org_role: str | None = Field(
+        default="member",
+        validation_alias=AliasChoices(
+            "SSO_DEFAULT_ORG_ROLE", "OIDC_DEFAULT_ORG_ROLE", "sso_default_org_role"
+        ),
+    )
+    sso_require_sso: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "SSO_REQUIRE_SSO", "OIDC_REQUIRE_SSO", "REQUIRE_SSO", "sso_require_sso"
+        ),
+    )
+    sso_account_linking: str = Field(
+        default="verified_email",
+        validation_alias=AliasChoices(
+            "SSO_ACCOUNT_LINKING", "OIDC_ACCOUNT_LINKING", "sso_account_linking"
+        ),
+    )
+    sso_auto_provision: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "SSO_AUTO_PROVISION", "OIDC_AUTO_PROVISION", "sso_auto_provision"
+        ),
+    )
+    sso_session_ttl_hours: int = Field(
+        default=12,
+        validation_alias=AliasChoices(
+            "SSO_SESSION_TTL_HOURS", "OIDC_SESSION_TTL_HOURS", "sso_session_ttl_hours"
+        ),
+    )
+    sso_authorization_endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "SSO_AUTHORIZATION_ENDPOINT",
+            "OIDC_AUTHORIZATION_ENDPOINT",
+            "sso_authorization_endpoint",
+        ),
+    )
+    sso_token_endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "SSO_TOKEN_ENDPOINT", "OIDC_TOKEN_ENDPOINT", "sso_token_endpoint"
+        ),
+    )
+    sso_jwks_uri: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SSO_JWKS_URI", "OIDC_JWKS_URI", "sso_jwks_uri"),
+    )
+    sso_userinfo_endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "SSO_USERINFO_ENDPOINT", "OIDC_USERINFO_ENDPOINT", "sso_userinfo_endpoint"
+        ),
+    )
+    sso_http_timeout: float = Field(
+        default=10.0,
+        validation_alias=AliasChoices("SSO_HTTP_TIMEOUT", "OIDC_HTTP_TIMEOUT", "sso_http_timeout"),
+    )
+    sso_state_ttl_seconds: int = Field(
+        default=600,
+        validation_alias=AliasChoices(
+            "SSO_STATE_TTL_SECONDS", "OIDC_STATE_TTL_SECONDS", "sso_state_ttl_seconds"
+        ),
+    )
+
+    # SCIM 2.0 provisioning (ADR-009 / issue #140).
+    scim_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("SCIM_ENABLED", "scim_enabled"),
+    )
+    scim_token_prefix: str = Field(
+        default="scim_",
+        validation_alias=AliasChoices("SCIM_TOKEN_PREFIX", "scim_token_prefix"),
     )
 
     # Budgets, limits and alerts (ADR-008, issues #135/#136).
@@ -533,6 +669,90 @@ class Settings(BaseSettings):
         cls, value: list[WorkloadIdentityPrincipal]
     ) -> list[WorkloadIdentityPrincipal]:
         return validate_workload_identities(value)
+
+    @field_validator("sso_preset", mode="after")
+    @classmethod
+    def _validate_sso_preset(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"generic", "entra", "okta"}:
+            raise ValueError("SSO_PRESET must be generic, entra or okta")
+        return cleaned
+
+    @field_validator("sso_account_linking", mode="after")
+    @classmethod
+    def _validate_sso_linking(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"verified_email", "disabled"}:
+            raise ValueError("SSO_ACCOUNT_LINKING must be verified_email or disabled")
+        return cleaned
+
+    @field_validator("sso_group_role_map", mode="before")
+    @classmethod
+    def _parse_group_role_map(cls, value: object) -> object:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"SSO_GROUP_ROLE_MAP_JSON is not valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("SSO_GROUP_ROLE_MAP_JSON must be a JSON object")
+            return parsed
+        if not isinstance(value, dict):
+            raise ValueError("SSO_GROUP_ROLE_MAP_JSON must be a JSON object")
+        return value
+
+    @field_validator("sso_allowed_email_domains", mode="before")
+    @classmethod
+    def _parse_allowed_email_domains(cls, value: object) -> object:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"SSO_ALLOWED_EMAIL_DOMAINS is not valid JSON: {exc}") from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("SSO_ALLOWED_EMAIL_DOMAINS must be a list")
+                return parsed
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        return value
+
+    @field_validator("sso_allowed_email_domains", mode="after")
+    @classmethod
+    def _normalize_allowed_email_domains(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("SSO_ALLOWED_EMAIL_DOMAINS entries must be non-empty strings")
+            domain = item.strip().lower().lstrip("@")
+            if "@" in domain or "/" in domain or " " in domain:
+                raise ValueError("SSO_ALLOWED_EMAIL_DOMAINS entries must be domain names")
+            if domain not in cleaned:
+                cleaned.append(domain)
+        return cleaned
+
+    @field_validator("sso_default_org_role", mode="after")
+    @classmethod
+    def _validate_default_org_role(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in {"owner", "admin", "viewer", "member"}:
+            raise ValueError("SSO_DEFAULT_ORG_ROLE must be owner, admin, viewer, member or unset")
+        return cleaned
+
+    @field_validator("sso_session_ttl_hours", mode="after")
+    @classmethod
+    def _validate_sso_session_ttl(cls, value: int) -> int:
+        if value < 1 or value > 24 * 30:
+            raise ValueError("SSO_SESSION_TTL_HOURS must be between 1 and 720")
+        return value
 
     @property
     def database_url_str(self) -> str | None:

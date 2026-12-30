@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import secrets
@@ -19,6 +20,7 @@ from typing import Any, cast
 import yaml  # type: ignore[import-untyped]
 
 from opengateway.config import Settings, get_settings
+from opengateway.control_plane import oidc
 from opengateway.control_plane.constants import (
     ADMIN_KEY_PRESETS,
     KEY_KINDS,
@@ -42,12 +44,15 @@ from opengateway.control_plane.store import (
     control_plane_store_from_settings,
 )
 from opengateway.errors import (
+    EmailTakenError,
     InvalidApiKeyError,
     KeyDisabledError,
     KeyExpiredError,
+    ManagedByScimError,
     PermissionDeniedError,
     ReviewRequiredError,
     SessionRequiredError,
+    SsoRequiredError,
 )
 from opengateway.keys import generate_key
 
@@ -1263,6 +1268,7 @@ class ControlPlaneService:
                 "email": email,
                 "name": name,
                 "status": "active",
+                "managed_by": "manual",
                 "created_at": now,
                 "updated_at": now,
             }
@@ -1318,6 +1324,8 @@ class ControlPlaneService:
             user = state["users"].get(user_id)
             if user is None:
                 raise ControlPlaneNotFoundError("user not found")
+            if user.get("managed_by") == "scim":
+                raise ManagedByScimError("user is managed by SCIM; update it through the SCIM API")
             changes: dict[str, Any] = {}
             if name is not None:
                 cleaned = _string(name, "name")
@@ -1361,6 +1369,19 @@ class ControlPlaneService:
         def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             if workspace_id is not None:
                 self._require_workspace(state, workspace_id)
+            for existing in state["users"].values():
+                if existing.get("email") == email:
+                    if existing.get("managed_by") == "scim":
+                        raise ManagedByScimError(
+                            "email belongs to a SCIM-managed user; manage access through SCIM"
+                        )
+                    raise EmailTakenError("a user with this email already exists")
+            for existing_invite in state["invites"].values():
+                if (
+                    existing_invite.get("email") == email
+                    and _invite_status(existing_invite, _now()) == "pending"
+                ):
+                    raise EmailTakenError("a pending invite for this email already exists")
             invite = {
                 "id": _new_id("inv"),
                 "email": email,
@@ -1457,12 +1478,17 @@ class ControlPlaneService:
                 if candidate.get("email") == email:
                     user = candidate
                     break
+            if user is not None and user.get("managed_by") == "scim":
+                raise ManagedByScimError(
+                    "email belongs to a SCIM-managed user; manage access through SCIM"
+                )
             if user is None:
                 user = {
                     "id": _new_id("usr"),
                     "email": email,
                     "name": (name or invite.get("name") or "").strip(),
                     "status": "active",
+                    "managed_by": "manual",
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -2288,7 +2314,13 @@ class ControlPlaneService:
         name: str | None = None,
         role: str = "owner",
         ttl_hours: int = 12,
+        _allow_sso_bypass: bool = False,
     ) -> dict[str, Any]:
+        if not _allow_sso_bypass and self._sso_requires_sso():
+            raise SsoRequiredError(
+                "local session sign-in is disabled because SSO is required; "
+                "use OIDC SSO or the audited break-glass recovery endpoint"
+            )
         if actor.kind == "root":
             pass
         elif actor.session:
@@ -2325,6 +2357,7 @@ class ControlPlaneService:
                     "email": bootstrap_email,
                     "name": (name or "Dashboard owner").strip(),
                     "status": "active",
+                    "managed_by": "manual",
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -2450,8 +2483,1331 @@ class ControlPlaneService:
                 "granting workspace_admin role",
                 "creating/rotating/revoking admin keys",
                 "applying policy files",
+                "changing SSO sign-in settings",
+                "creating/rotating/revoking SCIM tokens",
+                "releasing a SCIM disable hold",
             ],
         }
+
+    # ── OIDC SSO ─────────────────────────────────────────────────────────
+
+    def _sso_effective_settings(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        if state is None:
+            with _STATE_LOCK:
+                state = self._load()
+        stored = state.get("sso") or {}
+        settings = self.settings
+
+        def pick(key: str, fallback: Any) -> Any:
+            value = stored.get(key)
+            return fallback if value is None else value
+
+        raw_map = pick("group_role_map", settings.sso_group_role_map)
+        try:
+            group_role_map = oidc.normalize_group_role_map(raw_map)
+        except ValueError as exc:
+            raise ControlPlaneValidationError(str(exc)) from exc
+        raw_domains = pick("allowed_email_domains", settings.sso_allowed_email_domains)
+        if not isinstance(raw_domains, list):
+            raise ControlPlaneValidationError("allowed_email_domains must be a list of domains")
+        domains: list[str] = []
+        for item in raw_domains:
+            if not isinstance(item, str) or not item.strip():
+                raise ControlPlaneValidationError(
+                    "allowed_email_domains entries must be non-empty strings"
+                )
+            domain = item.strip().lower().lstrip("@")
+            if "@" in domain or "/" in domain or " " in domain:
+                raise ControlPlaneValidationError("allowed_email_domains entries must be domains")
+            if domain not in domains:
+                domains.append(domain)
+        default_role = pick("default_org_role", settings.sso_default_org_role)
+        if default_role == "":
+            default_role = None
+        if default_role is not None and default_role not in ORG_ROLES:
+            raise ControlPlaneValidationError("default_org_role must be a valid org role")
+        groups_claim = pick("groups_claim", settings.sso_groups_claim)
+        if not isinstance(groups_claim, str) or not groups_claim.strip():
+            raise ControlPlaneValidationError("groups_claim must be a non-empty string")
+        return {
+            "require_sso": bool(pick("require_sso", settings.sso_require_sso)),
+            "group_role_map": group_role_map,
+            "allowed_email_domains": domains,
+            "default_org_role": default_role,
+            "groups_claim": groups_claim.strip(),
+        }
+
+    def _sso_requires_sso(self) -> bool:
+        try:
+            return bool(self._sso_effective_settings()["require_sso"])
+        except Exception:
+            return bool(self.settings.sso_require_sso)
+
+    def _sso_provider_config(
+        self,
+        *,
+        redirect_uri: str,
+        settings: dict[str, Any] | None = None,
+    ) -> oidc.OIDCProviderConfig:
+        effective = settings or self._sso_effective_settings()
+        scopes = tuple(
+            part for part in self.settings.sso_scopes.replace(",", " ").split() if part
+        ) or ("openid", "profile", "email")
+        return oidc.OIDCProviderConfig(
+            provider_id="default",
+            preset=self.settings.sso_preset,
+            display_name=self.settings.sso_display_name,
+            issuer=self.settings.sso_issuer or "",
+            client_id=self.settings.sso_client_id or "",
+            client_secret=self.settings.sso_client_secret,
+            redirect_uri=redirect_uri,
+            scopes=scopes,
+            groups_claim=str(effective["groups_claim"]),
+            authorization_endpoint=self.settings.sso_authorization_endpoint,
+            token_endpoint=self.settings.sso_token_endpoint,
+            jwks_uri=self.settings.sso_jwks_uri,
+            userinfo_endpoint=self.settings.sso_userinfo_endpoint,
+            timeout=self.settings.sso_http_timeout,
+        )
+
+    def _sso_settings_public(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        effective = self._sso_effective_settings(state)
+        provider = self._sso_provider_config(
+            redirect_uri=self.settings.sso_redirect_uri or "", settings=effective
+        )
+        return {
+            "enabled": bool(self.settings.sso_enabled and oidc.configured(provider)),
+            "configured": oidc.configured(provider),
+            "preset": provider.preset,
+            "presets": oidc.PROVIDER_PRESETS,
+            "display_name": provider.display_name,
+            "issuer": provider.issuer or None,
+            "client_id": provider.client_id or None,
+            "client_secret_configured": bool(provider.client_secret),
+            "redirect_uri": provider.redirect_uri or None,
+            "post_login_redirect": self.settings.sso_post_login_redirect,
+            "scopes": list(provider.scopes),
+            "account_linking": self.settings.sso_account_linking,
+            "auto_provision": self.settings.sso_auto_provision,
+            "session_ttl_hours": self.settings.sso_session_ttl_hours,
+            "recovery_endpoint": "/admin/v1/sso/recovery",
+            **effective,
+        }
+
+    def sso_public_config(self) -> dict[str, Any]:
+        return self._sso_settings_public()
+
+    def sso_settings(self) -> dict[str, Any]:
+        return self._sso_settings_public()
+
+    def begin_sso_login(self, *, redirect_uri: str | None = None) -> dict[str, Any]:
+        if not self.settings.sso_enabled:
+            raise ControlPlaneValidationError("SSO is disabled")
+        with _STATE_LOCK:
+            state = self._load()
+        effective = self._sso_effective_settings(state)
+        target_redirect = redirect_uri or self.settings.sso_redirect_uri
+        if not target_redirect:
+            raise ControlPlaneValidationError(
+                "SSO_REDIRECT_URI is required or redirect_uri must be supplied"
+            )
+        config = self._sso_provider_config(redirect_uri=target_redirect, settings=effective)
+        if not oidc.configured(config):
+            raise ControlPlaneValidationError("SSO is not configured")
+        try:
+            discovery = oidc.discover(config)
+        except oidc.OIDCError as exc:
+            raise ControlPlaneValidationError(str(exc)) from exc
+        state_token = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(24)
+        verifier = secrets.token_urlsafe(48)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        now_dt = _now()
+        now = _iso(now_dt)
+        expires = _iso(now_dt + timedelta(seconds=self.settings.sso_state_ttl_seconds))
+        request_id = _new_id("ssoauth")
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            requests_map = state.setdefault("sso_auth_requests", {})
+            for key, item in list(requests_map.items()):
+                try:
+                    stale = _parse_timestamp(str(item.get("expires_at"))) < now_dt - timedelta(
+                        hours=1
+                    )
+                except Exception:
+                    stale = True
+                if stale:
+                    requests_map.pop(key, None)
+            requests_map[request_id] = {
+                "id": request_id,
+                "state_hash": _hash_secret(state_token),
+                "nonce": nonce,
+                "code_verifier": verifier,
+                "redirect_uri": target_redirect,
+                "issuer": oidc.normalize_issuer(config.issuer),
+                "created_at": now,
+                "expires_at": expires,
+                "used_at": None,
+            }
+            self._audit(
+                state,
+                None,
+                "sso.login.begin",
+                "sso_auth_request",
+                request_id,
+                details={"issuer": oidc.normalize_issuer(config.issuer)},
+            )
+            return {"id": request_id}
+
+        self._atomic(_mutate)
+        url = oidc.build_authorization_url(
+            discovery=discovery,
+            config=config,
+            state=state_token,
+            nonce=nonce,
+            code_challenge=challenge,
+        )
+        return {
+            "authorization_url": url,
+            "state": state_token,
+            "expires_at": expires,
+        }
+
+    def complete_sso_login(self, *, code: str, state: str) -> dict[str, Any]:
+        code = _string(code, "code")
+        state = _string(state, "state")
+        state_hash = _hash_secret(state)
+        now_dt = _now()
+
+        def _consume(state_doc: dict[str, Any]) -> dict[str, Any]:
+            record = None
+            for candidate in state_doc.get("sso_auth_requests", {}).values():
+                if candidate.get("state_hash") == state_hash:
+                    record = candidate
+                    break
+            if record is None or record.get("used_at") is not None:
+                raise ControlPlaneValidationError("invalid or already used SSO state")
+            if _parse_timestamp(str(record.get("expires_at"))) <= now_dt:
+                raise ControlPlaneValidationError("SSO authorization request has expired")
+            record["used_at"] = self._now_iso()
+            return dict(record)
+
+        auth_request = self._atomic(_consume)
+        if not self.settings.sso_enabled:
+            raise ControlPlaneValidationError("SSO is disabled")
+        with _STATE_LOCK:
+            state_doc = self._load()
+        effective = self._sso_effective_settings(state_doc)
+        config = self._sso_provider_config(
+            redirect_uri=str(auth_request["redirect_uri"]), settings=effective
+        )
+        if not oidc.configured(config):
+            raise ControlPlaneValidationError("SSO is not configured")
+        try:
+            discovery = oidc.discover(config)
+            token_payload = oidc.exchange_code(
+                discovery=discovery,
+                config=config,
+                code=code,
+                code_verifier=str(auth_request["code_verifier"]),
+            )
+            jwks = oidc.fetch_jwks(discovery=discovery, config=config)
+            claims = oidc.verify_id_token(
+                token=token_payload["id_token"],
+                jwks=jwks,
+                issuer=config.issuer,
+                client_id=config.client_id,
+                nonce=str(auth_request["nonce"]),
+            )
+            access_token = token_payload.get("access_token")
+            if isinstance(access_token, str) and access_token:
+                userinfo = oidc.fetch_userinfo(
+                    discovery=discovery, config=config, access_token=access_token
+                )
+                if userinfo:
+                    claims = {**userinfo, **claims}
+        except oidc.OIDCError as exc:
+            raise ControlPlaneValidationError(str(exc)) from exc
+
+        email_claim = claims.get("email") or claims.get("preferred_username")
+        if not isinstance(email_claim, str) or not email_claim.strip():
+            raise ControlPlaneValidationError("OIDC provider did not return an email address")
+        try:
+            email = _require_email(email_claim)
+        except ControlPlaneValidationError as exc:
+            raise ControlPlaneValidationError("OIDC provider returned an invalid email") from exc
+        email_verified_raw = claims.get("email_verified")
+        email_verified = email_verified_raw is True or str(email_verified_raw).lower() == "true"
+        if str(email_verified_raw).lower() == "false":
+            raise ControlPlaneValidationError("OIDC email address is not verified")
+        domains = effective["allowed_email_domains"]
+        if domains:
+            domain = email.rsplit("@", 1)[-1]
+            if domain not in domains:
+                raise PermissionDeniedError("email domain is not allowed by SSO policy")
+        raw_groups = claims.get(effective["groups_claim"])
+        if isinstance(raw_groups, str):
+            groups = [raw_groups]
+        elif isinstance(raw_groups, list):
+            groups = [str(item) for item in raw_groups if isinstance(item, (str, int))]
+        else:
+            groups = []
+        grouped: list[str] = []
+        for group in groups:
+            if group not in grouped:
+                grouped.append(group)
+        subject = str(claims["sub"])
+        issuer = oidc.normalize_issuer(config.issuer)
+        display_name = claims.get("name")
+        if not isinstance(display_name, str) or not display_name.strip():
+            given = str(claims.get("given_name") or "").strip()
+            family = str(claims.get("family_name") or "").strip()
+            display_name = " ".join(part for part in (given, family) if part) or email.split("@")[0]
+        display_name = display_name.strip()
+        group_map = effective["group_role_map"]
+        desired_roles: list[tuple[str, str, str | None]] = []
+        for group in grouped:
+            mapping = group_map.get(group)
+            if not mapping:
+                continue
+            if mapping.get("org_role"):
+                desired_roles.append(("org", mapping["org_role"], None))
+            if mapping.get("workspace_role") and mapping.get("workspace_id"):
+                desired_roles.append(
+                    ("workspace", mapping["workspace_role"], mapping["workspace_id"])
+                )
+        if not any(scope == "org" for scope, _role, _ws in desired_roles):
+            default_role = effective["default_org_role"]
+            if default_role:
+                desired_roles.append(("org", default_role, None))
+
+        session_token = f"sess_{secrets.token_urlsafe(32)}"
+        now = _iso(now_dt)
+        expires = _iso(now_dt + timedelta(hours=self.settings.sso_session_ttl_hours))
+
+        def _mutate(state_doc: dict[str, Any]) -> dict[str, Any]:
+            identity = None
+            for candidate in state_doc.get("sso_identities", {}).values():
+                if (
+                    oidc.normalize_issuer(str(candidate.get("issuer") or "")) == issuer
+                    and candidate.get("subject") == subject
+                ):
+                    identity = candidate
+                    break
+            user = None
+            if identity is not None:
+                user = state_doc["users"].get(identity.get("user_id"))
+                if user is None:
+                    raise PermissionDeniedError("linked SSO user no longer exists")
+                if user.get("status") != "active":
+                    raise PermissionDeniedError("user is disabled")
+            else:
+                for candidate in state_doc["users"].values():
+                    if candidate.get("email") == email:
+                        user = candidate
+                        break
+                if user is not None:
+                    if user.get("status") != "active":
+                        raise PermissionDeniedError("user is disabled")
+                    if self.settings.sso_account_linking != "verified_email" or not email_verified:
+                        raise EmailTakenError(
+                            "email is already linked to another user; enable verified email "
+                            "account linking or link the identity explicitly"
+                        )
+                else:
+                    if not self.settings.sso_auto_provision:
+                        raise PermissionDeniedError("user is not provisioned")
+                    user = {
+                        "id": _new_id("usr"),
+                        "email": email,
+                        "name": display_name,
+                        "status": "active",
+                        "managed_by": "oidc",
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    state_doc["users"][user["id"]] = user
+                identity = {
+                    "id": _new_id("ssoid"),
+                    "provider_id": config.provider_id,
+                    "issuer": issuer,
+                    "subject": subject,
+                    "user_id": user["id"],
+                    "email": email,
+                    "linked_at": now,
+                    "linked_via": "verified_email" if user.get("managed_by") != "oidc" else "auto",
+                    "last_login_at": now,
+                }
+                state_doc.setdefault("sso_identities", {})[identity["id"]] = identity
+                self._audit(
+                    state_doc,
+                    None,
+                    "sso.identity.link",
+                    "user",
+                    user["id"],
+                    details={
+                        "identity_id": identity["id"],
+                        "issuer": issuer,
+                        "email": email,
+                    },
+                )
+            if user.get("managed_by") != "scim":
+                if display_name and display_name != user.get("name"):
+                    user["name"] = display_name
+                if email != user.get("email"):
+                    taken = any(
+                        other.get("id") != user.get("id") and other.get("email") == email
+                        for other in state_doc["users"].values()
+                    )
+                    if not taken:
+                        user["email"] = email
+            user["oidc_groups"] = grouped
+            _refresh_user_groups(state_doc, user)
+            user["updated_at"] = now
+            identity["email"] = email
+            identity["last_login_at"] = now
+            actor = AdminPrincipal(
+                kind="sso",
+                id=str(identity["id"]),
+                label=email,
+                scopes=frozenset(),
+                session=False,
+                user_id=str(user["id"]),
+            )
+            _sync_source_roles(
+                state_doc,
+                str(user["id"]),
+                desired_roles,
+                source_prefix="sso:",
+                created_by=f"sso:{config.provider_id}",
+                actor=actor,
+                now=now,
+                audit=self._audit,
+            )
+            session = {
+                "id": _new_id("ses"),
+                "user_id": user["id"],
+                "token_hash": _hash_secret(session_token),
+                "created_at": now,
+                "expires_at": expires,
+                "revoked_at": None,
+                "created_by": f"sso:{identity['id']}",
+                "auth_method": "oidc",
+                "identity_id": identity["id"],
+            }
+            state_doc["sessions"][session["id"]] = session
+            self._audit(
+                state_doc,
+                actor,
+                "sso.login",
+                "user",
+                user["id"],
+                details={
+                    "identity_id": identity["id"],
+                    "issuer": issuer,
+                    "groups": grouped,
+                    "session_id": session["id"],
+                },
+            )
+            scopes, org_roles, workspace_scopes = self.session_scopes(
+                state_doc, str(user["id"]), now=now_dt
+            )
+            workspace_roles: dict[str, list[str]] = {}
+            for assignment in state_doc["role_assignments"].values():
+                if assignment.get("user_id") != user["id"]:
+                    continue
+                if assignment.get("scope") != "workspace":
+                    continue
+                if not _assignment_active(assignment, now_dt):
+                    continue
+                ws_id = str(assignment.get("workspace_id"))
+                workspace_roles.setdefault(ws_id, [])
+                role_name = str(assignment.get("role"))
+                if role_name not in workspace_roles[ws_id]:
+                    workspace_roles[ws_id].append(role_name)
+            for values in workspace_roles.values():
+                values.sort()
+            return {
+                "session_token": session_token,
+                "session": _public_session(session, now_dt),
+                "user": dict(user),
+                "scopes": sorted(scopes),
+                "org_roles": sorted(org_roles),
+                "workspace_roles": workspace_roles,
+                "workspace_scopes": {key: sorted(value) for key, value in workspace_scopes.items()},
+                "identity": dict(identity),
+                "redirect": self.settings.sso_post_login_redirect,
+            }
+
+        return self._atomic(_mutate)
+
+    def update_sso_settings(
+        self,
+        actor: AdminPrincipal,
+        changes: dict[str, Any],
+        *,
+        acknowledge: str | None = None,
+    ) -> dict[str, Any]:
+        self.require_dashboard_session(actor, require_org_admin=True)
+        allowed = {
+            "require_sso",
+            "group_role_map",
+            "allowed_email_domains",
+            "default_org_role",
+            "groups_claim",
+        }
+        unknown = set(changes) - allowed
+        if unknown:
+            raise ControlPlaneValidationError(f"unknown SSO settings: {', '.join(sorted(unknown))}")
+        if not changes:
+            raise ControlPlaneValidationError("no SSO settings changes supplied")
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            current = self._sso_effective_settings(state)
+            normalized: dict[str, Any] = {}
+            if "require_sso" in changes:
+                if not isinstance(changes["require_sso"], bool):
+                    raise ControlPlaneValidationError("require_sso must be a boolean")
+                normalized["require_sso"] = changes["require_sso"]
+            if "group_role_map" in changes:
+                try:
+                    mapping = oidc.normalize_group_role_map(changes["group_role_map"])
+                except ValueError as exc:
+                    raise ControlPlaneValidationError(str(exc)) from exc
+                for entry in mapping.values():
+                    ws_id = entry.get("workspace_id")
+                    if ws_id and ws_id not in state.get("workspaces", {}):
+                        raise ControlPlaneValidationError(
+                            f"group role map references unknown workspace: {ws_id}"
+                        )
+                normalized["group_role_map"] = mapping
+            if "allowed_email_domains" in changes:
+                raw_domains = changes["allowed_email_domains"]
+                if raw_domains is None:
+                    raw_domains = []
+                if not isinstance(raw_domains, list):
+                    raise ControlPlaneValidationError(
+                        "allowed_email_domains must be a list of domains"
+                    )
+                domains: list[str] = []
+                for item in raw_domains:
+                    if not isinstance(item, str) or not item.strip():
+                        raise ControlPlaneValidationError(
+                            "allowed_email_domains entries must be non-empty strings"
+                        )
+                    domain = item.strip().lower().lstrip("@")
+                    if "@" in domain or "/" in domain or " " in domain:
+                        raise ControlPlaneValidationError(
+                            "allowed_email_domains entries must be domains"
+                        )
+                    if domain not in domains:
+                        domains.append(domain)
+                normalized["allowed_email_domains"] = domains
+            if "default_org_role" in changes:
+                role = changes["default_org_role"]
+                if role is not None:
+                    if not isinstance(role, str) or role.strip() not in ORG_ROLES:
+                        raise ControlPlaneValidationError(
+                            f"default_org_role must be one of {', '.join(ORG_ROLES)} or null"
+                        )
+                    role = role.strip()
+                normalized["default_org_role"] = role
+            if "groups_claim" in changes:
+                claim = changes["groups_claim"]
+                if not isinstance(claim, str) or not claim.strip():
+                    raise ControlPlaneValidationError("groups_claim must be a non-empty string")
+                normalized["groups_claim"] = claim.strip()
+            diff: list[dict[str, Any]] = []
+            for field, new_value in normalized.items():
+                old_value = current.get(field)
+                if old_value != new_value:
+                    diff.append(
+                        {"scope": "sso", "field": field, "from": old_value, "to": new_value}
+                    )
+            if not diff:
+                return {"settings": self._sso_settings_public(state), "changes": []}
+            review = {
+                "operation": "sso.settings.update",
+                "target": {"type": "sso", "id": "default"},
+                "changes": diff,
+            }
+            digest = _digest(review)
+            if acknowledge is None or acknowledge != digest:
+                raise ReviewRequiredError(
+                    "SSO settings changes require confirmation with the review digest",
+                    review=review,
+                    digest=digest,
+                )
+            stored = state.setdefault("sso", {})
+            for field, value in normalized.items():
+                stored[field] = value
+            stored["updated_at"] = self._now_iso()
+            self._audit(
+                state,
+                actor,
+                "sso.settings.update",
+                "sso",
+                "default",
+                details={"changes": diff},
+                review_digest=digest,
+            )
+            return {"settings": self._sso_settings_public(state), "changes": diff}
+
+        return self._atomic(_mutate)
+
+    def list_sso_identities(self) -> dict[str, Any]:
+        with _STATE_LOCK:
+            state = self._load()
+            identities = [dict(item) for item in state.get("sso_identities", {}).values()]
+        identities.sort(key=lambda item: (str(item.get("linked_at")), str(item.get("id"))))
+        return {"identities": identities}
+
+    def unlink_sso_identity(self, actor: AdminPrincipal, identity_id: str) -> dict[str, Any]:
+        self.require_dashboard_session(actor, require_org_admin=True)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            identity = state.get("sso_identities", {}).get(identity_id)
+            if identity is None:
+                raise ControlPlaneNotFoundError("SSO identity not found")
+            state["sso_identities"].pop(identity_id, None)
+            self._audit(
+                state,
+                actor,
+                "sso.identity.unlink",
+                "sso_identity",
+                identity_id,
+                details={"user_id": identity.get("user_id"), "issuer": identity.get("issuer")},
+            )
+            return dict(identity)
+
+        return self._atomic(_mutate)
+
+    def create_recovery_session(
+        self, actor: AdminPrincipal, *, reason: str, confirm: str
+    ) -> dict[str, Any]:
+        if actor.kind != "root":
+            raise PermissionDeniedError("root key is required for break-glass recovery")
+        if confirm != "break-glass":
+            raise ControlPlaneValidationError("confirm must be 'break-glass' for recovery")
+        reason = _string(reason, "reason", max_length=500)
+        result = self.create_session(
+            actor,
+            role="owner",
+            ttl_hours=1,
+            _allow_sso_bypass=True,
+        )
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            session_id = result.get("session", {}).get("id")
+            self._audit(
+                state,
+                actor,
+                "sso.recovery",
+                "session",
+                session_id,
+                details={"reason": reason, "auth_method": "recovery"},
+            )
+            return result
+
+        self._atomic(_mutate)
+        result["recovery"] = True
+        return result
+
+    # ── SCIM 2.0 provisioning ────────────────────────────────────────────
+
+    def create_scim_token(
+        self,
+        actor: AdminPrincipal,
+        *,
+        name: str = "scim",
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        self.require_dashboard_session(actor, require_org_admin=True)
+        name = _string(name or "scim", "name")
+        expiry = _optional_timestamp(expires_at)
+        prefix = self.settings.scim_token_prefix or "scim_"
+        secret = f"{prefix}{secrets.token_urlsafe(32)}"
+        now = self._now_iso()
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            record = {
+                "id": _new_id("scimtok"),
+                "name": name,
+                "token_hash": _hash_secret(secret),
+                "fingerprint": _fingerprint(secret),
+                "status": "active",
+                "expires_at": expiry,
+                "created_at": now,
+                "updated_at": now,
+                "rotated_at": None,
+                "revoked_at": None,
+                "created_by": actor.id,
+            }
+            state.setdefault("scim_tokens", {})[record["id"]] = record
+            self._audit(
+                state,
+                actor,
+                "scim_token.create",
+                "scim_token",
+                record["id"],
+                details={"name": name, "expires_at": expiry},
+            )
+            result = _public_scim_token(record, _now())
+            result["token"] = secret
+            return result
+
+        return self._atomic(_mutate)
+
+    def list_scim_tokens(
+        self,
+        *,
+        status: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        if status is not None and status not in {"active", "revoked", "expired"}:
+            raise ControlPlaneValidationError("invalid SCIM token status filter")
+        now = _now()
+        with _STATE_LOCK:
+            state = self._load()
+            items = []
+            for record in state.get("scim_tokens", {}).values():
+                computed = _scim_token_effective_status(record, now)
+                if status is not None and computed != status:
+                    continue
+                public = _public_scim_token(record, now)
+                public["status"] = computed
+                items.append(public)
+        items.sort(key=lambda item: (str(item.get("created_at")), str(item.get("id"))))
+        page, next_cursor = _paginate(items, cursor=cursor, limit=limit)
+        return {"scim_tokens": page, "next_cursor": next_cursor}
+
+    def rotate_scim_token(self, actor: AdminPrincipal, token_id: str) -> dict[str, Any]:
+        self.require_dashboard_session(actor, require_org_admin=True)
+        prefix = self.settings.scim_token_prefix or "scim_"
+        secret = f"{prefix}{secrets.token_urlsafe(32)}"
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            record = state.get("scim_tokens", {}).get(token_id)
+            if record is None:
+                raise ControlPlaneNotFoundError("SCIM token not found")
+            if _scim_token_effective_status(record, _now()) == "revoked":
+                raise ControlPlaneValidationError("revoked SCIM tokens cannot be rotated")
+            now = self._now_iso()
+            record["token_hash"] = _hash_secret(secret)
+            record["fingerprint"] = _fingerprint(secret)
+            record["updated_at"] = now
+            record["rotated_at"] = now
+            self._audit(state, actor, "scim_token.rotate", "scim_token", token_id)
+            result = _public_scim_token(record, _now())
+            result["token"] = secret
+            return result
+
+        return self._atomic(_mutate)
+
+    def revoke_scim_token(self, actor: AdminPrincipal, token_id: str) -> dict[str, Any]:
+        self.require_dashboard_session(actor, require_org_admin=True)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            record = state.get("scim_tokens", {}).get(token_id)
+            if record is None:
+                raise ControlPlaneNotFoundError("SCIM token not found")
+            if record.get("status") != "revoked":
+                record["status"] = "revoked"
+                record["revoked_at"] = self._now_iso()
+                record["updated_at"] = self._now_iso()
+                self._audit(state, actor, "scim_token.revoke", "scim_token", token_id)
+            return _public_scim_token(record, _now())
+
+        return self._atomic(_mutate)
+
+    def authenticate_scim_token(self, token: str) -> dict[str, Any] | None:
+        token_hash = _hash_secret(token)
+        now = _now()
+        with _STATE_LOCK:
+            state = self._load()
+            for record in state.get("scim_tokens", {}).values():
+                if record.get("token_hash") != token_hash:
+                    continue
+                if _scim_token_effective_status(record, now) != "active":
+                    return None
+                return _public_scim_token(record, now)
+        return None
+
+    def _scim_actor(self, token: dict[str, Any]) -> AdminPrincipal:
+        return AdminPrincipal(
+            kind="scim_token",
+            id=str(token.get("id")),
+            label=str(token.get("name") or token.get("id")),
+            scopes=frozenset({"scim:provision"}),
+            session=False,
+        )
+
+    def scim_create_user(self, token: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        parsed = _parse_scim_user_payload(payload, require_all=True)
+        actor = self._scim_actor(token)
+        now = self._now_iso()
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            for existing in state["users"].values():
+                if existing.get("email") == parsed["email"]:
+                    raise EmailTakenError("a user with this email already exists")
+                if (
+                    parsed.get("external_id")
+                    and existing.get("scim_external_id") == parsed["external_id"]
+                ):
+                    raise EmailTakenError("a user with this externalId already exists")
+            user = {
+                "id": _new_id("usr"),
+                "email": parsed["email"],
+                "name": parsed.get("name") or parsed["email"].split("@")[0],
+                "status": "active" if parsed["active"] else "disabled",
+                "managed_by": "scim",
+                "scim_external_id": parsed.get("external_id"),
+                "scim_user_name": parsed["user_name"],
+                "scim_given_name": parsed.get("given_name"),
+                "scim_family_name": parsed.get("family_name"),
+                "scim_active": bool(parsed["active"]),
+                "created_at": now,
+                "updated_at": now,
+            }
+            if not parsed["active"]:
+                user["disable_hold"] = _new_disable_hold(
+                    reason="scim_created_inactive", actor_id=actor.id, now=now
+                )
+            state["users"][user["id"]] = user
+            self._audit(
+                state,
+                actor,
+                "scim.user.create",
+                "user",
+                user["id"],
+                details={
+                    "email": user["email"],
+                    "active": parsed["active"],
+                    "external_id": user.get("scim_external_id"),
+                },
+            )
+            return _scim_user_resource(user, state)
+
+        return self._atomic(_mutate)
+
+    def scim_list_users(
+        self,
+        *,
+        filter_expr: str | None = None,
+        start_index: int = 1,
+        count: int = 100,
+    ) -> dict[str, Any]:
+        attr, value = _parse_scim_filter(filter_expr)
+        if start_index < 1:
+            raise ControlPlaneValidationError("startIndex must be >= 1")
+        if count < 0 or count > 500:
+            raise ControlPlaneValidationError("count must be between 0 and 500")
+        with _STATE_LOCK:
+            state = self._load()
+            users = sorted(
+                state["users"].values(),
+                key=lambda item: (str(item.get("created_at")), str(item.get("id"))),
+            )
+            matched = [
+                _scim_user_resource(user, state)
+                for user in users
+                if _scim_user_matches(user, attr, value)
+            ]
+        total = len(matched)
+        page = matched[start_index - 1 : start_index - 1 + count] if count else []
+        return _scim_list_response(page, total, start_index)
+
+    def scim_get_user(self, user_id: str) -> dict[str, Any]:
+        with _STATE_LOCK:
+            state = self._load()
+            user = state["users"].get(user_id)
+            if user is None:
+                raise ControlPlaneNotFoundError("user not found")
+            return _scim_user_resource(user, state)
+
+    def scim_update_user(
+        self,
+        token: dict[str, Any],
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        patch: bool = False,
+    ) -> dict[str, Any]:
+        actor = self._scim_actor(token)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            user = state["users"].get(user_id)
+            if user is None:
+                raise ControlPlaneNotFoundError("user not found")
+            if user.get("managed_by") != "scim":
+                raise ControlPlaneValidationError("user is not managed by SCIM")
+            if patch:
+                updates = _apply_scim_user_patch(payload, user)
+            else:
+                parsed = _parse_scim_user_payload(payload, require_all=True)
+                updates = {
+                    "email": parsed["email"],
+                    "user_name": parsed["user_name"],
+                    "external_id": parsed.get("external_id"),
+                    "name": parsed.get("name"),
+                    "given_name": parsed.get("given_name"),
+                    "family_name": parsed.get("family_name"),
+                    "active": parsed["active"],
+                }
+            return self._apply_scim_user_updates(state, actor, user, updates, now=self._now_iso())
+
+        return self._atomic(_mutate)
+
+    def scim_deactivate_user(self, token: dict[str, Any], user_id: str) -> dict[str, Any]:
+        return self._scim_set_active(token, user_id, False)
+
+    def _scim_set_active(self, token: dict[str, Any], user_id: str, active: bool) -> dict[str, Any]:
+        actor = self._scim_actor(token)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            user = state["users"].get(user_id)
+            if user is None:
+                raise ControlPlaneNotFoundError("user not found")
+            if user.get("managed_by") != "scim":
+                raise ControlPlaneValidationError("user is not managed by SCIM")
+            return self._apply_scim_user_updates(
+                state, actor, user, {"active": active}, now=self._now_iso()
+            )
+
+        return self._atomic(_mutate)
+
+    def _apply_scim_user_updates(
+        self,
+        state: dict[str, Any],
+        actor: AdminPrincipal,
+        user: dict[str, Any],
+        updates: dict[str, Any],
+        *,
+        now: str,
+    ) -> dict[str, Any]:
+        changes: dict[str, Any] = {}
+        if "email" in updates and updates["email"] is not None:
+            email = _require_email(updates["email"])
+            if email != user.get("email"):
+                for other in state["users"].values():
+                    if other.get("id") != user.get("id") and other.get("email") == email:
+                        raise EmailTakenError("a user with this email already exists")
+                changes["email"] = {"from": user.get("email"), "to": email}
+                user["email"] = email
+        if updates.get("user_name") is not None:
+            user_name = _string(updates["user_name"], "userName")
+            if user_name != user.get("scim_user_name"):
+                changes["userName"] = {"from": user.get("scim_user_name"), "to": user_name}
+                user["scim_user_name"] = user_name
+        if "external_id" in updates:
+            ext = updates.get("external_id")
+            if ext != user.get("scim_external_id"):
+                if ext:
+                    for other in state["users"].values():
+                        if (
+                            other.get("id") != user.get("id")
+                            and other.get("scim_external_id") == ext
+                        ):
+                            raise EmailTakenError("a user with this externalId already exists")
+                changes["externalId"] = {"from": user.get("scim_external_id"), "to": ext}
+                user["scim_external_id"] = ext
+        if updates.get("name") is not None and updates["name"] != user.get("name"):
+            changes["name"] = {"from": user.get("name"), "to": updates["name"]}
+            user["name"] = updates["name"]
+        if "given_name" in updates and updates["given_name"] != user.get("scim_given_name"):
+            user["scim_given_name"] = updates["given_name"]
+            changes["givenName"] = {"from": None, "to": updates["given_name"]}
+        if "family_name" in updates and updates["family_name"] != user.get("scim_family_name"):
+            user["scim_family_name"] = updates["family_name"]
+            changes["familyName"] = {"from": None, "to": updates["family_name"]}
+        if updates.get("active") is not None:
+            active = bool(updates["active"])
+            if active != bool(user.get("scim_active", user.get("status") == "active")):
+                changes["active"] = {
+                    "from": bool(user.get("scim_active", user.get("status") == "active")),
+                    "to": active,
+                }
+            user["scim_active"] = active
+            if not active:
+                user["status"] = "disabled"
+                hold = user.get("disable_hold")
+                if not isinstance(hold, dict) or not hold.get("active"):
+                    user["disable_hold"] = _new_disable_hold(
+                        reason="scim_disable", actor_id=actor.id, now=now
+                    )
+                    changes["disable_hold"] = {"from": None, "to": "active"}
+                else:
+                    changes["disable_hold"] = {"from": "active", "to": "active"}
+            else:
+                hold = user.get("disable_hold")
+                if isinstance(hold, dict) and hold.get("active"):
+                    # The hold survives IdP re-activation until explicitly released.
+                    user["status"] = "disabled"
+                    changes["disable_hold"] = {"from": "active", "to": "active (held)"}
+                else:
+                    user["status"] = "active"
+        user["updated_at"] = now
+        self._audit(state, actor, "scim.user.update", "user", user["id"], details=changes)
+        return _scim_user_resource(user, state)
+
+    def release_user_disable_hold(self, actor: AdminPrincipal, user_id: str) -> dict[str, Any]:
+        self.require_dashboard_session(actor, require_org_admin=True)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            user = state["users"].get(user_id)
+            if user is None:
+                raise ControlPlaneNotFoundError("user not found")
+            hold = user.get("disable_hold")
+            if not isinstance(hold, dict) or not hold.get("active"):
+                raise ControlPlaneValidationError("user has no active disable hold")
+            now = self._now_iso()
+            hold["active"] = False
+            hold["released_at"] = now
+            hold["released_by"] = actor.id
+            if user.get("scim_active") is False:
+                user["status"] = "disabled"
+            else:
+                user["status"] = "active"
+            user["updated_at"] = now
+            self._audit(
+                state,
+                actor,
+                "user.disable_hold.release",
+                "user",
+                user_id,
+                details={"hold_id": hold.get("id"), "status": user["status"]},
+            )
+            return dict(user)
+
+        return self._atomic(_mutate)
+
+    def list_disable_holds(self, *, active: bool | None = None) -> dict[str, Any]:
+        with _STATE_LOCK:
+            state = self._load()
+            items = []
+            for user in state["users"].values():
+                hold = user.get("disable_hold")
+                if not isinstance(hold, dict):
+                    continue
+                is_active = bool(hold.get("active"))
+                if active is not None and is_active != active:
+                    continue
+                items.append(
+                    {
+                        "user_id": user["id"],
+                        "email": user.get("email"),
+                        "status": user.get("status"),
+                        "managed_by": user.get("managed_by"),
+                        "hold": dict(hold),
+                    }
+                )
+        items.sort(key=lambda item: str(item["user_id"]))
+        return {"disable_holds": items}
+
+    def scim_create_group(self, token: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        parsed = _parse_scim_group_payload(payload, require_all=True)
+        actor = self._scim_actor(token)
+        now = self._now_iso()
+        group_id = _new_id("grp")
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            member_ids = _resolve_scim_group_members(state, parsed["members"])
+            _validate_scim_group_role(state, parsed, allow_missing_workspace=False)
+            group = {
+                "id": group_id,
+                "display_name": parsed["display_name"],
+                "external_id": parsed.get("external_id"),
+                "member_ids": member_ids,
+                "role": parsed.get("role"),
+                "workspace_id": parsed.get("workspace_id"),
+                "default_budget": parsed.get("default_budget"),
+                "budget_id": None,
+                "managed_by": "scim",
+                "created_at": now,
+                "updated_at": now,
+            }
+            state.setdefault("scim_groups", {})[group["id"]] = group
+            self._sync_scim_group_state(state, actor, group, [], member_ids, now)
+            self._sync_scim_group_budget(state, actor, group)
+            self._audit(
+                state,
+                actor,
+                "scim.group.create",
+                "scim_group",
+                group["id"],
+                details={
+                    "display_name": group["display_name"],
+                    "role": group.get("role"),
+                    "workspace_id": group.get("workspace_id"),
+                    "members": member_ids,
+                },
+            )
+            return _scim_group_resource(group, state)
+
+        return self._atomic(_mutate)
+
+    def scim_list_groups(
+        self,
+        *,
+        filter_expr: str | None = None,
+        start_index: int = 1,
+        count: int = 100,
+    ) -> dict[str, Any]:
+        attr, value = _parse_scim_filter(filter_expr)
+        if start_index < 1:
+            raise ControlPlaneValidationError("startIndex must be >= 1")
+        if count < 0 or count > 500:
+            raise ControlPlaneValidationError("count must be between 0 and 500")
+        with _STATE_LOCK:
+            state = self._load()
+            groups = sorted(
+                state.get("scim_groups", {}).values(),
+                key=lambda item: (str(item.get("created_at")), str(item.get("id"))),
+            )
+            matched = [
+                _scim_group_resource(group, state)
+                for group in groups
+                if _scim_group_matches(group, attr, value)
+            ]
+        total = len(matched)
+        page = matched[start_index - 1 : start_index - 1 + count] if count else []
+        return _scim_list_response(page, total, start_index)
+
+    def scim_get_group(self, group_id: str) -> dict[str, Any]:
+        with _STATE_LOCK:
+            state = self._load()
+            group = state.get("scim_groups", {}).get(group_id)
+            if group is None:
+                raise ControlPlaneNotFoundError("group not found")
+            return _scim_group_resource(group, state)
+
+    def scim_update_group(
+        self,
+        token: dict[str, Any],
+        group_id: str,
+        payload: dict[str, Any],
+        *,
+        patch: bool = False,
+    ) -> dict[str, Any]:
+        actor = self._scim_actor(token)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            group = state.get("scim_groups", {}).get(group_id)
+            if group is None:
+                raise ControlPlaneNotFoundError("group not found")
+            if patch:
+                parsed = _apply_scim_group_patch(payload, group, state)
+                for key, value in parsed.items():
+                    group[key] = value
+            else:
+                parsed = _parse_scim_group_payload(payload, require_all=True)
+                group["display_name"] = parsed["display_name"]
+                group["external_id"] = parsed.get("external_id")
+                group["role"] = parsed.get("role")
+                group["workspace_id"] = parsed.get("workspace_id")
+                group["default_budget"] = parsed.get("default_budget")
+                parsed["members"] = parsed["members"]
+            old_members = _resolve_scim_group_members(state, group.get("member_ids") or [])
+            new_members = _resolve_scim_group_members(state, parsed["members"])
+            _validate_scim_group_role(state, group, allow_missing_workspace=False)
+            group["member_ids"] = new_members
+            group["updated_at"] = self._now_iso()
+            self._sync_scim_group_state(
+                state, actor, group, old_members, new_members, group["updated_at"]
+            )
+            self._sync_scim_group_budget(state, actor, group)
+            self._audit(
+                state,
+                actor,
+                "scim.group.update",
+                "scim_group",
+                group_id,
+                details={
+                    "display_name": group.get("display_name"),
+                    "added_members": sorted(set(new_members) - set(old_members)),
+                    "removed_members": sorted(set(old_members) - set(new_members)),
+                },
+            )
+            return _scim_group_resource(group, state)
+
+        return self._atomic(_mutate)
+
+    def scim_delete_group(self, token: dict[str, Any], group_id: str) -> None:
+        actor = self._scim_actor(token)
+
+        def _mutate(state: dict[str, Any]) -> None:
+            group = state.get("scim_groups", {}).get(group_id)
+            if group is None:
+                raise ControlPlaneNotFoundError("group not found")
+            old_members = list(group.get("member_ids") or [])
+            self._sync_scim_group_state(state, actor, group, old_members, [], self._now_iso())
+            self._sync_scim_group_budget(state, actor, group, delete=True)
+            state["scim_groups"].pop(group_id, None)
+            self._audit(state, actor, "scim.group.delete", "scim_group", group_id)
+
+        self._atomic(_mutate)
+
+    def _sync_scim_group_state(
+        self,
+        state: dict[str, Any],
+        actor: AdminPrincipal,
+        group: dict[str, Any],
+        old_members: list[str],
+        new_members: list[str],
+        now: str,
+    ) -> None:
+        group_id = str(group["id"])
+        affected = set(old_members) | set(new_members)
+        for user_id in affected:
+            user = state["users"].get(user_id)
+            if user is None:
+                continue
+            group_ids = [gid for gid in user.get("scim_group_ids", []) if gid != group_id]
+            if user_id in new_members:
+                group_ids.append(group_id)
+            user["scim_group_ids"] = sorted(set(group_ids))
+            _refresh_user_groups(state, user)
+            user["updated_at"] = now
+        role = group.get("role")
+        workspace_id = group.get("workspace_id")
+        if role:
+            scope = "workspace" if workspace_id else "org"
+            desired = {user_id: (scope, str(role), workspace_id) for user_id in new_members}
+        else:
+            desired = {}
+        for assignment in state["role_assignments"].values():
+            if assignment.get("group_id") != group_id:
+                continue
+            if _assignment_active(assignment, _now()):
+                key = str(assignment.get("user_id"))
+                match = desired.get(key)
+                if match is None or (
+                    match[0] != assignment.get("scope")
+                    or match[1] != assignment.get("role")
+                    or match[2] != assignment.get("workspace_id")
+                ):
+                    assignment["revoked_at"] = now
+                    assignment["updated_at"] = now
+                    if assignment.get("scope") == "org" and assignment.get("role") in {
+                        "owner",
+                        "admin",
+                    }:
+                        self._audit(
+                            state,
+                            actor,
+                            "role.revoke",
+                            "role_assignment",
+                            assignment.get("id"),
+                            details={
+                                "user_id": assignment.get("user_id"),
+                                "role": assignment.get("role"),
+                                "source": f"scim_group:{group_id}",
+                            },
+                        )
+        existing_active = set()
+        for assignment in state["role_assignments"].values():
+            if (
+                assignment.get("group_id") == group_id
+                and _assignment_active(assignment, _now())
+                and assignment.get("revoked_at") is None
+            ):
+                existing_active.add(str(assignment.get("user_id")))
+        for user_id, (scope, role_value, ws_id) in desired.items():
+            if user_id in existing_active:
+                continue
+            record = _create_role_record(
+                state,
+                user_id,
+                role=role_value,
+                scope=scope,
+                workspace_id=ws_id,
+                expires_at=None,
+                created_by=f"scim_group:{group_id}",
+                now=now,
+            )
+            state["role_assignments"][record["id"]]["group_id"] = group_id
+            self._audit(
+                state,
+                actor,
+                "role.assign",
+                "role_assignment",
+                record["id"],
+                details={
+                    "user_id": user_id,
+                    "role": role_value,
+                    "scope": scope,
+                    "workspace_id": ws_id,
+                    "source": f"scim_group:{group_id}",
+                },
+            )
+
+    def _sync_scim_group_budget(
+        self,
+        state: dict[str, Any],
+        actor: AdminPrincipal,
+        group: dict[str, Any],
+        *,
+        delete: bool = False,
+    ) -> None:
+        from opengateway.budgets import (
+            create_budget,
+            delete_budget,
+            get_budget,
+            update_budget,
+        )
+
+        budget_id = group.get("budget_id") or f"bgt_scim_{group['id']}"
+        spec = group.get("default_budget")
+        if delete or not spec:
+            if group.get("budget_id"):
+                with contextlib.suppress(Exception):
+                    delete_budget(str(group["budget_id"]))
+                group["budget_id"] = None
+            return
+        existing = get_budget(budget_id)
+        try:
+            if existing is None:
+                create_budget(
+                    scope="group",
+                    target=str(group["id"]),
+                    limit_usd=float(spec["limit_usd"]),
+                    window=str(spec.get("window") or "total"),
+                    on_limit=str(spec.get("on_limit") or "refuse"),
+                    unknown_price=spec.get("unknown_price"),
+                    thresholds=spec.get("thresholds"),
+                    budget_id=budget_id,
+                    metadata={
+                        "scim_group_id": group["id"],
+                        "display_name": group.get("display_name"),
+                    },
+                )
+            else:
+                update_budget(
+                    budget_id,
+                    limit_usd=float(spec["limit_usd"]),
+                    window=str(spec.get("window") or existing.window),
+                    on_limit=str(spec.get("on_limit") or existing.on_limit),
+                    unknown_price=spec.get("unknown_price"),
+                    thresholds=spec.get("thresholds"),
+                    target=str(group["id"]),
+                )
+        except Exception as exc:
+            raise ControlPlaneValidationError(f"invalid group default budget: {exc}") from exc
+        group["budget_id"] = budget_id
+        self._audit(
+            state,
+            actor,
+            "scim.group.budget",
+            "scim_group",
+            group["id"],
+            details={"budget_id": budget_id, "budget": spec},
+        )
 
     # ── Audit ────────────────────────────────────────────────────────────
 
@@ -2724,6 +4080,719 @@ def _public_session(session: dict[str, Any], now: datetime) -> dict[str, Any]:
         "expires_at": session.get("expires_at"),
         "revoked_at": session.get("revoked_at"),
     }
+
+
+# ── SSO and SCIM pure helpers ───────────────────────────────────────────────
+
+SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
+SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
+SCIM_EXTENSION_USER = "urn:opengateway:params:scim:schemas:extension:user:1.0:User"
+SCIM_EXTENSION_GROUP = "urn:opengateway:params:scim:schemas:extension:group:1.0:Group"
+SCIM_LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+SCIM_PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+
+
+def _new_disable_hold(*, reason: str, actor_id: str, now: str) -> dict[str, Any]:
+    return {
+        "id": _new_id("hold"),
+        "active": True,
+        "reason": reason,
+        "created_at": now,
+        "created_by": actor_id,
+        "released_at": None,
+        "released_by": None,
+    }
+
+
+def _refresh_user_groups(state: dict[str, Any], user: dict[str, Any]) -> None:
+    groups: list[str] = []
+    for name in user.get("oidc_groups") or []:
+        if isinstance(name, str) and name and name not in groups:
+            groups.append(name)
+    scim_groups = state.get("scim_groups", {})
+    for group_id in user.get("scim_group_ids") or []:
+        group = scim_groups.get(group_id)
+        if group is None:
+            continue
+        for value in (str(group["id"]), str(group.get("display_name") or "")):
+            if value and value not in groups:
+                groups.append(value)
+    user["groups"] = sorted(groups)
+
+
+def _sync_source_roles(
+    state: dict[str, Any],
+    user_id: str,
+    desired: list[tuple[str, str, str | None]],
+    *,
+    source_prefix: str,
+    created_by: str,
+    actor: AdminPrincipal,
+    now: str,
+    audit: Any,
+) -> None:
+    desired_set = set(desired)
+    existing_active: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+    for assignment in state["role_assignments"].values():
+        if assignment.get("user_id") != user_id:
+            continue
+        if not _assignment_active(assignment, _now()):
+            continue
+        key = (
+            str(assignment.get("scope")),
+            str(assignment.get("role")),
+            assignment.get("workspace_id"),
+        )
+        existing_active[key] = assignment
+        if not str(assignment.get("created_by") or "").startswith(source_prefix):
+            continue
+        if key not in desired_set:
+            assignment["revoked_at"] = now
+            assignment["updated_at"] = now
+            if assignment.get("scope") == "org" and assignment.get("role") in {"owner", "admin"}:
+                audit(
+                    state,
+                    actor,
+                    "role.revoke",
+                    "role_assignment",
+                    assignment.get("id"),
+                    details={
+                        "user_id": user_id,
+                        "role": assignment.get("role"),
+                        "source": created_by,
+                    },
+                )
+    for scope, role, workspace_id in sorted(
+        desired_set, key=lambda item: (item[0], item[1], item[2] or "")
+    ):
+        if (scope, role, workspace_id) in existing_active:
+            continue
+        if scope == "workspace":
+            workspace = state.get("workspaces", {}).get(workspace_id)
+            if workspace is None:
+                continue
+        record = _create_role_record(
+            state,
+            user_id,
+            role=role,
+            scope=scope,
+            workspace_id=workspace_id,
+            expires_at=None,
+            created_by=created_by,
+            now=now,
+        )
+        audit(
+            state,
+            actor,
+            "role.assign",
+            "role_assignment",
+            record["id"],
+            details={
+                "user_id": user_id,
+                "role": role,
+                "scope": scope,
+                "workspace_id": workspace_id,
+                "source": created_by,
+            },
+        )
+
+
+def _public_scim_token(record: dict[str, Any], now: datetime) -> dict[str, Any]:
+    return {
+        "id": record.get("id"),
+        "name": record.get("name"),
+        "fingerprint": record.get("fingerprint"),
+        "status": _scim_token_effective_status(record, now),
+        "expires_at": record.get("expires_at"),
+        "created_at": record.get("created_at"),
+        "updated_at": record.get("updated_at"),
+        "rotated_at": record.get("rotated_at"),
+        "revoked_at": record.get("revoked_at"),
+        "created_by": record.get("created_by"),
+    }
+
+
+def _scim_token_effective_status(record: dict[str, Any], now: datetime) -> str:
+    if record.get("status") == "revoked" or record.get("revoked_at") is not None:
+        return "revoked"
+    expires = record.get("expires_at")
+    if expires is not None and _parse_timestamp(str(expires)) <= now:
+        return "expired"
+    return "active"
+
+
+def _scim_bool(value: Any, field: str = "active") -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no"}:
+            return False
+    raise ControlPlaneValidationError(f"{field} must be a boolean")
+
+
+def _parse_scim_user_payload(payload: dict[str, Any], *, require_all: bool) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ControlPlaneValidationError("SCIM User payload must be an object")
+    emails = payload.get("emails")
+    email_value: Any = None
+    if isinstance(emails, list):
+        primary = None
+        for item in emails:
+            if isinstance(item, dict) and item.get("value"):
+                if item.get("primary") is True:
+                    primary = item.get("value")
+                    break
+                if primary is None:
+                    primary = item.get("value")
+        email_value = primary
+    elif isinstance(emails, dict):
+        email_value = emails.get("value")
+    user_name_raw = payload.get("userName")
+    if user_name_raw is None and email_value is not None:
+        user_name_raw = email_value
+    if user_name_raw is None and not require_all:
+        user_name_raw = payload.get("userName")
+    if not isinstance(user_name_raw, str) or not user_name_raw.strip():
+        raise ControlPlaneValidationError("SCIM userName is required")
+    user_name = user_name_raw.strip()
+    if email_value is None and "@" in user_name:
+        email_value = user_name
+    if not isinstance(email_value, str) or not email_value.strip():
+        raise ControlPlaneValidationError("SCIM User requires an email address")
+    email = _require_email(email_value)
+    name_obj = payload.get("name")
+    given: str | None = None
+    family: str | None = None
+    formatted: str | None = None
+    if isinstance(name_obj, dict):
+        raw_given = name_obj.get("givenName")
+        raw_family = name_obj.get("familyName")
+        raw_formatted = name_obj.get("formatted")
+        given = str(raw_given).strip() if isinstance(raw_given, str) and raw_given.strip() else None
+        family = (
+            str(raw_family).strip() if isinstance(raw_family, str) and raw_family.strip() else None
+        )
+        formatted = (
+            str(raw_formatted).strip()
+            if isinstance(raw_formatted, str) and raw_formatted.strip()
+            else None
+        )
+    display_name = payload.get("displayName")
+    name = (
+        str(display_name).strip()
+        if isinstance(display_name, str) and display_name.strip()
+        else (formatted or " ".join(part for part in (given, family) if part) or None)
+    )
+    external_id = payload.get("externalId")
+    if external_id is not None:
+        if not isinstance(external_id, str) or not external_id.strip():
+            raise ControlPlaneValidationError("externalId must be a non-empty string")
+        external_id = external_id.strip()
+    active_raw = payload.get("active", True)
+    active = _scim_bool(active_raw, "active")
+    return {
+        "email": email,
+        "user_name": user_name,
+        "external_id": external_id,
+        "name": name,
+        "given_name": given,
+        "family_name": family,
+        "active": active,
+    }
+
+
+def _apply_scim_user_patch(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ControlPlaneValidationError("SCIM PatchOp payload must be an object")
+    operations = payload.get("Operations", payload.get("operations"))
+    if not isinstance(operations, list):
+        raise ControlPlaneValidationError("SCIM PatchOp requires an Operations array")
+    updates: dict[str, Any] = {}
+    current_name = user.get("name") or ""
+    for operation in operations:
+        if not isinstance(operation, dict):
+            raise ControlPlaneValidationError("SCIM PatchOp operation must be an object")
+        op = str(operation.get("op") or "").strip().lower()
+        if op not in {"add", "replace", "remove"}:
+            raise ControlPlaneValidationError(f"unsupported SCIM patch op: {op}")
+        path = operation.get("path")
+        value = operation.get("value")
+        if path is None or str(path).strip() == "":
+            if not isinstance(value, dict):
+                raise ControlPlaneValidationError("pathless SCIM patch requires an object value")
+            for key, item in value.items():
+                _apply_scim_user_patch_field(updates, str(key), item, op, user, current_name)
+            continue
+        field = str(path).strip()
+        _apply_scim_user_patch_field(updates, field, value, op, user, current_name)
+    return updates
+
+
+def _apply_scim_user_patch_field(
+    updates: dict[str, Any],
+    field: str,
+    value: Any,
+    op: str,
+    user: dict[str, Any],
+    current_name: str,
+) -> None:
+    normalized = field.strip().lower()
+    compact = normalized.replace(" ", "")
+    if compact == "active":
+        if op == "remove":
+            updates["active"] = False
+        else:
+            updates["active"] = _scim_bool(value, "active")
+        return
+    if compact == "username":
+        if op == "remove":
+            raise ControlPlaneValidationError("userName cannot be removed")
+        if not isinstance(value, str) or not value.strip():
+            raise ControlPlaneValidationError("userName must be a non-empty string")
+        updates["user_name"] = value.strip()
+        if "@" in value:
+            updates["email"] = value.strip()
+        return
+    if compact == "externalid":
+        if op == "remove":
+            updates["external_id"] = None
+        elif not isinstance(value, str) or not value.strip():
+            raise ControlPlaneValidationError("externalId must be a non-empty string")
+        else:
+            updates["external_id"] = value.strip()
+        return
+    if compact == "displayname":
+        if op == "remove":
+            updates["name"] = ""
+        elif not isinstance(value, str):
+            raise ControlPlaneValidationError("displayName must be a string")
+        else:
+            updates["name"] = value.strip()
+        return
+    if compact in {"name.givenname", "name.familyname", "name.formatted"}:
+        if op == "remove":
+            value = None
+        elif not isinstance(value, str):
+            raise ControlPlaneValidationError(f"{field} must be a string")
+        else:
+            value = value.strip()
+        if compact == "name.givenname":
+            updates["given_name"] = value
+        elif compact == "name.familyname":
+            updates["family_name"] = value
+        else:
+            updates["name"] = value or current_name
+        return
+    if compact.startswith("name[") or compact == "name":
+        if isinstance(value, dict):
+            for key, item in value.items():
+                _apply_scim_user_patch_field(updates, f"name.{key}", item, op, user, current_name)
+            return
+        raise ControlPlaneValidationError(f"unsupported SCIM patch path: {field}")
+    if compact.startswith("emails"):
+        email_value: Any = None
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict) and item.get("value"):
+                    email_value = item.get("value")
+                    if item.get("primary") is True:
+                        break
+        elif isinstance(value, dict):
+            email_value = value.get("value")
+        elif isinstance(value, str):
+            email_value = value
+        if op == "remove":
+            raise ControlPlaneValidationError("email cannot be removed")
+        if not isinstance(email_value, str) or not email_value.strip():
+            raise ControlPlaneValidationError("emails must include a value")
+        updates["email"] = email_value.strip()
+        return
+    raise ControlPlaneValidationError(f"unsupported SCIM patch path: {field}")
+
+
+def _parse_scim_filter(filter_expr: str | None) -> tuple[str | None, str | None]:
+    import re
+
+    if filter_expr is None or not str(filter_expr).strip():
+        return None, None
+    match = re.fullmatch(
+        r'\s*([A-Za-z0-9_.]+)\s+eq\s+(?:"((?:[^"\\]|\\.)*)"|(true|false|\d+))\s*',
+        str(filter_expr),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        raise ControlPlaneValidationError(
+            "unsupported SCIM filter; only attr eq value is supported"
+        )
+    attr = match.group(1).lower()
+    if match.group(2) is not None:
+        value = match.group(2).replace('\\"', '"').replace("\\\\", "\\")
+    else:
+        value = match.group(3)
+    return attr, value
+
+
+def _scim_user_matches(user: dict[str, Any], attr: str | None, value: str | None) -> bool:
+    if attr is None:
+        return True
+    expected = (value or "").casefold()
+    if attr == "username":
+        return str(user.get("scim_user_name") or user.get("email") or "").casefold() == expected
+    if attr == "externalid":
+        return str(user.get("scim_external_id") or "").casefold() == expected
+    if attr in {"emails", "emails.value"}:
+        return str(user.get("email") or "").casefold() == expected
+    if attr in {"displayname", "name.formatted", "name"}:
+        return str(user.get("name") or "").casefold() == expected
+    if attr == "id":
+        return str(user.get("id") or "").casefold() == expected
+    if attr == "active":
+        actual = user.get("status") == "active"
+        return str(actual).lower() == expected
+    return False
+
+
+def _scim_group_matches(group: dict[str, Any], attr: str | None, value: str | None) -> bool:
+    if attr is None:
+        return True
+    expected = (value or "").casefold()
+    if attr == "displayname":
+        return str(group.get("display_name") or "").casefold() == expected
+    if attr == "externalid":
+        return str(group.get("external_id") or "").casefold() == expected
+    if attr == "id":
+        return str(group.get("id") or "").casefold() == expected
+    return False
+
+
+def _scim_user_resource(user: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    hold = user.get("disable_hold")
+    hold_public = None
+    if isinstance(hold, dict):
+        hold_public = {
+            "id": hold.get("id"),
+            "active": bool(hold.get("active")),
+            "reason": hold.get("reason"),
+            "createdAt": hold.get("created_at"),
+            "createdBy": hold.get("created_by"),
+            "releasedAt": hold.get("released_at"),
+            "releasedBy": hold.get("released_by"),
+        }
+    groups = []
+    for group in state.get("scim_groups", {}).values():
+        if user.get("id") in (group.get("member_ids") or []):
+            groups.append(
+                {
+                    "value": group["id"],
+                    "display": group.get("display_name"),
+                    "$ref": f"/scim/v2/Groups/{group['id']}",
+                    "type": "direct",
+                }
+            )
+    name_obj: dict[str, Any] = {}
+    if user.get("name"):
+        name_obj["formatted"] = user.get("name")
+    if user.get("scim_given_name"):
+        name_obj["givenName"] = user.get("scim_given_name")
+    if user.get("scim_family_name"):
+        name_obj["familyName"] = user.get("scim_family_name")
+    active = user.get("status") == "active"
+    return {
+        "schemas": [SCIM_USER_SCHEMA, SCIM_EXTENSION_USER],
+        "id": user.get("id"),
+        "externalId": user.get("scim_external_id"),
+        "userName": user.get("scim_user_name") or user.get("email"),
+        "name": name_obj,
+        "displayName": user.get("name"),
+        "emails": [{"value": user.get("email"), "type": "work", "primary": True}],
+        "active": active,
+        "groups": groups,
+        "meta": {
+            "resourceType": "User",
+            "created": user.get("created_at"),
+            "lastModified": user.get("updated_at"),
+            "location": f"/scim/v2/Users/{user.get('id')}",
+        },
+        SCIM_EXTENSION_USER: {
+            "managedBy": user.get("managed_by") or "manual",
+            "scimActive": user.get("scim_active"),
+            "disableHold": hold_public,
+        },
+    }
+
+
+def _scim_group_resource(group: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    members = []
+    for user_id in group.get("member_ids") or []:
+        user = state.get("users", {}).get(user_id)
+        if user is None:
+            continue
+        members.append(
+            {
+                "value": user_id,
+                "display": user.get("name") or user.get("email"),
+                "$ref": f"/scim/v2/Users/{user_id}",
+                "type": "User",
+            }
+        )
+    extension: dict[str, Any] = {
+        "role": group.get("role"),
+        "workspaceId": group.get("workspace_id"),
+        "defaultBudget": group.get("default_budget"),
+        "budgetId": group.get("budget_id"),
+    }
+    return {
+        "schemas": [SCIM_GROUP_SCHEMA, SCIM_EXTENSION_GROUP],
+        "id": group.get("id"),
+        "externalId": group.get("external_id"),
+        "displayName": group.get("display_name"),
+        "members": members,
+        "meta": {
+            "resourceType": "Group",
+            "created": group.get("created_at"),
+            "lastModified": group.get("updated_at"),
+            "location": f"/scim/v2/Groups/{group.get('id')}",
+        },
+        SCIM_EXTENSION_GROUP: extension,
+    }
+
+
+def _scim_list_response(
+    resources: list[dict[str, Any]], total: int, start_index: int
+) -> dict[str, Any]:
+    return {
+        "schemas": [SCIM_LIST_SCHEMA],
+        "totalResults": total,
+        "startIndex": start_index,
+        "itemsPerPage": len(resources),
+        "Resources": resources,
+    }
+
+
+def _parse_default_budget(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ControlPlaneValidationError("defaultBudget must be an object")
+    limit = value.get("limit_usd")
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or float(limit) <= 0:
+        raise ControlPlaneValidationError("defaultBudget.limit_usd must be > 0")
+    window = str(value.get("window") or "total").strip().lower()
+    if window not in {"day", "week", "month", "total"}:
+        raise ControlPlaneValidationError("defaultBudget.window must be day, week, month or total")
+    on_limit = str(value.get("on_limit") or value.get("mode") or "refuse").strip().lower()
+    if on_limit not in {"refuse", "alert"}:
+        raise ControlPlaneValidationError("defaultBudget.on_limit must be refuse or alert")
+    unknown_price = value.get("unknown_price")
+    if unknown_price is not None:
+        normalized_unknown = str(unknown_price).strip().lower()
+        if normalized_unknown in {"refuse", "forbid"}:
+            normalized_unknown = "deny"
+        if normalized_unknown not in {"deny", "allow"}:
+            raise ControlPlaneValidationError("defaultBudget.unknown_price must be deny or allow")
+        unknown_price = normalized_unknown
+    thresholds = value.get("thresholds")
+    if thresholds is not None:
+        if not isinstance(thresholds, list) or not all(
+            isinstance(item, (int, float)) and not isinstance(item, bool) for item in thresholds
+        ):
+            raise ControlPlaneValidationError("defaultBudget.thresholds must be a number array")
+        thresholds = [float(item) for item in thresholds]
+    return {
+        "limit_usd": float(limit),
+        "window": window,
+        "on_limit": on_limit,
+        "unknown_price": unknown_price,
+        "thresholds": thresholds,
+    }
+
+
+def _normalize_scim_group_role(role: Any, workspace_id: Any) -> tuple[str | None, str | None]:
+    if role is None or (isinstance(role, str) and not role.strip()):
+        if workspace_id not in (None, ""):
+            raise ControlPlaneValidationError("workspaceId requires role")
+        return None, None
+    if not isinstance(role, str):
+        raise ControlPlaneValidationError("group role must be a string")
+    role = role.strip()
+    if workspace_id is not None:
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
+            raise ControlPlaneValidationError("workspaceId must be a non-empty string")
+        return normalize_workspace_role(role), workspace_id.strip()
+    if role in ORG_ROLES:
+        return role, None
+    raise ControlPlaneValidationError(
+        f"group role must be an org role ({', '.join(ORG_ROLES)}) or a workspace role with workspaceId"
+    )
+
+
+def _parse_scim_group_payload(payload: dict[str, Any], *, require_all: bool) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ControlPlaneValidationError("SCIM Group payload must be an object")
+    extension = payload.get(SCIM_EXTENSION_GROUP)
+    if extension is None:
+        extension = {}
+    if not isinstance(extension, dict):
+        raise ControlPlaneValidationError("group extension must be an object")
+    display_name = payload.get("displayName")
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ControlPlaneValidationError("SCIM Group displayName is required")
+    external_id = payload.get("externalId")
+    if external_id is not None:
+        if not isinstance(external_id, str) or not external_id.strip():
+            raise ControlPlaneValidationError("externalId must be a non-empty string")
+        external_id = external_id.strip()
+    raw_members = payload.get("members") or []
+    if not isinstance(raw_members, list):
+        raise ControlPlaneValidationError("members must be an array")
+    member_values: list[str] = []
+    for item in raw_members:
+        value = item.get("value") if isinstance(item, dict) else item
+        if not isinstance(value, str) or not value.strip():
+            raise ControlPlaneValidationError("each member must have a string value")
+        member_values.append(value.strip())
+    role_raw = extension.get("role", payload.get("role"))
+    workspace_raw = extension.get(
+        "workspaceId", extension.get("workspace_id", payload.get("workspaceId"))
+    )
+    role, workspace_id = _normalize_scim_group_role(role_raw, workspace_raw)
+    budget_raw = extension.get(
+        "defaultBudget", extension.get("default_budget", payload.get("defaultBudget"))
+    )
+    default_budget = _parse_default_budget(budget_raw)
+    return {
+        "display_name": display_name.strip(),
+        "external_id": external_id,
+        "members": member_values,
+        "role": role,
+        "workspace_id": workspace_id,
+        "default_budget": default_budget,
+    }
+
+
+def _validate_scim_group_role(
+    state: dict[str, Any],
+    group: dict[str, Any],
+    *,
+    allow_missing_workspace: bool,
+) -> None:
+    workspace_id = group.get("workspace_id")
+    if workspace_id and workspace_id not in state.get("workspaces", {}):
+        raise ControlPlaneValidationError(f"workspace not found: {workspace_id}")
+    role = group.get("role")
+    if role is None and workspace_id:
+        raise ControlPlaneValidationError("workspaceId requires role")
+    if role and not workspace_id and role not in ORG_ROLES:
+        raise ControlPlaneValidationError("workspace role requires workspaceId")
+
+
+def _resolve_scim_group_members(state: dict[str, Any], raw_members: list[Any]) -> list[str]:
+    resolved: list[str] = []
+    for item in raw_members:
+        value = item.get("value") if isinstance(item, dict) else item
+        if not isinstance(value, str) or not value.strip():
+            raise ControlPlaneValidationError("invalid group member value")
+        cleaned = value.strip()
+        user = state.get("users", {}).get(cleaned)
+        if user is None:
+            for candidate in state.get("users", {}).values():
+                if (
+                    candidate.get("email") == cleaned.lower()
+                    or candidate.get("scim_user_name") == cleaned
+                ):
+                    user = candidate
+                    break
+        if user is None:
+            raise ControlPlaneValidationError(f"group member user not found: {cleaned}")
+        user_id = str(user["id"])
+        if user_id not in resolved:
+            resolved.append(user_id)
+    return resolved
+
+
+def _apply_scim_group_patch(
+    payload: dict[str, Any], group: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ControlPlaneValidationError("SCIM PatchOp payload must be an object")
+    operations = payload.get("Operations", payload.get("operations"))
+    if not isinstance(operations, list):
+        raise ControlPlaneValidationError("SCIM PatchOp requires an Operations array")
+    data: dict[str, Any] = {
+        "displayName": group.get("display_name"),
+        "externalId": group.get("external_id"),
+        "members": list(group.get("member_ids") or []),
+        "role": group.get("role"),
+        "workspaceId": group.get("workspace_id"),
+        "defaultBudget": group.get("default_budget"),
+    }
+    for operation in operations:
+        if not isinstance(operation, dict):
+            raise ControlPlaneValidationError("SCIM PatchOp operation must be an object")
+        op = str(operation.get("op") or "").strip().lower()
+        if op not in {"add", "replace", "remove"}:
+            raise ControlPlaneValidationError(f"unsupported SCIM patch op: {op}")
+        path = operation.get("path")
+        value = operation.get("value")
+        if path is None or str(path).strip() == "":
+            if not isinstance(value, dict):
+                raise ControlPlaneValidationError("pathless SCIM patch requires an object value")
+            for key, item in value.items():
+                _apply_scim_group_patch_field(data, str(key), item, op)
+            continue
+        _apply_scim_group_patch_field(data, str(path), value, op)
+    return _parse_scim_group_payload(data, require_all=True)
+
+
+def _apply_scim_group_patch_field(data: dict[str, Any], field: str, value: Any, op: str) -> None:
+    import re
+
+    cleaned = field.strip()
+    lowered = cleaned.lower()
+    if lowered.startswith(SCIM_EXTENSION_GROUP.lower() + ":"):
+        lowered = lowered[len(SCIM_EXTENSION_GROUP) + 1 :]
+    if lowered in {"displayname"}:
+        data["displayName"] = None if op == "remove" else value
+        return
+    if lowered in {"externalid"}:
+        data["externalId"] = None if op == "remove" else value
+        return
+    if lowered in {"role"}:
+        data["role"] = None if op == "remove" else value
+        return
+    if lowered in {"workspaceid", "workspace_id"}:
+        data["workspaceId"] = None if op == "remove" else value
+        return
+    if lowered in {"defaultbudget", "default_budget"}:
+        data["defaultBudget"] = None if op == "remove" else value
+        return
+    member_match = re.fullmatch(r'members\[(?:value\s+eq\s+)?"([^"]+)"\]', cleaned, re.IGNORECASE)
+    if lowered == "members" or member_match:
+        if lowered == "members":
+            if isinstance(value, list):
+                incoming = [item.get("value") if isinstance(item, dict) else item for item in value]
+            elif isinstance(value, dict):
+                incoming = [value.get("value")]
+            else:
+                incoming = [value]
+            incoming = [str(item) for item in incoming if isinstance(item, str) and item]
+        else:
+            incoming = [member_match.group(1)] if member_match else []
+        current = list(data.get("members") or [])
+        if op == "add":
+            for item in incoming:
+                if item not in current:
+                    current.append(item)
+        elif op == "remove":
+            current = [item for item in current if item not in incoming] if incoming else []
+        else:
+            current = incoming
+        data["members"] = current
+        return
+    raise ControlPlaneValidationError(f"unsupported SCIM group patch path: {field}")
 
 
 def get_control_plane_service(settings: Settings | None = None) -> ControlPlaneService:

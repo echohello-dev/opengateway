@@ -36,6 +36,25 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `PROVIDER_KEY_POOLS_FILE` | _(unset)_ | YAML/JSON provider key-pool config file. |
 | `PROVIDER_KEY_POOLS_JSON` | _(unset)_ | Inline JSON provider key-pool config. |
 | `WORKLOAD_IDENTITIES_JSON` | _(unset)_ | JSON array of workload identity principals. |
+| `SSO_ENABLED` | `true` | Enable OIDC SSO when an issuer and client id are configured. |
+| `SSO_PRESET` | `generic` | OIDC provider preset: `generic`, `entra` or `okta`. |
+| `SSO_ISSUER` / `SSO_CLIENT_ID` / `SSO_CLIENT_SECRET` | _(unset)_ | OIDC provider issuer, client id and client secret. `OIDC_*` aliases accepted. |
+| `SSO_REDIRECT_URI` | derived from request | Registered callback URI (normally `https://<gateway>/admin/v1/sso/callback`). |
+| `SSO_SCOPES` | `openid profile email` | OIDC scopes. |
+| `SSO_GROUPS_CLAIM` | `groups` | Claim carrying IdP group names. |
+| `SSO_GROUP_ROLE_MAP_JSON` | `{}` | JSON object mapping IdP groups to org/workspace roles. |
+| `SSO_ALLOWED_EMAIL_DOMAINS` | _(unset)_ | Optional comma-separated or JSON list of allowed email domains. |
+| `SSO_DEFAULT_ORG_ROLE` | `member` | Org role when no mapped org group matches; empty disables the default. |
+| `SSO_REQUIRE_SSO` | `false` | Disable local dashboard session creation; OIDC SSO and break-glass recovery remain. |
+| `SSO_ACCOUNT_LINKING` | `verified_email` | `verified_email` links existing users by verified email; `disabled` refuses implicit linking. |
+| `SSO_AUTO_PROVISION` | `true` | Create users on first SSO login. |
+| `SSO_SESSION_TTL_HOURS` | `12` | SSO dashboard session lifetime (1–720 hours). |
+| `SSO_POST_LOGIN_REDIRECT` | _(unset)_ | Optional frontend redirect after SSO callback (`#session_token=...`). |
+| `SSO_AUTHORIZATION_ENDPOINT` / `SSO_TOKEN_ENDPOINT` / `SSO_JWKS_URI` / `SSO_USERINFO_ENDPOINT` | from discovery | Optional OIDC endpoint overrides. |
+| `SSO_HTTP_TIMEOUT` | `10` | OIDC HTTP timeout in seconds. |
+| `SSO_STATE_TTL_SECONDS` | `600` | SSO authorization state lifetime. |
+| `SCIM_ENABLED` | `true` | Enable SCIM 2.0 provisioning endpoints under `/scim/v2`. |
+| `SCIM_TOKEN_PREFIX` | `scim_` | Prefix for SCIM bearer tokens. |
 | `TRACE_ENABLED` | _(unset, enabled)_ | Request trace recording. Set `true`/`false` to pin; when unset metadata recording defaults on and the admin runtime toggle is allowed. |
 | `TRACE_CAPTURE_TEXT` | `false` | Allow prompt/response/tool text capture when a request also sends `x-og-trace-text: true`. |
 | `TRACE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
@@ -92,7 +111,7 @@ Multi-scope budgets, UTC windows, `/v1/limits`, budget headers, alert inbox, del
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
-Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md). The control-plane workspaces, roles, API key lifecycle, admin-key presets, authz boundaries and review-before-apply workflow are documented in [docs/control-plane.md](control-plane.md).
+Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md). The control-plane workspaces, roles, API key lifecycle, admin-key presets, authz boundaries and review-before-apply workflow are documented in [docs/control-plane.md](control-plane.md). Dashboard OIDC SSO (including Entra ID and Okta setup, account linking, require-SSO and recovery) is documented in [docs/sso.md](sso.md); SCIM 2.0 token management, Users/Groups provisioning, disable holds, conflict codes and group default budgets are documented in [docs/scim.md](scim.md).
 
 ## Error responses
 
