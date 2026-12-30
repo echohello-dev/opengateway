@@ -81,9 +81,19 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`nvidia`](https://docs.api.nvidia.com/nim/reference/openai-gpt-oss-20b-infer) | `https://integrate.api.nvidia.com/v1` |
 | [`oathbreaker`](https://oathbreaker.ai/llms.txt) | `https://oathbreaker.ai/v1` |
 | [`opencode`](https://opencode.ai/docs/console/gateways.md) | `https://opencode.ai/inference/openai/v1` |
+| [`openinfer`](https://console.openinfer.ai/docs/inference-apis/openai-compatibility/chat-completions) | `https://api.openinfer.ai/v1` |
 | [`openrouter`](https://www.openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) | `https://openrouter.ai/api/v1` |
 | [`ovh`](https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-routers-getting-started) | `https://ai-routers.eu-west-gra.ai.cloud.ovh.net/v1` |
+| [`parasail`](https://docs.parasail.io/parasail-docs/api-reference/chat-completions) | `https://api.parasail.io/v1` |
+| [`particle`](https://docs.particle.ai/) | `https://api.particle.ai/v1` |
+| [`pipeshift`](https://github.com/pipeshift-org/ai-sdk-provider) | `https://api.pipeshift.com/api/v0` |
+| [`pirislabs`](https://pirislabs.io/ai-endpoint) | `https://api.pirislabs.io/v1` |
 | [`poe`](https://creator.poe.com/docs/external-applications/openai-compatible-api) | `https://api.poe.com/v1` |
+| [`prism`](https://docs.prisminference.com/quickstart) | `https://api.prisminference.com/v1` |
+| [`publicai`](https://platform.publicai.co/docs) | `https://api.publicai.co/v1` |
+| [`qwencloud`](https://docs.qwencloud.com/api-reference/chat/openai-chat) | `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1` |
+| [`reflection`](https://developers.reflection.ai/openai-compatibility) | `https://api.reflection.ai/openai/v1` |
+| [`refuseless`](https://docs.refuseless.com/introduction) | `https://api.refuseless.com/v1` |
 | [`sambanova`](https://docs.sambanova.ai/docs/api-reference/chat-completions/create-chat-based-completion) | `https://api.sambanova.ai/v1` |
 | [`sarvam`](https://docs.sarvam.ai/api-reference/authentication) | `https://api.sarvam.ai/v1` |
 | [`scaleway`](https://www.scaleway.com/en/docs/generative-apis/api-cli/using-chat-api/) | `https://api.scaleway.ai/v1` |
@@ -251,32 +261,32 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | OpenCode | B | `opencode` |
 | OpenCode Console | L | `opencode` |
 | OpenCode Go | L | Needs adapter |
-| OpenInfer | L | Check chat spec |
+| OpenInfer | L | `openinfer` |
 | OpenRouter | T B C L | `openrouter` |
 | Oracle Cloud Infrastructure (OCI) | L | Native / account |
 | OVHCloud AI Endpoints | L | `ovh` |
 | Parallel AI | V C | Retrieval / agents |
-| Parasail | B V | Check chat spec |
-| Pareto Inference | V | Check chat spec |
-| Particle.AI | V | Check chat spec |
+| Parasail | B V | `parasail` |
+| Pareto Inference | V | Needs adapter |
+| Particle.AI | V | `particle` |
 | Perplexity | T B V C L | Native / account |
 | Petals | L | Separate work |
-| PipeShift | T | Check chat spec |
-| Piris Labs | V | Check chat spec |
+| PipeShift | T | `pipeshift` |
+| Piris Labs | V | `pirislabs` |
 | Poe | L | `poe` |
-| Predibase | L | Check chat spec |
-| Prism | L | Check chat spec |
+| Predibase | L | No public API |
+| Prism | L | `prism` |
 | Prodia | V | Media |
-| PublicAI | L | Check chat spec |
+| PublicAI | L | `publicai` |
 | Pydantic AI Agents | L | Retrieval / agents |
 | QuiverAI | V | Media |
-| QwenCloud and Qianwen AI Platform (Qwen models) | L | Check chat spec |
+| QwenCloud and Qianwen AI Platform (Qwen models) | L | `qwencloud` |
 | RAGFlow | L | Retrieval / agents |
 | RAGFlow Vector Stores | L | Retrieval / agents |
 | Recraft | V L | Media |
-| Recursive | V | Check chat spec |
-| Reflection | V | Check chat spec |
-| Refuseless | L | Check chat spec |
+| Recursive | V | No public API |
+| Reflection | V | `reflection` |
+| Refuseless | L | `refuseless` |
 | Reka | L | Check chat spec |
 | Relace | V | Check chat spec |
 | Replicate | B C L | Native / account |

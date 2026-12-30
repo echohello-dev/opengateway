@@ -47,6 +47,16 @@ API_ROOTS = {
     "nscale": "https://inference.api.nscale.com/v1",
     "oathbreaker": "https://oathbreaker.ai/v1",
     "opencode": "https://opencode.ai/inference/openai/v1",
+    "openinfer": "https://api.openinfer.ai/v1",
+    "parasail": "https://api.parasail.io/v1",
+    "particle": "https://api.particle.ai/v1",
+    "pipeshift": "https://api.pipeshift.com/api/v0",
+    "pirislabs": "https://api.pirislabs.io/v1",
+    "prism": "https://api.prisminference.com/v1",
+    "publicai": "https://api.publicai.co/v1",
+    "qwencloud": "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+    "reflection": "https://api.reflection.ai/openai/v1",
+    "refuseless": "https://api.refuseless.com/v1",
 }
 
 PEER = "groq"
