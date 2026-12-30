@@ -186,6 +186,7 @@ A few principles we hold ourselves to. They're non-negotiable.
 
 | Doc | What it covers |
 |---|---|
+| [docs/roadmap.md](docs/roadmap.md) | Delivery roadmap, ADR map and issue phases |
 | [docs/architecture.md](docs/architecture.md) | Runtime layout, dual-server design, Mojo to Python boundary |
 | [docs/configuration.md](docs/configuration.md) | Env vars, routing table, cost caps, fallbacks, TLS, mock upstream |
 | [docs/release-process.md](docs/release-process.md) | release-please flow, conventional commits, PyPI trusted publisher |
