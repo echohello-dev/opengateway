@@ -64,6 +64,9 @@ _POLICY_FIELDS = (
 )
 _LIMIT_FIELDS = ("rpm_limit", "tpm_limit")
 _BUDGET_FIELDS = ("max_budget", "max_cost_usd")
+DEVICE_CODE_TTL_SECONDS = 600
+DEVICE_POLL_INTERVAL_SECONDS = 2.0
+_DEVICE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 # ── Time and hashing helpers ────────────────────────────────────────────────
@@ -2638,6 +2641,272 @@ class ControlPlaneService:
                 org_roles=org_roles,
             )
 
+    # ── Device login (ADR-011 / issue #144) ─────────────────────────────
+
+    def create_device_code(
+        self,
+        *,
+        client_name: str = "og CLI",
+        preset: str = "operator",
+        ttl_seconds: int = DEVICE_CODE_TTL_SECONDS,
+        interval_seconds: float = DEVICE_POLL_INTERVAL_SECONDS,
+    ) -> dict[str, Any]:
+        if preset not in ADMIN_KEY_PRESETS:
+            raise ControlPlaneValidationError(
+                f"preset must be one of {', '.join(sorted(ADMIN_KEY_PRESETS))}"
+            )
+        client_name = _string(client_name, "client_name")
+        if ttl_seconds < 30 or ttl_seconds > 3600:
+            raise ControlPlaneValidationError("ttl_seconds must be between 30 and 3600")
+        interval_seconds = max(0.5, min(float(interval_seconds), 30.0))
+        now_dt = _now()
+        now = _iso(now_dt)
+        expires = _iso(now_dt + timedelta(seconds=ttl_seconds))
+        device_code = secrets.token_urlsafe(32)
+        user_code = "-".join(
+            "".join(secrets.choice(_DEVICE_CODE_ALPHABET) for _ in range(4)) for _ in range(2)
+        )
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            record = {
+                "id": _new_id("dev"),
+                "device_code_hash": _hash_secret(device_code),
+                "user_code": user_code,
+                "client_name": client_name,
+                "preset": preset,
+                "scopes": None,
+                "workspace_id": None,
+                "status": "pending",
+                "created_at": now,
+                "expires_at": expires,
+                "interval_seconds": interval_seconds,
+                "approved_at": None,
+                "approved_by": None,
+                "admin_key_id": None,
+                "token_secret": None,
+            }
+            state["device_codes"][record["id"]] = record
+            self._audit(
+                state,
+                None,
+                "device_code.create",
+                "device_code",
+                record["id"],
+                details={"client_name": client_name, "preset": preset},
+            )
+            return {
+                "device_code": device_code,
+                "user_code": user_code,
+                "expires_in": ttl_seconds,
+                "interval": interval_seconds,
+                "preset": preset,
+            }
+
+        return self._atomic(_mutate)
+
+    def approve_device_code(
+        self,
+        actor: AdminPrincipal,
+        *,
+        user_code: str,
+        preset: str | None = None,
+        scopes: list[str] | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        if actor.kind not in {"root", "legacy_admin"}:
+            if not actor.session:
+                raise SessionRequiredError(
+                    "a dashboard owner/admin session or root key is required to approve device login"
+                )
+            self.require_dashboard_session(actor, require_org_admin=True)
+        code = _string(user_code, "user_code").upper().replace(" ", "")
+        if "-" not in code and len(code) == 8:
+            code = f"{code[:4]}-{code[4:]}"
+        now_dt = _now()
+        now = _iso(now_dt)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            record = None
+            for candidate in state["device_codes"].values():
+                if candidate.get("user_code") == code:
+                    record = candidate
+                    break
+            if record is None:
+                raise ControlPlaneNotFoundError("unknown device code")
+            status = self._device_status(record, now_dt)
+            if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now_dt:
+                record["status"] = "expired"
+                raise ControlPlaneValidationError("device code has expired")
+            if status != "pending":
+                raise ControlPlaneValidationError(f"device code is {status}")
+            chosen_preset = preset or str(record.get("preset") or "operator")
+            if chosen_preset not in ADMIN_KEY_PRESETS:
+                raise ControlPlaneValidationError(
+                    f"preset must be one of {', '.join(sorted(ADMIN_KEY_PRESETS))}"
+                )
+            preset_scopes = ADMIN_KEY_PRESETS[chosen_preset]
+            if scopes is None:
+                requested_scopes = record.get("scopes")
+                if requested_scopes:
+                    if not set(requested_scopes) <= preset_scopes:
+                        requested_scopes = sorted(preset_scopes)
+                    effective_scopes = frozenset(str(item) for item in requested_scopes)
+                else:
+                    effective_scopes = preset_scopes
+            else:
+                if not isinstance(scopes, list) or not all(
+                    isinstance(item, str) for item in scopes
+                ):
+                    raise ControlPlaneValidationError("scopes must be a list of strings")
+                unknown = set(scopes) - set(SCOPES)
+                if unknown:
+                    raise ControlPlaneValidationError(
+                        f"unknown scopes: {', '.join(sorted(unknown))}"
+                    )
+                if not set(scopes) <= preset_scopes:
+                    raise ControlPlaneValidationError(
+                        f"scopes must be a subset of the {chosen_preset} preset"
+                    )
+                effective_scopes = frozenset(scopes)
+            key_name = _string(
+                name or str(record.get("client_name") or "og CLI"),
+                "name",
+            )
+            secret = generate_key(prefix="sk-admin-og")
+            key_record = {
+                "id": _new_id("adm"),
+                "name": key_name,
+                "preset": chosen_preset,
+                "scopes": sorted(effective_scopes),
+                "workspace_id": record.get("workspace_id"),
+                "key_hash": _hash_secret(secret),
+                "fingerprint": _fingerprint(secret),
+                "status": "active",
+                "expires_at": None,
+                "created_at": now,
+                "updated_at": now,
+                "created_by": actor.id,
+                "devices": True,
+                "revoked_at": None,
+            }
+            state["admin_keys"][key_record["id"]] = key_record
+            record["status"] = "approved"
+            record["preset"] = chosen_preset
+            record["scopes"] = sorted(effective_scopes)
+            record["approved_at"] = now
+            record["approved_by"] = actor.to_actor()
+            record["admin_key_id"] = key_record["id"]
+            record["token_secret"] = secret
+            self._audit(
+                state,
+                actor,
+                "admin_key.create",
+                "admin_key",
+                key_record["id"],
+                details={
+                    "name": key_name,
+                    "preset": chosen_preset,
+                    "scopes": sorted(effective_scopes),
+                    "device_login": True,
+                },
+            )
+            self._audit(
+                state,
+                actor,
+                "device_code.approve",
+                "device_code",
+                record["id"],
+                details={"preset": chosen_preset, "admin_key_id": key_record["id"]},
+            )
+            return _public_device(record, now_dt)
+
+        return self._atomic(_mutate)
+
+    def poll_device_code(self, device_code: str) -> dict[str, Any]:
+        device_code = _string(device_code, "device_code", max_length=512)
+        token_hash = _hash_secret(device_code)
+        now_dt = _now()
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            record = None
+            for candidate in state["device_codes"].values():
+                if candidate.get("device_code_hash") == token_hash:
+                    record = candidate
+                    break
+            if record is None:
+                raise ControlPlaneNotFoundError("unknown device code")
+            status = self._device_status(record, now_dt)
+            if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now_dt:
+                record["status"] = "expired"
+                status = "expired"
+            if status == "approved":
+                token = record.pop("token_secret", None)
+                record["status"] = "consumed"
+                record["consumed_at"] = _iso(now_dt)
+                admin_key = None
+                if record.get("admin_key_id"):
+                    stored = state["admin_keys"].get(str(record["admin_key_id"]))
+                    if stored is not None:
+                        admin_key = _public_admin_key(stored, now_dt)
+                self._audit(
+                    state,
+                    None,
+                    "device_code.token",
+                    "device_code",
+                    record["id"],
+                    details={"admin_key_id": record.get("admin_key_id")},
+                )
+                result: dict[str, Any] = {
+                    "status": "approved",
+                    "token": token,
+                    "admin_key": admin_key,
+                    "preset": record.get("preset"),
+                }
+                if token is None:
+                    result["status"] = "consumed"
+                    result.pop("token", None)
+                return result
+            public = _public_device(record, now_dt)
+            if status == "pending":
+                public["interval"] = float(record.get("interval_seconds") or 2.0)
+            return public
+
+        return self._atomic(_mutate)
+
+    def deny_device_code(self, actor: AdminPrincipal, *, user_code: str) -> dict[str, Any]:
+        if actor.kind not in {"root", "legacy_admin"} and not actor.session:
+            raise SessionRequiredError(
+                "a dashboard owner/admin session or root key is required to deny device login"
+            )
+        code = _string(user_code, "user_code").upper().replace(" ", "")
+        if "-" not in code and len(code) == 8:
+            code = f"{code[:4]}-{code[4:]}"
+        now_dt = _now()
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            for candidate in state["device_codes"].values():
+                if candidate.get("user_code") == code:
+                    if candidate.get("status") == "pending":
+                        candidate["status"] = "denied"
+                        self._audit(
+                            state,
+                            actor,
+                            "device_code.deny",
+                            "device_code",
+                            candidate["id"],
+                        )
+                    return _public_device(candidate, now_dt)
+            raise ControlPlaneNotFoundError("unknown device code")
+
+        return self._atomic(_mutate)
+
+    @staticmethod
+    def _device_status(record: dict[str, Any], now: datetime) -> str:
+        status = str(record.get("status") or "pending")
+        if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now:
+            return "expired"
+        return status
+
     def authz_matrix(self) -> dict[str, Any]:
         return {
             "scopes": list(SCOPES),
@@ -2874,6 +3143,27 @@ def _public_key(key: dict[str, Any], now: datetime) -> dict[str, Any]:
         "revoked_at": key.get("revoked_at"),
         "created_by": key.get("created_by"),
     }
+
+
+def _public_device(record: dict[str, Any], now: datetime) -> dict[str, Any]:
+    status = str(record.get("status") or "pending")
+    if status == "pending" and _parse_timestamp(str(record["expires_at"])) <= now:
+        status = "expired"
+    result = {
+        "id": record.get("id"),
+        "user_code": record.get("user_code"),
+        "client_name": record.get("client_name"),
+        "preset": record.get("preset"),
+        "scopes": record.get("scopes"),
+        "workspace_id": record.get("workspace_id"),
+        "status": status,
+        "created_at": record.get("created_at"),
+        "expires_at": record.get("expires_at"),
+        "approved_at": record.get("approved_at"),
+        "approved_by": record.get("approved_by"),
+        "admin_key_id": record.get("admin_key_id"),
+    }
+    return result
 
 
 def _public_admin_key(record: dict[str, Any], now: datetime) -> dict[str, Any]:
