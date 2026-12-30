@@ -151,6 +151,39 @@ jobs:
       - name: Validate backup/restore scripts
         run: bash -n scripts/backup.sh scripts/restore.sh scripts/verify-restore.sh
 
+  sdks:
+    name: Client SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Verify SDK/gateway version alignment
+        run: python3 scripts/check_sdk_versions.py
+
+      - name: Python SDK (ruff, mypy, pytest)
+        run: |
+          cd sdk/python
+          uv sync --extra dev
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+          uv run mypy src
+          uv run pytest -q
+
+      - name: TypeScript SDK (typecheck, node:test)
+        run: |
+          cd sdk/typescript
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Rust SDK (cargo test)
+        run: |
+          cd sdk/rust
+          cargo test
+
   # Convergence job — the single required status check on the main
   # branch. Waits for the full Python matrix and treats Mojo as
   # informational (its steps use ``continue-on-error: true`` since the
@@ -160,7 +193,7 @@ jobs:
   ci:
     name: CI
     runs-on: ubuntu-latest
-    needs: [python, mojo, helm]
+    needs: [python, mojo, helm, sdks]
     if: always()
     steps:
       - name: Python matrix result
@@ -178,6 +211,15 @@ jobs:
           echo "Helm chart result: $result"
           if [ "$result" != "success" ]; then
             echo "::error::Helm chart validation did not succeed (result=$result)."
+            exit 1
+          fi
+
+      - name: Client SDKs result
+        run: |
+          result="${{ needs.sdks.result }}"
+          echo "Client SDKs result: $result"
+          if [ "$result" != "success" ]; then
+            echo "::error::Client SDK checks did not succeed (result=$result)."
             exit 1
           fi
 

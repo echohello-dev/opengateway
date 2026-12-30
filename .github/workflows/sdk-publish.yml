@@ -1,0 +1,83 @@
+name: SDK Publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-python:
+    name: Publish Python SDK (PyPI)
+    runs-on: ubuntu-latest
+    environment: pypi-sdk
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify SDK/gateway version alignment
+        run: python3 scripts/check_sdk_versions.py
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Build Python SDK
+        run: |
+          cd sdk/python
+          uv sync --extra dev
+          uv run pytest -q
+          uv build
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@4bb033805d9e19112d8c697528791ff53f6c2f74 # v1.9.0
+        with:
+          packages-dir: sdk/python/dist/
+          skip-existing: true
+
+  publish-npm:
+    name: Publish TypeScript SDK (npm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify SDK/gateway version alignment
+        run: python3 scripts/check_sdk_versions.py
+
+      - name: Build and test TypeScript SDK
+        run: |
+          cd sdk/typescript
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          cd sdk/typescript
+          npm config set //registry.npmjs.org/:_authToken "$NODE_AUTH_TOKEN"
+          npm publish --access public --provenance=false
+
+  publish-rust:
+    name: Publish Rust SDK (crates.io)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify SDK/gateway version alignment
+        run: python3 scripts/check_sdk_versions.py
+
+      - name: Test and package Rust SDK
+        run: |
+          cd sdk/rust
+          cargo test
+          cargo package --allow-dirty
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          cd sdk/rust
+          cargo publish --token "$CARGO_REGISTRY_TOKEN"

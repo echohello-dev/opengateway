@@ -8,6 +8,11 @@ A model whose name contains ``midstream-fail`` streams one frame and
 then drops the connection without the chunked terminator, so tests can
 exercise the gateway's in-stream error event (issue #127). ``DELAY_S``
 can be set to 0 by in-process tests.
+
+For SDK tests, unary requests that declare ``tools`` return a deterministic
+tool call until a ``tool`` result message is present (then return
+``tool:<content>``), and requests asking for structured output return a small
+JSON object. Default text and streaming behaviour are unchanged.
 """
 
 from __future__ import annotations
@@ -27,19 +32,68 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
 
         if not body.get("stream"):
+            model = body.get("model", "gpt-4")
+            messages = body.get("messages") or []
+            tools = body.get("tools") or []
+            tool_result = next(
+                (
+                    message
+                    for message in messages
+                    if isinstance(message, dict) and message.get("role") == "tool"
+                ),
+                None,
+            )
+            response_format = body.get("response_format")
+            structured = isinstance(response_format, dict) and response_format.get("type") in {
+                "json_object",
+                "json_schema",
+            }
+            message: dict[str, object] = {
+                "role": "assistant",
+                "content": "".join(TOKENS),
+            }
+            finish_reason = "stop"
+            if tools and tool_result is None:
+                first_tool = next(
+                    (tool for tool in tools if isinstance(tool, dict)),
+                    {},
+                )
+                function = first_tool.get("function")
+                fn = function if isinstance(function, dict) else first_tool
+                name = str(fn.get("name") or "tool")
+                parameters = fn.get("parameters")
+                properties = parameters.get("properties") if isinstance(parameters, dict) else None
+                arguments = (
+                    json.dumps({"city": "Sydney"})
+                    if isinstance(properties, dict) and "city" in properties
+                    else "{}"
+                )
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_mock_1",
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ],
+                }
+                finish_reason = "tool_calls"
+            elif tools and tool_result is not None:
+                message["content"] = f"tool:{tool_result.get('content', '')}"
+            elif structured:
+                message["content"] = json.dumps({"name": "Ada", "age": 36})
             payload = {
                 "id": "chatcmpl-mock",
                 "object": "chat.completion",
                 "created": 0,
-                "model": body.get("model", "gpt-4"),
+                "model": model,
                 "choices": [
                     {
                         "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": "".join(TOKENS),
-                        },
-                        "finish_reason": "stop",
+                        "message": message,
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": {
