@@ -129,7 +129,7 @@ Each ID links to provider documentation. Defaults select one service or region, 
 
 Snapshot on 29 December 2026 from [T - TrueFoundry](https://www.truefoundry.com/docs/ai-gateway/supported-providers), [B - Bifrost](https://docs.getbifrost.ai/providers/supported-providers/overview), [V - Vercel AI Gateway](https://vercel.com/ai-gateway/models/providers), [C - Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/), [L - LiteLLM](https://docs.litellm.ai/docs/providers). Only public names were used for discovery. The 230 rows group common spelling and service aliases, including Google AI Studio under Gemini. Some directories also name frameworks, custom endpoints and product variants. A listing indicates discovery only.
 
-Route IDs identify configured integrations. The other labels are gaps, explained in [provider verification](provider-verification.md#outcomes). Custom root, Needs adapter, Not chat completions, Local runtime, No public API and Unverified come from official pages read on 30 December 2026. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Separate work covers local runtimes and Anthropic. Those last labels are first backlog triage, not a capability assessment.
+Route IDs identify configured integrations. The other labels are gaps, explained in [provider verification](provider-verification.md#outcomes). Custom root, Needs adapter, Not chat completions, Local runtime, No public API and Unverified come from official pages read on 30 December 2026. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Local server is a named adapter configured through [`LOCAL_SERVERS`](local-models.md). Separate work covers the remaining local runtimes and Anthropic. Those last labels are first backlog triage, not a capability assessment.
 
 | Public name | Catalogues | Route or follow-up |
 |---|---|---|
@@ -240,7 +240,7 @@ Route IDs identify configured integrations. The other labels are gaps, explained
 | LiteLLM Proxy (LLM Gateway) | L | Local runtime |
 | Llamafile | L | Separate work |
 | LlamaGate | L | Unverified |
-| LM Studio | L | Separate work |
+| LM Studio | L | Local server `lmstudio` |
 | Lyceum | L | `lyceum` |
 | MachGen | B | Not chat completions |
 | Manus | L | Not chat completions |
@@ -322,7 +322,7 @@ Route IDs identify configured integrations. The other labels are gaps, explained
 | Scaleway | L | `scaleway` |
 | SCX.ai | T V L | `scx` |
 | Self-Hosted | T | Separate work |
-| SGLang | B | Separate work |
+| SGLang | B | Local server `sglang` |
 | SiliconFlow | T | `siliconflow` |
 | Smallest AI | T | Speech |
 | Snowflake Cortex | T L | Native / account |
@@ -350,7 +350,7 @@ Route IDs identify configured integrations. The other labels are gaps, explained
 | v0 | L | No public API |
 | Valkey - Vector Store | L | Retrieval / agents |
 | Vercel AI Gateway | L | `vercel` |
-| vLLM | B L | Separate work |
+| vLLM | B L | Local server `vllm` |
 | Volcano Engine (Volcengine) | L | `volcengine` |
 | Voyage AI by MongoDB | V L | Retrieval / agents |
 | Wafer | T B V | `wafer` |

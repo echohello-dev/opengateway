@@ -160,7 +160,8 @@ Use `POST /v1/chat/completions` for both OpenAI and Anthropic. By default, a `gp
 | **AWS Bedrock** | routed, adapter pending | `bedrock/*`, `amazon.*` | _(AWS credentials)_ |
 | **Azure OpenAI** | planned | `azure/*` | `AZURE_OPENAI_API_KEY` |
 | **Google Vertex** | planned | `vertex/*` | _(GCP credentials)_ |
-| **vLLM / local** | planned | `local/*` | _(none)_ |
+| **LM Studio, vLLM, llama.cpp, LocalAI, SGLang** | shipped ([self-hosted](docs/local-models.md)) | `ROUTES_JSON` only | `LOCAL_SERVERS` (key optional) |
+| **Hosted OpenAI-compatible** | shipped ([catalogue](docs/providers.md)) | `ROUTES_JSON` only | `HOSTED_PROVIDERS` |
 
 [Adding a provider](docs/architecture.md#adding-a-provider) takes three steps: implement `BaseProvider`, add a routing rule, configure the key.
 
