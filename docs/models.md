@@ -275,9 +275,16 @@ Custom routes are config-driven today; the control-plane CRUD API is #138.
    `acme/fast` route through the target model's providers and echo
    `acme/fast` in the response.
 
+## Routers and declarative strategies
+
+Synthetic router model IDs, built-in `og/` routers, `ordered` / `cheapest`
+/ `highest_quality` strategies, the `strategy-tree.v1` pipeline DSL,
+benchmark data and ranking explanations build on this catalogue. See
+[docs/routing.md](routing.md) for `ROUTERS_JSON`, `STRATEGIES_JSON`,
+`BENCHMARKS_JSON`, explain endpoints and fallback failure classes.
+
 ## Out of scope
 
 Native OpenAI Responses, Anthropic Messages and Gemini GenerateContent
-routes (#128–#130), fidelity negotiation (#131), declarative routing
-strategies (#134) and the control-plane/dashboard (#138) build on this
-catalogue but are separate issues.
+routes (#128–#130), the full control-plane/dashboard (#138) and budget
+governance (#135–#136) build on this catalogue but are separate issues.

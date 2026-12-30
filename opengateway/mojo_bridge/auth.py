@@ -83,6 +83,30 @@ def authenticate_authorization(authorization: str | None) -> AuthResult:
             rpm_limit=None,
         )
 
+    # Control-plane keys (ADR-009) are checked live so revocation,
+    # expiry, workspace pause and personal-key role loss take effect at
+    # request time. They are deliberately not cached here.
+    from opengateway.control_plane.service import get_control_plane_service
+
+    cp_key = get_control_plane_service().lookup_inference_key(key_hash)
+    if cp_key is not None:
+        return AuthResult(
+            key_id=str(cp_key["key_id"]),
+            name=str(cp_key.get("name") or ""),
+            is_admin=False,
+            models=cp_key.get("models"),
+            max_budget=cp_key.get("max_budget"),
+            budget_used=float(cp_key.get("budget_used") or 0.0),
+            max_cost_usd=cp_key.get("max_cost_usd"),
+            tpm_limit=cp_key.get("tpm_limit"),
+            rpm_limit=cp_key.get("rpm_limit"),
+            workspace_id=cp_key.get("workspace_id"),
+            org_id=cp_key.get("org_id"),
+            user_id=cp_key.get("user_id"),
+            groups=cp_key.get("groups"),
+            role=cp_key.get("role"),
+        )
+
     record = _lookup_virtual_key(key_hash)
     if record is None:
         raise InvalidApiKeyError("invalid virtual key")
@@ -117,12 +141,12 @@ def _lookup_virtual_key(key_hash: str) -> AuthResult | None:
         max_cost_usd=record.max_cost_usd,
         tpm_limit=record.tpm_limit,
         rpm_limit=record.rpm_limit,
-        team_id=record.team_id,
-        org_id=record.org_id,
-        workspace_id=record.workspace_id,
-        user_id=record.user_id,
-        groups=record.groups,
-        role=record.role,
+        team_id=getattr(record, "team_id", None),
+        org_id=getattr(record, "org_id", None),
+        workspace_id=getattr(record, "workspace_id", None),
+        user_id=getattr(record, "user_id", None),
+        groups=getattr(record, "groups", None),
+        role=getattr(record, "role", None),
     )
     _cache[key_hash] = (result, time.monotonic() + _CACHE_TTL_S)
     return result

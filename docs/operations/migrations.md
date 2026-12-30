@@ -144,3 +144,13 @@ container workflows (see [supply-chain.md](supply-chain.md)). If an
 update check is added later, ADR-012 requires it to be documented and
 opt-out; keep egress allow-lists in
 [outbound-hosts.md](outbound-hosts.md) updated when that happens.
+
+
+## Control-plane schema
+
+`python -m opengateway.migrate migrate` also creates the Postgres
+`control_plane_state` table (workspaces, roles, keys and review audit) and
+adds `virtual_keys.workspace_id` for deployments using the legacy virtual-key
+table. `check` verifies the `virtual_keys.workspace_id` column; without
+`DATABASE_URL`, the control plane falls back to embedded SQLite at
+`CONTROL_PLANE_DB_PATH`. See [../control-plane.md](../control-plane.md).

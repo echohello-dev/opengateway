@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import threading
 from collections.abc import AsyncGenerator, Callable
@@ -20,7 +21,6 @@ from opengateway.alerts import (
     delete_channel,
     evaluate_alerts,
     get_channel_summary,
-    list_channels,
     list_deliveries,
     list_visible_alerts,
     mark_alert_read,
@@ -30,6 +30,7 @@ from opengateway.alerts import (
     unread_count,
     update_channel,
 )
+from opengateway.audit import list_audit_events, record_audit_event
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.budgets import (
     ConcurrencyLease,
@@ -55,14 +56,19 @@ from opengateway.catalogue import (
     resolve_model,
 )
 from opengateway.config import get_settings
+from opengateway.control_plane.auth import require_scope
+from opengateway.control_plane.principal import AdminPrincipal
+from opengateway.control_plane.routes import router as control_plane_router
 from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
+    InvalidApiKeyError,
     InvalidJsonError,
     InvalidRequestError,
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderAdapterMissingError,
+    ReviewRequiredError,
     code_for_status,
     openai_error_body,
     retry_headers,
@@ -70,6 +76,7 @@ from opengateway.errors import (
     to_gateway_error,
     upstream_stream_error_frame,
 )
+from opengateway.failover import parse_max_attempts_header
 from opengateway.fidelity import (
     FIDELITY_HEADER,
     StructuredOutputRequirement,
@@ -81,6 +88,7 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.ingest import ingest_otlp_payload
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_rate_limit,
@@ -108,6 +116,7 @@ from opengateway.traces import (
     new_trace,
     observability_status,
     provider_name,
+    recording_enabled,
     request_id_from_state,
     session_traces,
     set_runtime_recording,
@@ -240,12 +249,40 @@ async def get_virtual_key(
 
 
 async def get_admin_key(
+    request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
 ) -> VirtualKey:
     """Management endpoints accept admin/root keys only, never inference keys."""
+    ingest_token = get_settings().trace_ingest_token
+    if ingest_token:
+        raw_auth = request.headers.get("authorization", "")
+        supplied = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else None
+        if supplied and hmac.compare_digest(supplied, ingest_token):
+            raise InvalidApiKeyError("trace ingest token is write-only")
     if not virtual_key.is_admin:
         raise PermissionDeniedError("admin key required")
     return virtual_key
+
+
+async def get_ingest_token(request: Request) -> None:
+    """Authenticate the write-only OTLP ingest token.
+
+    Ingest is available only while trace recording is enabled; while
+    recording is off the route behaves as not found. The token is only
+    ever accepted on the write endpoint, never on read routes.
+    """
+    settings = get_settings()
+    if not recording_enabled(settings):
+        raise GatewayError("trace ingest is disabled", code="not_found")
+    configured = settings.trace_ingest_token
+    if not configured:
+        raise InvalidApiKeyError("trace ingest token is not configured")
+    raw_auth = request.headers.get("authorization", "")
+    supplied = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else None
+    if not supplied:
+        supplied = request.headers.get("x-og-ingest-token")
+    if not supplied or not hmac.compare_digest(supplied, configured):
+        raise InvalidApiKeyError("invalid trace ingest token")
 
 
 def _credential_service() -> Any:
@@ -460,14 +497,27 @@ app = FastAPI(
 app.add_middleware(HttpMetricsMiddleware)
 # Outermost, so health, metrics, errors, and streams all carry the id.
 app.add_middleware(RequestIdMiddleware)
+app.include_router(control_plane_router)
 
 
 def gateway_error_response(error: GatewayError) -> JSONResponse:
-    """Same body and headers as the Mojo bridge's ``error_response``."""
+    """Same body and headers as the Mojo bridge's ``error_response``.
+
+    ``review_required`` errors additionally carry the review payload and
+    digest both inside ``error`` and at the top level.
+    """
+    body = openai_error_body(error)
+    headers = retry_headers(error)
+    if isinstance(error, ReviewRequiredError):
+        body["error"]["review"] = error.review
+        body["error"]["digest"] = error.digest
+        body["review"] = error.review
+        body["digest"] = error.digest
+        headers["x-og-review-digest"] = error.digest
     return JSONResponse(
         status_code=error.status,
-        content=openai_error_body(error),
-        headers=retry_headers(error),
+        content=body,
+        headers=headers,
     )
 
 
@@ -551,7 +601,7 @@ async def get_model(model_id: str, request: Request) -> Response:
 
 def _trace_for_request(request: Request, virtual_key: VirtualKey) -> TraceContext:
     headers = {key.lower(): value for key, value in request.headers.items()}
-    workspace = virtual_key.org_id or virtual_key.team_id
+    workspace = virtual_key.workspace_id or virtual_key.org_id or virtual_key.team_id
     return new_trace(
         request_id=request_id_from_state(request),
         headers=headers,
@@ -583,7 +633,8 @@ async def chat_completions(
             request.headers.get("x-og-provider"),
             request.headers.get("x-og-provider-order"),
         )
-        enforce_workspace_active()
+        max_attempts = parse_max_attempts_header(request.headers.get("x-og-max-attempts"))
+        enforce_workspace_active(workspace_id=virtual_key.workspace_id)
         resolved = None
         resolution_error: ModelNotFoundError | None = None
         try:
@@ -591,6 +642,9 @@ async def chat_completions(
                 body.model,
                 provider_allow=allow,
                 provider_order=preference,
+                request_body=payload,
+                key_models=virtual_key.models,
+                workspace_id=virtual_key.workspace_id,
             )
         except ModelNotFoundError as exc:
             resolution_error = exc
@@ -630,7 +684,7 @@ async def chat_completions(
         # Fidelity negotiation runs before provider dispatch, so strict
         # refusals (422) and invalid policy headers (400) are plain JSON even
         # for streaming requests.
-        capabilities = capabilities_for(body.model, primary_module)
+        capabilities = capabilities_for(resolved.selected_model or body.model, primary_module)
         negotiation = negotiate_request(requested_body, capabilities, policy)
         request_body = negotiation.body
         response_headers = dict(evaluation.headers)
@@ -658,6 +712,7 @@ async def chat_completions(
                 providers=targets,
                 attempts=trace.attempts,
                 workspace_id=virtual_key.workspace_id,
+                max_attempts=max_attempts,
             )
             try:
                 first_chunk = await _anext_or_none(stream)
@@ -720,6 +775,7 @@ async def chat_completions(
                 providers=targets,
                 attempts=trace.attempts,
                 workspace_id=virtual_key.workspace_id,
+                max_attempts=max_attempts,
             )
         except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
             raise to_gateway_error(exc) from exc
@@ -792,7 +848,7 @@ async def observability_traces(
     model: str | None = None,
     outcome: str | None = None,
     status_code: int | None = None,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     traces = list_traces(
         limit=limit,
@@ -808,7 +864,7 @@ async def observability_traces(
 @app.get("/observability/traces/{request_id}")
 async def observability_trace(
     request_id: str,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     record = get_trace(request_id)
     if record is None:
@@ -820,7 +876,7 @@ async def observability_trace(
 async def observability_session(
     session_id: str,
     limit: int = 200,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:read")),
 ) -> dict[str, Any]:
     traces = session_traces(session_id, limit=limit)
     return {"session_id": session_id, "traces": traces, "count": len(traces)}
@@ -829,19 +885,71 @@ async def observability_session(
 @app.post("/observability/trace-recording")
 async def observability_trace_recording(
     payload: TraceRecordingToggle,
-    _virtual_key: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("observability:write")),
 ) -> dict[str, Any]:
     if not set_runtime_recording(payload.enabled):
         raise GatewayError(
             "trace recording is pinned by TRACE_ENABLED",
             code="setting_pinned",
         )
+    record_audit_event(
+        _principal.id,
+        "observability.trace_recording",
+        "trace-recording",
+        details={"enabled": bool(payload.enabled)},
+    )
     return observability_status()
+
+
+@app.post("/observability/v1/traces")
+async def ingest_otlp_traces(
+    request: Request,
+    _ingest: None = Depends(get_ingest_token),
+) -> dict[str, Any]:
+    """OTLP/HTTP JSON trace ingest. Write-only ingest token required."""
+    raw = await request.body()
+    if not raw:
+        raise InvalidJsonError("empty request body")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise InvalidJsonError("request body must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise InvalidJsonError("request body must be a JSON object")
+    result = ingest_otlp_payload(payload)
+    response: dict[str, Any] = {
+        "partialSuccess": {},
+        "accepted": result["accepted"],
+        "rejected": result["rejected"],
+    }
+    if result["rejected"]:
+        response["partialSuccess"] = {"rejectedSpans": str(result["rejected"])}
+    return response
+
+
+@app.get("/admin/v1/audit")
+@app.get("/admin/v1/audit-log")
+@app.get("/observability/audit")
+@app.get("/observability/audit-log")
+async def audit_log(
+    limit: int = 100,
+    actor: str | None = None,
+    action: str | None = None,
+    target: str | None = None,
+    _virtual_key: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    events = list_audit_events(
+        limit=limit,
+        actor=actor,
+        action=action,
+        target=target,
+    )
+    return {"events": events, "count": len(events)}
 
 
 @app.get("/admin/v1/provider-credentials")
 async def list_provider_credentials(
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -854,7 +962,7 @@ async def list_provider_credentials(
 @app.get("/admin/v1/provider-credentials/{name}")
 async def get_provider_credential(
     name: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -869,7 +977,7 @@ async def get_provider_credential(
 @app.post("/admin/v1/provider-credentials")
 async def create_provider_credential(
     body: CredentialCreateRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> JSONResponse:
     service = _credential_service()
     try:
@@ -882,6 +990,12 @@ async def create_provider_credential(
         )
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.create",
+        body.name,
+        details={"provider": body.provider, "kind": body.kind or "key"},
+    )
     return JSONResponse(status_code=201, content={"credential": summary.to_dict()})
 
 
@@ -889,7 +1003,7 @@ async def create_provider_credential(
 async def put_provider_credential(
     name: str,
     body: CredentialUpsertRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -902,13 +1016,19 @@ async def put_provider_credential(
         )
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.update",
+        name,
+        details={"provider": body.provider, "kind": body.kind or "key"},
+    )
     return {"credential": summary.to_dict()}
 
 
 @app.delete("/admin/v1/provider-credentials/{name}")
 async def delete_provider_credential(
     name: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:write")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -916,6 +1036,12 @@ async def delete_provider_credential(
         summary = service.get_credential(name)
     except Exception as exc:
         raise _management_error(exc) from exc
+    record_audit_event(
+        _principal.id,
+        "credential.delete",
+        name,
+        details={"deleted": bool(deleted)},
+    )
     return {
         "name": name,
         "deleted": deleted,
@@ -926,7 +1052,7 @@ async def delete_provider_credential(
 @app.get("/admin/v1/provider-key-pools")
 async def list_provider_key_pools(
     workspace_id: str | None = None,
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -938,7 +1064,7 @@ async def list_provider_key_pools(
 
 @app.get("/admin/v1/workload-identities")
 async def list_workload_identities(
-    _admin: VirtualKey = Depends(get_admin_key),
+    _principal: AdminPrincipal = Depends(require_scope("credentials:read")),
 ) -> dict[str, Any]:
     service = _credential_service()
     try:
@@ -956,45 +1082,136 @@ async def get_limits(
     return limits_for_key(LimitContext.from_auth(virtual_key))
 
 
-# ── Budgets and spend (minimal control endpoints, ADR-008 / #135) ──────────
+# ── Budgets and spend (ADR-008 / #135, integrated with control-plane RBAC) ──
+
+
+def _principal_workspace_id(principal: AdminPrincipal, requested: str | None = None) -> str | None:
+    scoped = getattr(principal, "workspace_id", None)
+    if scoped:
+        if requested and requested != scoped:
+            raise PermissionDeniedError("admin credential is scoped to another workspace")
+        return str(scoped)
+    return requested
+
+
+def _accessible_workspaces(principal: AdminPrincipal) -> set[str] | None:
+    """None means org-wide access; otherwise the workspace ids the actor reaches."""
+    if principal.kind in {"root", "legacy_admin"}:
+        return None
+    if getattr(principal, "workspace_id", None):
+        return {str(principal.workspace_id)}
+    if not principal.session or not principal.user_id:
+        return None
+    if principal.org_roles & {"owner", "admin"}:
+        return None
+    try:
+        from opengateway.control_plane.service import get_control_plane_service
+
+        _scopes, _org_roles, workspace_scopes = (
+            get_control_plane_service().authorization_active_roles(principal)
+        )
+        return set(workspace_scopes)
+    except Exception:
+        return set()
+
+
+def _budget_workspace_ids(budget: Any) -> set[str]:
+    ids: set[str] = set()
+    if getattr(budget, "workspace_id", None) not in (None, "*"):
+        ids.add(str(budget.workspace_id))
+    if getattr(budget, "scope", None) == "workspace":
+        ids.add(str(budget.target))
+    if getattr(budget, "scope", None) == "key" and getattr(budget, "target", None):
+        try:
+            from opengateway.control_plane.service import get_control_plane_service
+
+            key = get_control_plane_service().get_key(str(budget.target))
+            if key.get("workspace_id"):
+                ids.add(str(key["workspace_id"]))
+        except Exception:
+            pass
+    return ids
+
+
+def _can_access_workspace_set(allowed: set[str] | None, workspace_ids: set[str]) -> bool:
+    if allowed is None:
+        return True
+    if not workspace_ids:
+        return False
+    return bool(workspace_ids & allowed)
 
 
 @app.get("/admin/v1/budgets")
 async def admin_list_budgets(
-    _admin: VirtualKey = Depends(get_admin_key),
+    workspace_id: str | None = None,
+    principal: AdminPrincipal = Depends(require_scope("policies:read")),
 ) -> dict[str, Any]:
-    budgets = [budget.to_admin_dict() for budget in list_budgets()]
+    workspace_id = _principal_workspace_id(principal, workspace_id)
+    allowed = {workspace_id} if workspace_id else _accessible_workspaces(principal)
+    budgets = [
+        budget.to_admin_dict()
+        for budget in list_budgets()
+        if _can_access_workspace_set(allowed, _budget_workspace_ids(budget))
+    ]
     return {"budgets": budgets, "count": len(budgets)}
 
 
 @app.get("/admin/v1/budgets/{budget_id}")
 async def admin_get_budget(
     budget_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:read")),
 ) -> dict[str, Any]:
     budget = get_budget(budget_id)
     if budget is None:
         raise GatewayError("budget not found", code="not_found")
+    allowed = _accessible_workspaces(principal)
+    if not _can_access_workspace_set(allowed, _budget_workspace_ids(budget)):
+        raise PermissionDeniedError("budget is outside this principal's workspace scope")
     return {"budget": budget.to_admin_dict()}
 
 
 @app.post("/admin/v1/budgets")
 async def admin_create_budget(
     body: BudgetCreateRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> JSONResponse:
+    scoped_ws = getattr(principal, "workspace_id", None)
+    workspace_id = body.workspace_id
+    target = body.target if body.target is not None else body.scope_id
+    if scoped_ws:
+        if workspace_id and workspace_id != scoped_ws:
+            raise PermissionDeniedError("admin credential is scoped to another workspace")
+        workspace_id = str(scoped_ws)
+        if body.scope in {"organisation", "organization", "org"}:
+            raise PermissionDeniedError(
+                "workspace-scoped credential cannot manage organisation budgets"
+            )
+        if body.scope == "workspace":
+            target = str(scoped_ws)
     budget = create_budget(
         scope=body.scope,
-        target=body.target if body.target is not None else body.scope_id,
+        target=target,
         limit_usd=body.limit_usd,
         window=body.window,
         on_limit=body.mode or body.on_limit,
         unknown_price=body.unknown_price,
         thresholds=body.thresholds,
-        workspace_id=body.workspace_id,
+        workspace_id=workspace_id,
         org_id=body.org_id,
         budget_id=body.id,
         metadata=body.metadata,
+    )
+    record_audit_event(
+        principal.id,
+        "budget.create",
+        budget.id,
+        details={
+            "scope": budget.scope,
+            "target": budget.target,
+            "window": budget.window,
+            "limit_usd": budget.limit_usd,
+            "mode": budget.on_limit,
+        },
     )
     return JSONResponse(status_code=201, content={"budget": budget.to_admin_dict()})
 
@@ -1003,8 +1220,15 @@ async def admin_create_budget(
 async def admin_update_budget(
     budget_id: str,
     body: BudgetUpdateRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    existing = get_budget(budget_id)
+    if existing is None:
+        raise GatewayError("budget not found", code="not_found")
+    if not _can_access_workspace_set(
+        _accessible_workspaces(principal), _budget_workspace_ids(existing)
+    ):
+        raise PermissionDeniedError("budget is outside this principal's workspace scope")
     budget = update_budget(
         budget_id,
         limit_usd=body.limit_usd,
@@ -1016,17 +1240,35 @@ async def admin_update_budget(
         workspace_id=body.workspace_id,
         org_id=body.org_id,
     )
+    record_audit_event(
+        principal.id,
+        "budget.update",
+        budget.id,
+        details={
+            "limit_usd": budget.limit_usd,
+            "mode": budget.on_limit,
+            "window": budget.window,
+        },
+    )
     return {"budget": budget.to_admin_dict()}
 
 
 @app.delete("/admin/v1/budgets/{budget_id}")
 async def admin_delete_budget(
     budget_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    existing = get_budget(budget_id)
+    if existing is None:
+        raise GatewayError("budget not found", code="not_found")
+    if not _can_access_workspace_set(
+        _accessible_workspaces(principal), _budget_workspace_ids(existing)
+    ):
+        raise PermissionDeniedError("budget is outside this principal's workspace scope")
     deleted = delete_budget(budget_id)
     if not deleted:
         raise GatewayError("budget not found", code="not_found")
+    record_audit_event(principal.id, "budget.delete", budget_id, details={})
     return {"id": budget_id, "deleted": True}
 
 
@@ -1040,9 +1282,10 @@ async def admin_spend_report(
     since: str | None = None,
     until: str | None = None,
     limit: int = 200,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("usage:read")),
 ) -> dict[str, Any]:
-    return spend_report(
+    workspace_id = _principal_workspace_id(principal, workspace_id)
+    report = spend_report(
         key_id=key_id,
         person_id=person_id,
         model=model,
@@ -1052,18 +1295,43 @@ async def admin_spend_report(
         until=until,
         limit=limit,
     )
+    allowed = _accessible_workspaces(principal)
+    if allowed is not None and not workspace_id:
+        report["records"] = [row for row in report["records"] if row.get("workspace_id") in allowed]
+        report["count"] = len(report["records"])
+        report["total_cost_usd"] = round(
+            sum(float(row.get("cost_usd") or 0.0) for row in report["records"]), 10
+        )
+        report["total_tokens"] = sum(int(row.get("total_tokens") or 0) for row in report["records"])
+    return report
 
 
 @app.post("/admin/v1/spend/reprice")
 async def admin_reprice_spend(
     body: RepriceRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
     updated = reprice_unknown_spend(body.model, body.input_price_per_1k, body.output_price_per_1k)
+    record_audit_event(
+        principal.id,
+        "spend.reprice",
+        body.model,
+        details={"updated": updated},
+    )
     return {"model": body.model, "updated": updated}
 
 
 # ── Alerts inbox, channels and delivery (ADR-008 / #136) ────────────────────
+
+
+def _alert_listing_actor(
+    actor: Actor,
+    *,
+    unread_only: bool,
+    limit: int,
+) -> dict[str, Any]:
+    alerts = list_visible_alerts(actor, only_unread=unread_only, limit=limit)
+    return {"alerts": alerts, "count": len(alerts), "unread_count": unread_count(actor)}
 
 
 def _alert_listing(
@@ -1073,8 +1341,7 @@ def _alert_listing(
     limit: int,
 ) -> dict[str, Any]:
     actor = Actor.from_auth(virtual_key)
-    alerts = list_visible_alerts(actor, only_unread=unread_only, limit=limit)
-    return {"alerts": alerts, "count": len(alerts), "unread_count": unread_count(actor)}
+    return _alert_listing_actor(actor, unread_only=unread_only, limit=limit)
 
 
 @app.get("/v1/alerts")
@@ -1120,10 +1387,10 @@ async def admin_list_alerts_endpoint(
     unread_only: bool = False,
     unread: bool | None = None,
     limit: int = 100,
-    admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("usage:read")),
 ) -> dict[str, Any]:
-    return _alert_listing(
-        admin,
+    return _alert_listing_actor(
+        Actor.from_principal(principal),
         unread_only=bool(unread_only or unread),
         limit=limit,
     )
@@ -1131,50 +1398,82 @@ async def admin_list_alerts_endpoint(
 
 @app.get("/admin/v1/alerts/unread-count")
 async def admin_unread_count_endpoint(
-    admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("usage:read")),
 ) -> dict[str, int]:
-    return {"unread_count": unread_count(Actor.from_auth(admin))}
+    return {"unread_count": unread_count(Actor.from_principal(principal))}
 
 
 @app.post("/admin/v1/alerts/{alert_id}/read")
 async def admin_mark_alert_read_endpoint(
     alert_id: str,
-    admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("usage:read")),
 ) -> dict[str, Any]:
-    alert = mark_alert_read(alert_id, Actor.from_auth(admin))
+    alert = mark_alert_read(alert_id, Actor.from_principal(principal))
     return {"alert": alert}
 
 
 @app.post("/admin/v1/alerts/read-all")
 async def admin_mark_all_alerts_read_endpoint(
-    admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("usage:read")),
 ) -> dict[str, Any]:
-    marked = mark_all_alerts_read(Actor.from_auth(admin))
+    marked = mark_all_alerts_read(Actor.from_principal(principal))
     return {"marked": marked}
 
 
 @app.post("/admin/v1/alerts/evaluate")
 async def admin_evaluate_alerts(
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
     created = evaluate_alerts()
     processed = process_due_deliveries()
+    record_audit_event(
+        principal.id,
+        "alert.evaluate",
+        "alerts",
+        details={"created": len(created), "processed": len(processed)},
+    )
     return {"created": created, "created_count": len(created), "processed": len(processed)}
+
+
+def _check_channel_scope(principal: AdminPrincipal, channel_id: str | None) -> None:
+    if not channel_id:
+        return
+    from opengateway.budgets import get_store as governance_store
+
+    raw = governance_store().get_channel(channel_id)
+    if raw is None:
+        return
+    allowed = _accessible_workspaces(principal)
+    if allowed is None:
+        return
+    channel_ws = raw.get("workspace_id")
+    if not channel_ws or channel_ws not in allowed:
+        raise PermissionDeniedError("alert channel is outside this principal's workspace scope")
 
 
 @app.get("/admin/v1/alert-channels")
 async def admin_list_alert_channels(
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:read")),
 ) -> dict[str, Any]:
-    channels = list_channels()
+    from opengateway.budgets import get_store as governance_store
+
+    allowed = _accessible_workspaces(principal)
+    channels = []
+    for raw in governance_store().list_channels():
+        if allowed is not None and raw.get("workspace_id") not in allowed:
+            continue
+        from opengateway.alerts import channel_summary
+
+        channels.append(channel_summary(raw))
     return {"channels": channels, "count": len(channels)}
 
 
 @app.get("/admin/v1/alert-channels/{channel_id}")
 async def admin_get_alert_channel(
     channel_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:read")),
 ) -> dict[str, Any]:
+    _check_channel_scope(principal, channel_id)
     summary = get_channel_summary(channel_id)
     if summary is None:
         raise GatewayError("alert channel not found", code="not_found")
@@ -1184,7 +1483,7 @@ async def admin_get_alert_channel(
 @app.post("/admin/v1/alert-channels")
 async def admin_create_alert_channel(
     body: AlertChannelCreateRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> JSONResponse:
     config = dict(body.config or {})
     email = body.to if body.to is not None else body.email
@@ -1195,14 +1494,26 @@ async def admin_create_alert_channel(
         config["webhook_url"] = webhook
     if body.channel is not None:
         config["channel"] = body.channel
+    scoped_ws = getattr(principal, "workspace_id", None)
+    workspace_id = body.workspace_id
+    if scoped_ws:
+        if workspace_id and workspace_id != scoped_ws:
+            raise PermissionDeniedError("admin credential is scoped to another workspace")
+        workspace_id = str(scoped_ws)
     summary = create_channel(
         name=body.name,
         kind=body.kind,
         config=config,
         recipient_role=body.recipient_role,
-        workspace_id=body.workspace_id,
+        workspace_id=workspace_id,
         org_id=body.org_id,
         channel_id=body.id,
+    )
+    record_audit_event(
+        principal.id,
+        "alert_channel.create",
+        str(summary["id"]),
+        details={"kind": summary["kind"], "name": summary["name"]},
     )
     return JSONResponse(status_code=201, content={"channel": summary})
 
@@ -1211,8 +1522,9 @@ async def admin_create_alert_channel(
 async def admin_update_alert_channel(
     channel_id: str,
     body: AlertChannelUpdateRequest,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    _check_channel_scope(principal, channel_id)
     summary = update_channel(
         channel_id,
         name=body.name,
@@ -1221,33 +1533,49 @@ async def admin_update_alert_channel(
         workspace_id=body.workspace_id,
         org_id=body.org_id,
     )
+    record_audit_event(
+        principal.id,
+        "alert_channel.update",
+        channel_id,
+        details={"name": summary["name"]},
+    )
     return {"channel": summary}
 
 
 @app.delete("/admin/v1/alert-channels/{channel_id}")
 async def admin_delete_alert_channel(
     channel_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    _check_channel_scope(principal, channel_id)
     deleted = delete_channel(channel_id)
     if not deleted:
         raise GatewayError("alert channel not found", code="not_found")
+    record_audit_event(principal.id, "alert_channel.delete", channel_id, details={})
     return {"id": channel_id, "deleted": True}
 
 
 @app.post("/admin/v1/alert-channels/{channel_id}/test")
 async def admin_test_alert_channel(
     channel_id: str,
-    admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
-    return test_send(admin.key_id, channel_id=channel_id)
+    _check_channel_scope(principal, channel_id)
+    result = test_send(principal.id, channel_id=channel_id)
+    record_audit_event(
+        principal.id,
+        "alert_channel.test",
+        channel_id,
+        details={"kind": result.get("kind")},
+    )
+    return result
 
 
 @app.post("/admin/v1/alert-channels/test-send")
 @app.post("/admin/v1/alerts/test-send")
 async def admin_test_send(
     body: AlertTestSendRequest,
-    admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
     channel_id = body.channel_id
     if (
@@ -1256,13 +1584,22 @@ async def admin_test_send(
         and (body.kind is None or body.channel.startswith(("ch_", "env:")))
     ):
         channel_id = body.channel
-    return test_send(
-        admin.key_id,
+    if channel_id:
+        _check_channel_scope(principal, channel_id)
+    result = test_send(
+        principal.id,
         kind=body.kind,
         to=body.to or body.email or body.recipient,
         webhook_url=body.webhook_url or body.url,
         channel_id=channel_id,
     )
+    record_audit_event(
+        principal.id,
+        "alert.test_send",
+        str(channel_id or body.kind or "alert"),
+        details={"kind": result.get("kind")},
+    )
+    return result
 
 
 @app.get("/admin/v1/alert-deliveries")
@@ -1270,27 +1607,57 @@ async def admin_list_deliveries(
     alert_id: str | None = None,
     status: str | None = None,
     limit: int = 100,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("usage:read")),
 ) -> dict[str, Any]:
+    allowed = _accessible_workspaces(principal)
     deliveries = list_deliveries(alert_id=alert_id, status=status, limit=limit)
+    if allowed is not None:
+        from opengateway.budgets import get_store as governance_store
+
+        store = governance_store()
+        filtered = []
+        for delivery in deliveries:
+            alert_id = delivery.get("alert_id")
+            alert = store.get_alert(str(alert_id)) if alert_id else None
+            if alert is None:
+                continue
+            if alert.get("workspace_id") in allowed or (
+                alert.get("scope") == "key"
+                and alert.get("key_id")
+                and not alert.get("workspace_id")
+            ):
+                filtered.append(delivery)
+        deliveries = filtered
     return {"deliveries": deliveries, "count": len(deliveries)}
 
 
 @app.post("/admin/v1/alert-deliveries/process")
 async def admin_process_deliveries(
     force: bool = False,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
     processed = process_due_deliveries(force=force)
+    record_audit_event(
+        principal.id,
+        "alert_delivery.process",
+        "deliveries",
+        details={"processed": len(processed), "force": bool(force)},
+    )
     return {"processed": processed, "count": len(processed)}
 
 
 @app.post("/admin/v1/alert-deliveries/{delivery_id}/retry")
 async def admin_retry_delivery(
     delivery_id: str,
-    _admin: VirtualKey = Depends(get_admin_key),
+    principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
     delivery = attempt_delivery(delivery_id)
+    record_audit_event(
+        principal.id,
+        "alert_delivery.retry",
+        delivery_id,
+        details={"status": delivery.get("status")},
+    )
     return {"delivery": delivery}
 
 
@@ -1307,6 +1674,183 @@ async def _alert_worker_loop() -> None:
             raise
         except Exception:
             logger.warning("alert worker tick failed", exc_info=True)
+
+
+async def _read_optional_json_object(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise InvalidJsonError("request body must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise InvalidJsonError("request body must be a JSON object")
+    return payload
+
+
+@app.get("/admin/v1/strategies")
+async def list_routing_strategies(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import list_strategies
+
+    return {"strategies": list_strategies()}
+
+
+@app.post("/admin/v1/strategies")
+async def create_routing_strategy(
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    from opengateway.routers import create_strategy
+
+    payload = await _read_json_object(request)
+    strategy = create_strategy(payload)
+    return JSONResponse(status_code=201, content={"strategy": strategy})
+
+
+@app.get("/admin/v1/strategies/{strategy_id}")
+async def get_routing_strategy(
+    strategy_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import get_strategy
+
+    return {"strategy": get_strategy(strategy_id)}
+
+
+@app.put("/admin/v1/strategies/{strategy_id}")
+async def update_routing_strategy(
+    strategy_id: str,
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import update_strategy
+
+    payload = await _read_json_object(request)
+    return {"strategy": update_strategy(strategy_id, payload)}
+
+
+@app.delete("/admin/v1/strategies/{strategy_id}")
+async def delete_routing_strategy(
+    strategy_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import delete_strategy
+
+    return delete_strategy(strategy_id)
+
+
+@app.get("/admin/v1/routers")
+async def list_routing_routers(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import list_routers
+
+    return {"routers": list_routers()}
+
+
+@app.post("/admin/v1/routers")
+async def create_routing_router(
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    from opengateway.routers import create_router
+
+    payload = await _read_json_object(request)
+    router = create_router(payload)
+    return JSONResponse(status_code=201, content={"router": router})
+
+
+@app.post("/admin/v1/routers/{router_id:path}/explain")
+async def explain_routing_router_admin(
+    router_id: str,
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    return await _explain_router_request(router_id, request)
+
+
+@app.get("/admin/v1/routers/{router_id:path}/explain")
+async def explain_routing_router_admin_get(
+    router_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import explain_router
+
+    return explain_router(router_id)
+
+
+@app.post("/v1/routers/{router_id:path}/explain")
+async def explain_routing_router(
+    router_id: str,
+    request: Request,
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, Any]:
+    return await _explain_router_request(
+        router_id,
+        request,
+        key_models=virtual_key.models,
+    )
+
+
+async def _explain_router_request(
+    router_id: str,
+    request: Request,
+    *,
+    key_models: list[str] | None = None,
+) -> dict[str, Any]:
+    from opengateway.routers import explain_router
+
+    payload = await _read_optional_json_object(request)
+    raw_request = payload.get("request")
+    request_body = raw_request if isinstance(raw_request, dict) else payload or None
+    allow = payload.get("provider_allow")
+    order = payload.get("provider_order")
+    provider_allow = tuple(str(item) for item in allow) if isinstance(allow, list) else None
+    provider_order = tuple(str(item) for item in order) if isinstance(order, list) else None
+    dialect = payload.get("dialect")
+    return explain_router(
+        router_id,
+        dialect=dialect if isinstance(dialect, str) and dialect else "openai",
+        request_body=request_body,
+        provider_allow=provider_allow,
+        provider_order=provider_order,
+        key_models=key_models,
+    )
+
+
+@app.get("/admin/v1/routers/{router_id:path}")
+async def get_routing_router(
+    router_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import get_router
+
+    return {"router": get_router(router_id)}
+
+
+@app.put("/admin/v1/routers/{router_id:path}")
+async def update_routing_router(
+    router_id: str,
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import update_router
+
+    payload = await _read_json_object(request)
+    return {"router": update_router(router_id, payload)}
+
+
+@app.delete("/admin/v1/routers/{router_id:path}")
+async def delete_routing_router(
+    router_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import delete_router
+
+    return delete_router(router_id)
 
 
 def _upstream_error() -> GatewayError:

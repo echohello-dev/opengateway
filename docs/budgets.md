@@ -169,9 +169,27 @@ Existing virtual-key columns still work and are preserved:
   deployments.
 - `rpm_limit` keeps the per-key RPM limiter and appears in `/v1/limits`.
 
+## Control-plane integration
+
+Control-plane inference keys (`#138`) carry `workspace_id`, owning
+`user_id` (personal keys), organisation id, groups and role into budget
+context, so `workspace`, `person`, `organisation` and `key` budgets reach
+those keys directly. Workspace policy `max_budget` / `max_cost_usd` /
+`rpm_limit` / `tpm_limit` remains the compatibility ceiling alongside
+multi-scope budgets.
+
+Admin endpoints use the control-plane scope model: budget/channel reads
+require `policies:read`, budget/channel mutations require
+`policies:write`, spend/alert-inbox reads require `usage:read`, and
+delivery processing requires `policies:write`. Root and legacy admin keys
+keep full access. A workspace-scoped admin key or session is clamped to
+its workspace: budget lists, spend reports, alert inbox and delivery
+history are filtered, and budget/channel creation defaults to that
+workspace. Mutations record audit events (`#142`).
+
 ## Minimal admin endpoints
 
-Admin/root key required (`/admin/v1/...`):
+Admin/root key or scoped admin credential required (`/admin/v1/...`):
 
 | Method | Path | Purpose |
 |---|---|---|

@@ -61,14 +61,16 @@ dialects.
 | `invalid_api_key` | 401 | no | `authentication_error` | The bearer token is missing, malformed, unknown or revoked. |
 | `budget_exceeded` | 402 | no | `insufficient_quota` | The key's token budget is spent, a multi-scope budget is exhausted, or its worst-case request cost exceeds the remaining key/person budget. Carries `error.limit` (`scope`, `window`, `resets_at`, plus `limit_usd`/`spent_usd` only for visible key/person budgets). |
 | `permission_denied` | 403 | no | `permission_error` | The model is outside the key's allow-list. |
-| `key_disabled` | 403 | no | `permission_error` | *Reserved.* The key is disabled or suspended. |
-| `key_expired` | 403 | no | `permission_error` | *Reserved.* The key has expired. |
+| `key_disabled` | 403 | no | `permission_error` | The key is disabled or suspended. |
+| `key_expired` | 403 | no | `permission_error` | The key has expired. |
 | `price_unavailable` | 403 | no | `permission_error` | A refusing budget applies to a model with no known price. Carries `x-should-retry: false`. |
 | `model_not_found` | 404 | no | `invalid_request_error` | No route or provider serves the model. |
+| `invalid_strategy` | 400 | no | `invalid_request_error` | A routing strategy definition is invalid or unsupported. |
 | `not_found` | 404 | no | `invalid_request_error` | No such endpoint. |
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |
-| `review_required` | 409 | no | `invalid_request_error` | *Reserved.* An operator has to review the request before it runs. |
+| `review_required` | 409 | no | `invalid_request_error` | An operator has to review the request before it runs. Control-plane mutations include a review payload and digest. |
 | `setting_pinned` | 409 | no | `invalid_request_error` | A runtime toggle (for example trace recording) tried to change a setting pinned by the environment. |
+| `session_required` | 403 | no | `permission_error` | A sensitive control-plane change needs a signed-in dashboard session; admin keys are refused. |
 | `unsupported` | 422 | no | `invalid_request_error` | The route does not support a requested field (strict fidelity), or the field cannot be degraded safely (streaming, images/files, context overflow). `param` names the field. |
 | `provider_not_served` | 422 | no | `invalid_request_error` | No provider allowed by `x-og-provider` can serve the model. Lists available providers in the message and `x-og-available-providers` header. |
 | `rate_limited` | 429 | yes | `rate_limit_error` | Per-key RPM, or the server's admission limiter on the Mojo binary. |

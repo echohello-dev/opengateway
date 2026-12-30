@@ -226,6 +226,10 @@ def record_usage_for(key_id: str, total_tokens: int) -> None:
     """
     if key_id == "root" or total_tokens <= 0:
         return
+    from opengateway.control_plane.service import get_control_plane_service
+
+    # Best-effort: a control-plane key may exist outside the legacy table.
+    get_control_plane_service().record_key_usage(key_id, total_tokens)
     store = get_store()
     if store is None:
         return

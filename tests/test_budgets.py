@@ -756,6 +756,190 @@ def test_fastapi_budget_headers_and_stream_spend(
     assert report["total_cost_usd"] > 0
 
 
+def test_control_plane_key_and_workspace_scoped_admin_integration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROOT_KEY", ROOT_KEY)
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        ws_resp = client.post(
+            "/admin/v1/workspaces",
+            headers=ROOT,
+            json={"slug": "budget-team", "name": "Budget Team"},
+        )
+        assert ws_resp.status_code == 201, ws_resp.text
+        ws_id = ws_resp.json()["workspace"]["id"]
+        other = client.post(
+            "/admin/v1/workspaces",
+            headers=ROOT,
+            json={"slug": "other-team", "name": "Other Team"},
+        )
+        other_ws = other.json()["workspace"]["id"]
+
+        user_resp = client.post(
+            "/admin/v1/users",
+            headers=ROOT,
+            json={"email": "budget-dev@example.com", "name": "Budget Dev"},
+        )
+        assert user_resp.status_code == 201
+        user_id = user_resp.json()["user"]["id"]
+        role_resp = client.post(
+            f"/admin/v1/users/{user_id}/roles",
+            headers=ROOT,
+            json={"role": "developer", "workspace_id": ws_id},
+        )
+        assert role_resp.status_code == 201, role_resp.text
+        key_resp = client.post(
+            f"/admin/v1/workspaces/{ws_id}/keys",
+            headers=ROOT,
+            json={"name": "personal", "kind": "personal", "owner_user_id": user_id},
+        )
+        assert key_resp.status_code == 201, key_resp.text
+        key_id = key_resp.json()["key"]["id"]
+        key_headers = {"Authorization": f"Bearer {key_resp.json()['key']['secret']}"}
+
+        ws_budget = client.post(
+            "/admin/v1/budgets",
+            headers=ROOT,
+            json={
+                "scope": "workspace",
+                "target": ws_id,
+                "limit_usd": 100,
+                "window": "month",
+            },
+        )
+        assert ws_budget.status_code == 201
+        key_budget = client.post(
+            "/admin/v1/budgets",
+            headers=ROOT,
+            json={
+                "scope": "key",
+                "target": key_id,
+                "limit_usd": 10,
+                "window": "month",
+                "workspace_id": ws_id,
+            },
+        )
+        assert key_budget.status_code == 201
+        other_budget = client.post(
+            "/admin/v1/budgets",
+            headers=ROOT,
+            json={
+                "scope": "workspace",
+                "target": other_ws,
+                "limit_usd": 50,
+                "window": "month",
+            },
+        )
+        assert other_budget.status_code == 201
+
+        limits = client.get("/v1/limits", headers=key_headers)
+        assert limits.status_code == 200
+        body = limits.json()
+        assert body["key_id"] == key_id
+        by_scope = {item["scope"]: item for item in body["budgets"]}
+        assert set(by_scope) == {"key", "workspace"}
+        assert by_scope["key"]["limit_usd"] == 10.0
+        assert "limit_usd" not in by_scope["workspace"]
+
+        session = client.post("/admin/v1/sessions", json={}, headers=ROOT)
+        session_headers = {"Authorization": f"Bearer {session.json()['session_token']}"}
+        admin_key_resp = client.post(
+            "/admin/v1/admin-keys",
+            headers=session_headers,
+            json={
+                "name": "ws-budget-admin",
+                "preset": "workspace-admin",
+                "workspace_id": ws_id,
+            },
+        )
+        assert admin_key_resp.status_code == 201, admin_key_resp.text
+        ws_admin_headers = {
+            "Authorization": f"Bearer {admin_key_resp.json()['admin_key']['secret']}"
+        }
+        scoped_list = client.get("/admin/v1/budgets", headers=ws_admin_headers)
+        assert scoped_list.status_code == 200
+        listed = scoped_list.json()["budgets"]
+        assert any(item["id"] == ws_budget.json()["budget"]["id"] for item in listed)
+        assert any(item["id"] == key_budget.json()["budget"]["id"] for item in listed)
+        assert all(item["id"] != other_budget.json()["budget"]["id"] for item in listed)
+
+        # A workspace-scoped admin credential is clamped to its own workspace.
+        clamped = client.post(
+            "/admin/v1/budgets",
+            headers=ws_admin_headers,
+            json={
+                "scope": "workspace",
+                "target": other_ws,
+                "limit_usd": 1,
+                "window": "month",
+            },
+        )
+        assert clamped.status_code == 201
+        assert clamped.json()["budget"]["target"] == ws_id
+        assert clamped.json()["budget"]["workspace_id"] == ws_id
+
+        # Workspace-scoped admin key sees alerts for its workspace only.
+        from opengateway.budgets import SpendRecord
+
+        now = now_iso()
+        for alert_id, alert_ws in (("alr_ws_visible", ws_id), ("alr_ws_hidden", other_ws)):
+            get_store().insert_alert(
+                {
+                    "id": alert_id,
+                    "budget_id": f"bgt_{alert_id}",
+                    "scope": "workspace",
+                    "target": alert_ws,
+                    "window": "month",
+                    "period_key": "month:2026-12",
+                    "window_start": now,
+                    "window_end": None,
+                    "resets_at": None,
+                    "thresholds": [50.0],
+                    "threshold_percent": 50.0,
+                    "limit_usd": 100.0,
+                    "spent_usd": 60.0,
+                    "message": "workspace budget alert",
+                    "key_id": None,
+                    "person_id": None,
+                    "model": None,
+                    "workspace_id": alert_ws,
+                    "org_id": "org_default",
+                    "groups": [],
+                    "created_at": now,
+                }
+            )
+        alerts = client.get("/admin/v1/alerts", headers=ws_admin_headers)
+        assert alerts.status_code == 200
+        ids = {item["id"] for item in alerts.json()["alerts"]}
+        assert "alr_ws_visible" in ids
+        assert "alr_ws_hidden" not in ids
+
+        # Spend rows are filtered to the workspace as well.
+        get_store().insert_spend(
+            SpendRecord(
+                id="spend_cp_ws",
+                occurred_at=now,
+                accepted_at=now,
+                key_id=key_id,
+                person_id=user_id,
+                model="local-writer",
+                workspace_id=ws_id,
+                org_id="org_default",
+                groups=(),
+                prompt_tokens=1,
+                completion_tokens=1,
+                total_tokens=2,
+                cost_usd=0.5,
+                priced=True,
+            )
+        )
+        report = client.get("/admin/v1/spend", headers=ws_admin_headers)
+        assert report.status_code == 200
+        assert report.json()["count"] == 1
+        assert report.json()["records"][0]["workspace_id"] == ws_id
+
+
 def test_ops_docs_include_overrun_guidance() -> None:
     docs = Path(__file__).resolve().parent.parent / "docs" / "budgets.md"
     assert docs.exists()

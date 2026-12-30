@@ -49,9 +49,15 @@ key does not mark it for another.
 | `workspace_developer`, `member` | Only key/person alerts targeting the actor. | Visible. |
 | `viewer`, `workspace_viewer` | Org/workspace alerts within their scope. | Redacted (`amounts_visible: false`). |
 
-Admin/root keys default to the `admin` role. Virtual-key rows may carry a
-`role` column; otherwise non-admin keys default to
-`workspace_developer`.
+Admin/root keys default to the `admin` role. Control-plane admin keys map
+their preset to alert roles (`finance` -> finance, `viewer` -> viewer,
+`workspace-admin` -> workspace_admin, `operator`/`admin` -> admin) and
+workspace-scoped credentials only see alerts in their workspace.
+Control-plane dashboard sessions map active organisation roles (`owner`,
+`admin`, `viewer`, `member`). Inference keys inherit their owning user's
+active organisation/workspace role from the control-plane key lookup;
+otherwise non-admin virtual-key rows may carry a `role` column or default
+to `workspace_developer`.
 
 ## Delivery channels and environment
 

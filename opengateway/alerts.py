@@ -95,6 +95,47 @@ class Actor:
         )
 
     @classmethod
+    def from_principal(cls, principal: Any) -> Actor:
+        """Map a control-plane AdminPrincipal to an alert actor role."""
+        kind = str(getattr(principal, "kind", "") or "")
+        preset = getattr(principal, "preset", None)
+        org_roles = set(getattr(principal, "org_roles", ()) or ())
+        role: str | None
+        if kind in {"root", "legacy_admin"}:
+            role = "admin"
+        elif kind == "admin_key":
+            role = {
+                "finance": "finance",
+                "viewer": "viewer",
+                "workspace-admin": "workspace_admin",
+                "workspace_admin": "workspace_admin",
+                "operator": "admin",
+                "admin": "admin",
+                "credential-admin": "admin",
+            }.get(str(preset or "admin"), "admin")
+        else:
+            if "owner" in org_roles:
+                role = "owner"
+            elif "admin" in org_roles:
+                role = "admin"
+            elif "viewer" in org_roles:
+                role = "viewer"
+            elif "member" in org_roles:
+                role = "member"
+            else:
+                role = "admin"
+        user_id = getattr(principal, "user_id", None)
+        return cls(
+            id=str(getattr(principal, "id", "unknown")),
+            role=role or "admin",
+            key_id=None,
+            person_id=str(user_id) if user_id else None,
+            workspace_id=getattr(principal, "workspace_id", None),
+            org_id=None,
+            groups=(),
+        )
+
+    @classmethod
     def from_channel(
         cls,
         channel: dict[str, Any],
@@ -148,6 +189,8 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
     alert_workspace = alert.get("workspace_id")
     if role in {"owner", "admin", "finance"}:
         if actor.org_id and alert_org and actor.org_id != alert_org:
+            return (False, False)
+        if actor.workspace_id and alert_workspace and actor.workspace_id != alert_workspace:
             return (False, False)
         return (True, True)
     if role == "workspace_admin":
