@@ -34,26 +34,32 @@ Cost counts in the UTC window in which the request was **accepted**, not
 when it settled. A request that straddles midnight counts in the old day.
 `total` counts from budget creation.
 
-### Overrun semantics (settled spend)
+### Pre-dispatch reservations and overrun semantics
 
-The pre-dispatch check reads settled spend from the ledger. It does not
-reserve estimated cost for hidden-scope budgets. Concurrent requests and
-multiple replicas can therefore overshoot a limit before earlier requests
-finish and settle:
+Every applicable **refusing** budget — key, person, model, workspace,
+organisation and group — checks the worst-case cost of the request before
+dispatch: prompt tokens (including messages, system and tools) plus the
+requested maximum output tokens at the selected route's price. The check
+uses `spent + active reservations + worst-case estimate` against the limit,
+so a request that could blow past the remaining amount is refused before
+any provider call. Hidden-scope refusals still omit amounts.
 
-- With `N` concurrent requests, overshoot can be up to roughly `N ×
-  worst-case request cost` on top of the remaining budget.
-- Replicas do not share in-process concurrency slots; the spend ledger is
-  shared, but settlement is not atomic with dispatch.
-- For small budgets, lower `BUDGET_KEY_CONCURRENCY` /
-  `BUDGET_SCOPE_CONCURRENCY` and set a conservative `max_tokens` so the
-  worst-case gap is bounded. Use `reserve`-style headroom (for example a
-  90% soft threshold) if you must avoid crossing a hard external cap.
+The worst-case estimate is atomically reserved in the shared spend store
+(SQLite transaction or Postgres transaction with advisory locks) before
+dispatch, and settlement inserts the spend record while releasing the
+reservation in the same transaction. This prevents concurrent requests and
+multiple replicas from admitting the same remaining headroom:
 
-Key and person budgets additionally refuse when the worst-case cost of the
-requested output (at the cheapest eligible provider price) exceeds the
-remaining amount. Alert-only budgets do not refuse and do not surface in
-headers.
+- Reservations expire after `BUDGET_RESERVATION_TTL_SECONDS` (default 900s)
+  if a process crashes before settling.
+- In-process concurrency caps still bound per-process concurrency; the
+  reservation ledger carries budget headroom across replicas.
+- Settlement records the actual provider-reported or estimated usage, which
+  can be lower than the reserved worst-case. Alert-only budgets never refuse
+  and never reserve.
+
+A request that asks for more than `MAX_REQUEST_OUTPUT_TOKENS` (default
+65536) is rejected with `400 invalid_request` before dispatch.
 
 ## Modes and unknown prices
 
@@ -135,16 +141,37 @@ limit reaching that key:
   ],
   "rate_limits": [
     {"kind": "rpm", "limit": 60, "window": "minute"},
+    {"kind": "tpm", "limit": 100000, "window": "minute"},
     {"kind": "concurrency", "scope": "key", "limit": 32}
   ],
   "rpm_limit": 60,
-  "tpm_limit": null
+  "tpm_limit": 100000,
+  "ledger": {"status": "ok", "pending_spooled": 0, "last_error": null}
 }
 ```
 
 Hidden-scope budgets are listed by scope/window/mode/reset only and omit
 `limit_usd`, `spent_usd` and `remaining_usd`. Legacy `max_budget` appears
-as a token budget entry (`limit_tokens` / `spent_tokens`).
+as a token budget entry (`limit_tokens` / `spent_tokens`). `ledger.status`
+becomes `degraded` with `pending_spooled > 0` when settlements are spooled
+because the ledger store is unavailable.
+
+TPM (`tpm_limit`) is enforced per key with the same weighted sliding-window
+limiter as RPM, charging a conservative admission estimate of prompt tokens
+plus requested maximum output tokens. A denial is `429 rate_limited` with
+`x-og-limit-scope: key` and `x-og-limit-kind: tpm`.
+
+## Ledger availability and durability
+
+Pre-dispatch budget checks fail closed when the shared ledger cannot be
+read: inference returns `503 limits_unavailable` rather than allowing free
+traffic during a store outage. Settlement writes that fail after an
+upstream response is already produced are appended durably to
+`BUDGET_SPOOL_PATH` (default `.opengateway/spend-spool.jsonl`) with an
+fsync and replayed idempotently on later settlements or via
+`flush_spend_spool`. The spool clears its reservation when the charge is
+ultimately recorded. `GET /v1/limits` and `/observability/status` expose
+`ledger` health and pending spool depth.
 
 ## Concurrency caps
 
@@ -167,7 +194,9 @@ Existing virtual-key columns still work and are preserved:
   it keeps the legacy skip behaviour instead of returning
   `price_unavailable`. New multi-scope budgets should be used for new
   deployments.
-- `rpm_limit` keeps the per-key RPM limiter and appears in `/v1/limits`.
+- `rpm_limit` and `tpm_limit` keep the per-key limiters and appear in
+  `/v1/limits`. Legacy virtual-key auth is looked up live on each request so
+  budget consumption and revocations take effect immediately.
 
 ## Multi-dialect routes
 
@@ -177,7 +206,10 @@ OpenAI Responses `/v1/responses`, Anthropic `/v1/messages` and Gemini
 `/v1/models/{model}:generateContent`). Refusals use the dialect's native
 error envelope and carry the same `limit` metadata (amounts only for
 visible key/person scopes); `countTokens` endpoints do not charge spend
-or refuse on budget.
+or refuse on budget. Streaming disconnects on every server and dialect
+still settle observed or estimated usage and spend (marked `cancelled`
+and, when provider usage was absent, `estimated` in spend metadata); the
+trace outcome remains `cancelled`.
 
 ## Control-plane integration
 
