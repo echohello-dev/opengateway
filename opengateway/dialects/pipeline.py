@@ -40,6 +40,7 @@ from opengateway.errors import (
     retry_headers,
     to_gateway_error,
 )
+from opengateway.failover import parse_max_attempts_header
 from opengateway.fidelity import (
     FidelityPolicy,
     NegotiationResult,
@@ -81,6 +82,7 @@ class PreparedDialect:
     structured_output: StructuredOutputRequirement | None
     previous_messages: list[dict[str, Any]] = field(default_factory=list)
     workspace_id: str | None = None
+    max_attempts: int | None = None
 
 
 @dataclass
@@ -141,10 +143,13 @@ def prepare_dialect_request(
     provider_header: str | None = None,
     provider_order_header: str | None = None,
     workspace_id: str | None = None,
+    max_attempts_header: str | None = None,
 ) -> PreparedDialect:
     policy = parse_fidelity_policy(fidelity_header)
     allow, preference = parse_provider_controls(provider_header, provider_order_header)
-    enforce_workspace_active()
+    max_attempts = parse_max_attempts_header(max_attempts_header)
+    workspace_id = workspace_id or getattr(auth, "workspace_id", None)
+    enforce_workspace_active(workspace_id=workspace_id)
 
     previous_messages: list[dict[str, Any]] = []
     if request.dialect == "responses":
@@ -158,6 +163,9 @@ def prepare_dialect_request(
             dialect=request.dialect,
             provider_allow=allow,
             provider_order=preference,
+            request_body=request.chat_body,
+            key_models=getattr(auth, "models", None),
+            workspace_id=workspace_id,
         )
     except ModelNotFoundError as exc:
         resolution_error = exc
@@ -193,7 +201,8 @@ def prepare_dialect_request(
             "anthropic-beta": ",".join(str(x) for x in beta)
         }
 
-    capabilities = capabilities_for(request.model, primary_module, dialect=request.dialect)
+    selected_model = getattr(resolved, "selected_model", None) or request.model
+    capabilities = capabilities_for(selected_model, primary_module, dialect=request.dialect)
     negotiation = negotiate_request(
         request.chat_body,
         capabilities,
@@ -213,7 +222,10 @@ def prepare_dialect_request(
             raise to_gateway_error(exc) from exc
 
     response_headers = dict(negotiation.headers())
-    response_headers.update(trust_headers_for_model(request.model))
+    if resolved.entry is not None and resolved.entry.trust == "unreviewed":
+        response_headers["x-og-model-trust"] = "unreviewed"
+    else:
+        response_headers.update(trust_headers_for_model(request.model))
     return PreparedDialect(
         request=request,
         auth=auth,
@@ -227,6 +239,7 @@ def prepare_dialect_request(
         structured_output=structured,
         previous_messages=previous_messages,
         workspace_id=workspace_id,
+        max_attempts=max_attempts,
     )
 
 
@@ -244,6 +257,7 @@ async def execute_unary(prepared: PreparedDialect, trace: TraceContext) -> dict[
             providers=prepared.resolved.targets,
             attempts=trace.attempts,
             workspace_id=prepared.workspace_id,
+            max_attempts=prepared.max_attempts,
         )
     except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
         raise to_gateway_error(exc) from exc
@@ -295,6 +309,7 @@ def _create_stream(
         providers=prepared.resolved.targets,
         attempts=trace.attempts,
         workspace_id=prepared.workspace_id,
+        max_attempts=prepared.max_attempts,
     )
 
 

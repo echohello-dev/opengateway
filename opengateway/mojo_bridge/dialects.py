@@ -135,6 +135,7 @@ def _make_trace(
         headers=headers,
         key_id=auth.key_id,
         authorization=authorization,
+        workspace=getattr(auth, "workspace_id", None),
     )
 
 
@@ -251,6 +252,8 @@ def handle_responses_request(
             fidelity_header=fidelity_header,
             provider_header=provider_header,
             provider_order_header=provider_order_header,
+            workspace_id=getattr(auth, "workspace_id", None),
+            max_attempts_header=header_map.get("x-og-max-attempts"),
         )
         if parsed.stream:
             translator = responses_dialect.ResponsesStreamTranslator(parsed)
@@ -359,6 +362,8 @@ def handle_messages_request(
             fidelity_header=fidelity_header,
             provider_header=provider_header,
             provider_order_header=provider_order_header,
+            workspace_id=getattr(auth, "workspace_id", None),
+            max_attempts_header=header_map.get("x-og-max-attempts"),
         )
         if count_tokens:
             tokens = count_input_tokens(prepared)
@@ -471,6 +476,8 @@ def handle_gemini_request(
             fidelity_header=fidelity_header,
             provider_header=provider_header,
             provider_order_header=provider_order_header,
+            workspace_id=getattr(auth, "workspace_id", None),
+            max_attempts_header=header_map.get("x-og-max-attempts"),
         )
         if gemini_method == "countTokens":
             tokens = count_input_tokens(prepared)
@@ -633,11 +640,16 @@ def handle_http_request(
     provider_header: str | None = None,
     provider_order_header: str | None = None,
     headers: Mapping[str, str] | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Route a dialect HTTP request from the Mojo AppShell to the right bridge."""
     parts = urlsplit(url)
     path = parts.path
     verb = method.upper()
+    merged_headers: dict[str, str] = dict(headers or {})
+    if max_attempts_header is not None:
+        merged_headers["x-og-max-attempts"] = max_attempts_header
+    headers = merged_headers
     common: dict[str, Any] = {
         "fidelity_header": fidelity_header,
         "request_id": request_id,
@@ -719,6 +731,7 @@ def handle_http_request_mojo(
     tags_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Positional-argument wrapper for the Mojo AppShell interop."""
     return handle_http_request(
@@ -740,6 +753,7 @@ def handle_http_request_mojo(
         tags_header=tags_header,
         provider_header=provider_header,
         provider_order_header=provider_order_header,
+        max_attempts_header=max_attempts_header,
     )
 
 

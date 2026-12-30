@@ -1,15 +1,16 @@
 # Backup, restore and rehearsal
 
 ADR-012 requires backups of every state store, the key set, the
-credential KEK and (once implemented) audit/traces, restored into a
-clean environment and verified.
+credential KEK, request traces and the control-plane audit log, restored
+into a clean environment and verified.
 
 ## What is backed up
 
 | Item | Where it lives | Backup method | Notes |
 |---|---|---|---|
 | Virtual keys, budgets, usage | Postgres `virtual_keys` | `pg_dump --clean --if-exists` (whole DB) | Whole-DB dump also captures future audit/trace tables (`audit_log`, `traces`, `request_traces`) without script changes. |
-| Audit log / traces | Postgres (future issue #141/#142) | Same whole-DB dump | Current release has no audit/trace tables; verification reports them if present. |
+| Request traces | Postgres `trace_entries` (when `TRACE_STORE=postgres` or `DATABASE_URL` is set) or local SQLite `TRACE_DB_PATH` (default `.opengateway/traces.sqlite3`) | Whole-DB dump or include the SQLite file + `-wal`/`-shm` (consistent snapshot while stopped/`.backup`) | Captured prompt/response text, if enabled, is sensitive and inherits backup encryption/access controls. Captured text is opt-in; metadata is default. |
+| Audit log | Postgres `audit_log` (when `AUDIT_STORE=postgres` or `DATABASE_URL` is set) or local SQLite `AUDIT_DB_PATH` (default `.opengateway/audit.sqlite3`) | Whole-DB dump or include the SQLite file + `-wal`/`-shm` | Control-plane mutations and auth attempts (actor/action/target/timestamp), never provider secrets or model request content. Retention sweeps age/event/count caps. |
 | Rate-limit counters | Redis `/data` | `/data` tar archive (bundled) or RDB (external) | Ephemeral; losing them resets rate-limit windows, keys/budgets are unaffected. |
 | Production key set + provider keys | Kubernetes Secret | Secret JSON (base64) | **Contains key material.** Stored `chmod 600`; encrypt the backup at rest. |
 | Credential KEK (file mode) | RWX/PVC file `/etc/opengateway/kek/credential-kek` | Copied file (`credential-kek`) | Must be stored separately from the database backup and encrypted at rest. |
@@ -96,9 +97,11 @@ perform application-level checks:
   virtual key still authenticates (or `SELECT key_id, revoked_at FROM virtual_keys`).
 - **Keys and budgets:** confirm key rows, `models`, `max_budget`,
   `max_cost_usd` and `budget_used` match the backup expectations.
-- **Traces/audit:** when the audit/trace features are present, query
-  recent rows via SQL (or their future read API) and confirm counts are
-  non-zero for the restored window.
+- **Traces/audit:** query recent rows via the read APIs
+  (`GET /observability/traces` and `GET /admin/v1/audit`) or SQL
+  (`trace_entries`/`audit_log` on Postgres; the SQLite files) and confirm
+  counts are non-zero for the restored window. Audit events should show the
+  restored mutations/auth attempts with actor, action and target.
 
 ## Rehearsal procedure (acceptance criterion)
 

@@ -323,6 +323,7 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
                 req.headers.get("x-og-tags"),
                 req.headers.get("x-og-provider"),
                 req.headers.get("x-og-provider-order"),
+                req.headers.get("x-og-max-attempts"),
             )
             return _serve_bridge_envelope(req, envelope)
         if req.method == "GET" and (

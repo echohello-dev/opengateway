@@ -130,6 +130,7 @@ def handle_chat_completions(
     tags_header: str | None = None,
     provider_header: str | None = None,
     provider_order_header: str | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Serve one ``POST /v1/chat/completions`` for the Mojo server.
 
@@ -157,6 +158,7 @@ def handle_chat_completions(
         headers=headers,
         key_id=auth.key_id,
         authorization=authorization,
+        workspace=auth.workspace_id,
     )
     try:
         payload = _parse_json_object(body_text)
@@ -167,8 +169,9 @@ def handle_chat_completions(
         provider_module = resolve_provider_module(model)
         if not provider_module:
             from opengateway.catalogue import get_catalogue
+            from opengateway.routers import lookup_router
 
-            if get_catalogue().find(model) is None:
+            if get_catalogue().find(model) is None and lookup_router(model) is None:
                 raise ModelNotFoundError(f"Unknown model: {model}")
     except Exception as exc:
         trace.finish_error(exc)
@@ -184,6 +187,7 @@ def handle_chat_completions(
             provider_header,
             provider_order_header,
             _trace=trace,
+            max_attempts_header=max_attempts_header,
         )
     return handle_chat(
         payload,
@@ -193,6 +197,7 @@ def handle_chat_completions(
         provider_header,
         provider_order_header,
         _trace=trace,
+        max_attempts_header=max_attempts_header,
     )
 
 
@@ -217,6 +222,7 @@ def handle_chat(
     provider_order_header: str | None = None,
     *,
     _trace: TraceContext | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously, returning an envelope.
 
@@ -240,6 +246,7 @@ def handle_chat(
                 headers={},
                 key_id=auth.key_id,
                 authorization=authorization,
+                workspace=auth.workspace_id,
             )
         trace.take_request(body)
         result, headers = chat_completion_with_headers(
@@ -250,6 +257,7 @@ def handle_chat(
             provider_header,
             provider_order_header,
             _trace=trace,
+            max_attempts_header=max_attempts_header,
         )
         return {"status": 200, "body": _json_dumps(result), "headers": headers}
     except Exception as exc:
@@ -271,6 +279,7 @@ def handle_chat_stream(
     provider_order_header: str | None = None,
     *,
     _trace: TraceContext | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the SSE pump thread.
 
@@ -291,6 +300,7 @@ def handle_chat_stream(
             provider_header,
             provider_order_header,
             _trace=_trace,
+            max_attempts_header=max_attempts_header,
         )
     except Exception as exc:
         if _trace is not None:

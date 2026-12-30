@@ -21,8 +21,14 @@ in [docs/errors.md](errors.md):
 
 Traces, token accounting, per-key rate limits, USD cost caps, provider
 credentials, model allow-lists, fallback and fidelity negotiation are shared
-by every dialect. `x-og-provider`, `x-og-provider-order` and
-`x-og-fidelity` work everywhere.
+by every dialect. `x-og-provider`, `x-og-provider-order`,
+`x-og-max-attempts` and `x-og-fidelity` work everywhere.
+
+Dialect routes also honour control-plane workspace policy
+(`model_allowlist`, `provider_allowlist`, pause/archive state), synthetic
+routing-strategy router model IDs (ADR-007 / issue #134) and the shared
+provider failover attempt cap. Response traces carry the key's
+`workspace_id` when the calling key belongs to a workspace.
 
 ## OpenAI Responses (`POST /v1/responses`)
 

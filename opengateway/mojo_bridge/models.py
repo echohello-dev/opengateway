@@ -72,6 +72,7 @@ def handle_list_models(
         rows = list_model_rows(
             key_models=auth.models,
             include_unavailable=include_unavailable,
+            workspace_id=auth.workspace_id,
         )
         return _success(list_models_payload(rows, gemini_shape=gemini_shape))
     except Exception as exc:
@@ -87,7 +88,7 @@ def handle_get_model(
         auth, gemini_shape = _authenticate_discovery(authorization, x_goog_api_key)
         if not model_id:
             raise ModelNotFoundError("Unknown model: ")
-        row = get_model_row(model_id, key_models=auth.models)
+        row = get_model_row(model_id, key_models=auth.models, workspace_id=auth.workspace_id)
         return _success(get_model_payload(row, gemini_shape=gemini_shape))
     except Exception as exc:
         return _map_exception(exc, gemini=bool(x_goog_api_key))

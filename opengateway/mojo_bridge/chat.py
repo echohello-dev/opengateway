@@ -28,6 +28,7 @@ from opengateway.errors import (
     ProviderAdapterMissingError,
     RateLimitedError,
 )
+from opengateway.failover import parse_max_attempts_header
 from opengateway.fidelity import (
     check_response_structured_output,
     negotiate_request,
@@ -63,6 +64,7 @@ def chat_completion(
     provider_order_header: str | None = None,
     *,
     _trace: TraceContext | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Drive a chat completion request synchronously.
 
@@ -89,6 +91,7 @@ def chat_completion(
         provider_header,
         provider_order_header,
         _trace=_trace,
+        max_attempts_header=max_attempts_header,
     )
     return result
 
@@ -102,6 +105,7 @@ def chat_completion_with_headers(
     provider_order_header: str | None = None,
     *,
     _trace: TraceContext | None = None,
+    max_attempts_header: str | None = None,
 ) -> tuple[dict[str, Any], list[list[str]]]:
     """Like :func:`chat_completion`, also returning response headers.
 
@@ -112,7 +116,8 @@ def chat_completion_with_headers(
     _validate_request(body)
     policy = parse_fidelity_policy(fidelity_header)
     allow, preference = parse_provider_controls(provider_header, provider_order_header)
-    enforce_workspace_active()
+    max_attempts = parse_max_attempts_header(max_attempts_header)
+    enforce_workspace_active(workspace_id=auth.workspace_id)
     resolved: ResolvedModel | None = None
     resolution_error: ModelNotFoundError | None = None
     try:
@@ -121,6 +126,9 @@ def chat_completion_with_headers(
             provider_allow=allow,
             provider_order=preference,
             default_module=provider_module,
+            request_body=body,
+            key_models=auth.models,
+            workspace_id=auth.workspace_id,
         )
     except ModelNotFoundError as exc:
         resolution_error = exc
@@ -140,7 +148,7 @@ def chat_completion_with_headers(
     targets = resolved.targets
     primary_module = targets[0].module
     fallback_module = targets[1].module if len(targets) > 1 else None
-    capabilities = capabilities_for(str(body["model"]), primary_module)
+    capabilities = capabilities_for(resolved.selected_model or str(body["model"]), primary_module)
     negotiation = negotiate_request(body, capabilities, policy)
     effective_body = negotiation.body
 
@@ -151,6 +159,7 @@ def chat_completion_with_headers(
         fallback_module=fallback_module,
         providers=targets,
         attempts=attempts,
+        max_attempts=max_attempts,
     )
     if used_module != primary_module:
         logger.info(
@@ -200,6 +209,7 @@ def _run_with_fallback(
     fallback_module: str | None,
     providers: Sequence[ProviderTarget] | None = None,
     attempts: list[dict[str, Any]] | None = None,
+    max_attempts: int | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Drive the async fallback helper from a sync entry point.
 
@@ -215,6 +225,7 @@ def _run_with_fallback(
             fallback_module=fallback_module,
             providers=providers,
             attempts=attempts,
+            max_attempts=max_attempts,
         )
     )
 

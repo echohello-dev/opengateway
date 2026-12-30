@@ -12,8 +12,15 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
 | `MODELS_JSON` (`CATALOGUE_JSON`) | _(unset)_ | Model catalogue definitions: per-dialect routes, ordered providers, flags, pricing, aliases and custom models. See [docs/models.md](models.md). |
 | `PROVIDERS_JSON` | _(unset)_ | Provider metadata overrides: enabled state, module, key requirement, first-party flag and retirement date. See [docs/models.md](models.md). |
-| `WORKSPACE_PAUSED` | `false` | Pause model availability for the workspace (`workspace_paused` state; full workspaces land in #138). |
-| `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
+| `STRATEGIES_JSON` | _(unset)_ | Declarative routing strategy definitions, including `strategy-tree.v1` pipelines. See [docs/routing.md](routing.md). |
+| `ROUTERS_JSON` | _(unset)_ | Synthetic router model IDs with members and a strategy; built-in `og/` routers can be hidden or disabled here. See [docs/routing.md](routing.md). |
+| `BENCHMARKS_JSON` | _(unset)_ | Benchmark facts (`intelligence`, `time_per_task`, optional `cost_per_task`), provider/dialect/reasoning-effort variants, metric versions and source metadata. See [docs/routing.md](routing.md). |
+| `MAX_NATIVE_ATTEMPTS` | `8` | Maximum native provider attempts per request, `1`–`16`. `1` disables fallback; per-request override is `x-og-max-attempts`. |
+| `ROUTING_COST_CONSTRAINT` | `0.01` | Per-task cost ceiling used by built-in `og/` cost-constrained routers. |
+| `WORKSPACE_PAUSED` | `false` | Global pause of model availability (`workspace_paused` state). Per-workspace pause/archive is managed through the control-plane API; see [docs/control-plane.md](control-plane.md). |
+| `DATABASE_URL` | `postgresql://...` | Tenants, keys, traces and control-plane state. |
+| `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
+| `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | Embedded SQLite control-plane state path (dev/tests). |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
 | `HOST` | `127.0.0.1` (Mojo) / `0.0.0.0` (FastAPI) | Bind address. The Mojo binary/container default is loopback-only; the container image sets `HOST=0.0.0.0` and the Helm chart sets `gateway.host=0.0.0.0` inside the pod. |
 | `PORT` | `8080` | Bind port (both servers). |
@@ -39,13 +46,31 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
 | `RESPONSE_STORE_TTL_SECONDS` | `86400` | TTL for OpenAI Responses state used by `previous_response_id`. |
 | `RESPONSE_STORE_PATH` | `.opengateway/responses.sqlite3` | Embedded SQLite response store when Redis/Postgres are unset. |
+| `RESPONSE_STORE` | `auto` | Responses store backend override: `auto`, `redis`, `postgres` or `sqlite`. |
 | `GEMINI_FILES_MAX_FILE_BYTES` | `20971520` | Gemini Files per-file upload limit in bytes. |
 | `GEMINI_FILES_MAX_BYTES` | `104857600` | Gemini Files total stored bytes per key. |
 | `GEMINI_FILES_MAX_COUNT` | `100` | Gemini Files maximum stored files per key. |
+| `TRACE_INGEST_TOKEN` | _(unset)_ | Write-only token for `POST /observability/v1/traces`; rejected on read routes. Aliases: `OBSERVABILITY_INGEST_TOKEN`, `OTEL_INGEST_TOKEN`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP/HTTP collector base URL; `/v1/traces` appended unless present. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(unset)_ | Explicit OTLP/HTTP traces URL; wins over the base endpoint. |
+| `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | _(unset)_ | URL-encoded `key=value` headers for the collector. |
+| `OTEL_SERVICE_NAME` | `opengateway` | OTLP `service.name` resource attribute. |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` (ms) | OTLP export timeout, capped at 10 seconds. Seconds overrides: `OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS`, `OTEL_EXPORT_TIMEOUT_SECONDS`. |
+| `OTEL_MAX_INFLIGHT` | `64` | Maximum concurrent OTLP destination exports (capped at 64); excess spans are dropped. |
+| `OTEL_SDK_DISABLED` | `false` | Disable all OTLP export. |
+| `OTEL_DRAINS` | _(all resolvable)_ | Optional comma-separated named-drain allow-list (`braintrust`, `arize`, `signoz`, `langsmith`, `langfuse`, `weave`, `galileo`, `datadog`, `honeycomb`, `new-relic`). Each drain reads its vendor env keys and is skipped when required vars are missing; see [docs/observability.md](observability.md). |
+| `AUDIT_ENABLED` | `true` | Enable the control-plane audit log. |
+| `AUDIT_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise SQLite. |
+| `AUDIT_DB_PATH` | `.opengateway/audit.sqlite3` | Embedded SQLite audit log path. |
+| `AUDIT_RETENTION_DAYS` | `365` | Audit event max age. |
+| `AUDIT_RETENTION_MAX_EVENTS` | `100000` | Audit event max count (aliases `AUDIT_MAX_EVENTS`, `AUDIT_RETENTION_EVENTS`). |
+| `AUDIT_RETENTION_MAX_COUNT` | _(unset)_ | Optional second audit count cap. |
+| `AUDIT_SWEEP_INTERVAL_SECONDS` | `0` | Automatic audit retention sweep interval (`0` = every write). |
+
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
-Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md).
+Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md). The control-plane workspaces, roles, API key lifecycle, admin-key presets, authz boundaries and review-before-apply workflow are documented in [docs/control-plane.md](control-plane.md).
 
 ## Error responses
 
@@ -165,15 +190,17 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 
 `rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
 
-## Provider fallback
+## Provider fallback and failure classes
 
-When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
+Fallback is scoped to structured failure classes: `rate-limited`, `timeout`, `provider-unavailable`, `transport-error` and `context-length-exceeded` (including structured provider 404 route/model errors and `context_length_exceeded`). Message text never decides fallback; unstructured 404s and private/permission/resource errors never fall back.
+
+`MAX_NATIVE_ATTEMPTS` (or `x-og-max-attempts`) caps native provider attempts per request at `1`–`16` (`1` disables fallback). Continuation requests retry the same provider up to 3 times for prompt-cache affinity before moving on. Self-contained text requests pre-filter router members by context window. See [docs/routing.md](routing.md) for the failure-class table, attempt rules and examples.
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
 
-## Request traces
+## Request traces and OpenTelemetry
 
-Metadata traces are recorded by default for authenticated chat requests. Prompt, response and tool text is captured only when `TRACE_CAPTURE_TEXT=true` and the request sends `x-og-trace-text: true`. Requests can opt out entirely with `x-og-trace: false`. Session, project and tags use `x-og-session-id`, `x-og-project` and `x-og-tags`. Traces use embedded SQLite by default, or shared Postgres when `DATABASE_URL` is set, and retention deletes oldest beyond age/bytes/count limits. See [docs/observability.md](observability.md) for the full capture contract, admin observability endpoints, privacy review and backup guidance. Trace storage failures mark observability state `degraded` and never fail model requests.
+Metadata traces are recorded by default for authenticated chat requests. Prompt, response and tool text is captured only when `TRACE_CAPTURE_TEXT=true` and the request sends `x-og-trace-text: true`. Requests can opt out entirely with `x-og-trace: false`. Session, project and tags use `x-og-session-id`, `x-og-project` and `x-og-tags`. Traces use embedded SQLite by default, or shared Postgres when `DATABASE_URL` is set, and retention deletes oldest beyond age/bytes/count limits. See [docs/observability.md](observability.md) for the full capture contract, admin observability endpoints, OTLP export/named drains, write-only OTLP ingest, control-plane audit log, privacy review and backup guidance. Trace storage and export failures mark observability state `degraded`/log warnings and never fail model requests.
 
 ## Request id
 

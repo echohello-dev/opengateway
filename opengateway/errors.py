@@ -114,7 +114,16 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "permission_error",
             "permission_error",
             "PERMISSION_DENIED",
-            "Key exists but has expired. Reserved.",
+            "Key exists but has expired.",
+        ),
+        _spec(
+            "session_required",
+            403,
+            False,
+            "permission_error",
+            "permission_error",
+            "PERMISSION_DENIED",
+            "A signed-in dashboard session is required for this sensitive operation.",
         ),
         _spec(
             "price_unavailable",
@@ -124,6 +133,15 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "permission_error",
             "PERMISSION_DENIED",
             "A cost-governed key requested a model with no known price. Reserved.",
+        ),
+        _spec(
+            "invalid_strategy",
+            400,
+            False,
+            "invalid_request_error",
+            "invalid_request_error",
+            "INVALID_ARGUMENT",
+            "A routing strategy definition is invalid or unsupported.",
         ),
         _spec(
             "model_not_found",
@@ -399,6 +417,39 @@ class InvalidJsonError(GatewayError, ValueError):
 
 class ModelNotFoundError(GatewayError, ValueError):
     code = "model_not_found"
+
+
+class InvalidStrategyError(GatewayError, ValueError):
+    code = "invalid_strategy"
+
+
+class KeyDisabledError(GatewayError, PermissionError):
+    code = "key_disabled"
+
+
+class KeyExpiredError(GatewayError, PermissionError):
+    code = "key_expired"
+
+
+class SessionRequiredError(GatewayError, PermissionError):
+    code = "session_required"
+
+
+class ReviewRequiredError(GatewayError):
+    """409 review_required carrying the deterministic review payload."""
+
+    code = "review_required"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        review: dict[str, Any],
+        digest: str,
+    ) -> None:
+        super().__init__(message, code="review_required")
+        self.review = review
+        self.digest = digest
 
 
 class ProviderNotServedError(GatewayError, ValueError):

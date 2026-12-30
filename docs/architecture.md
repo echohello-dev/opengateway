@@ -6,11 +6,14 @@ Completions (`POST /v1/chat/completions`), OpenAI Responses
 `/v1/messages/count_tokens`), Gemini GenerateContent
 (`/v1/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`,
 `:countTokens`) with limited Gemini Files endpoints, model discovery
-(`GET /v1/models` and `GET /v1/models/{model}`), plus `/health` and
-`/metrics`, and dispatches requests to upstream providers based on the
-requested model. See [dialects.md](dialects.md) for the multi-dialect
-surface and [models.md](models.md) for canonical IDs, the catalogue and
-provider routing order.
+(`GET /v1/models` and `GET /v1/models/{model}`), and a management control
+plane under `/admin/v1` (workspaces, roles, API keys and
+review-before-apply; see [control-plane.md](control-plane.md)), plus
+`/health` and `/metrics`, and dispatches requests to upstream providers
+based on the requested model. See [dialects.md](dialects.md) for the
+multi-dialect surface and [models.md](models.md) for canonical IDs, the
+catalogue and provider routing order.
+
 
 This document describes the runtime architecture, the dual-server
 design (Python FastAPI + Mojo on flare), and the boundaries between

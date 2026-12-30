@@ -37,9 +37,12 @@ pretending features exist. In particular:
   store and KEK consumption land with issue #137. The chart and backup
   procedures already cover both file and KMS KEK custody paths.
 - Virtual keys/budgets come from the Postgres `virtual_keys` table.
-  There is no admin/budget control-plane API or audit/trace store in this
-  release; backups dump the whole database, so future audit/trace tables
-  are captured automatically.
+  Request traces and the control-plane audit log are implemented
+  (ADR-010, issues #141/#142): traces use the Postgres `trace_entries`
+  table or local SQLite, and audit events use `audit_log` or local SQLite.
+  Backups dump the whole database, so both tables are captured
+  automatically; include the SQLite trace/audit files when using the
+  embedded default.
 - No config-file parser exists yet; see
   [config-file-mode.md](config-file-mode.md) for the supported static
   posture and chart `deploymentMode: static`.
