@@ -8,9 +8,8 @@ The bridge is synchronous (one-shot ``asyncio.run`` per request), so
 the store opens a fresh connection per lookup instead of holding a
 pool — a pool cannot outlive the event loop that created it. At LLM
 gateway latencies (upstream calls dominate by orders of magnitude)
-the per-request connect cost is noise, and the auth TTL cache absorbs
-repeat lookups for the same key. A pooled store is a follow-up if the
-connect cost ever shows up in a profile.
+the per-request connect cost is noise; legacy virtual-key auth is
+looked up live so spend counters and revocations are never stale.
 
 Testability seam: ``get_store`` is the single construction point;
 tests monkeypatch it with an in-memory fake.

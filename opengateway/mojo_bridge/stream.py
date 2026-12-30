@@ -31,6 +31,7 @@ from opengateway.budgets import (
     evaluate_request,
     now_iso,
     record_spend,
+    release_reservation,
 )
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
@@ -66,6 +67,7 @@ from opengateway.mojo_bridge.chat import (
     _enforce_budget,
     _enforce_model_access,
     _enforce_rate_limit,
+    _enforce_tpm_limit,
     _load_provider_class,
     _validate_request,
 )
@@ -152,6 +154,7 @@ class StreamHandle:
         resolved: Any = None,
         lease: ConcurrencyLease | None = None,
         workspace_id: str | None = None,
+        reservation_id: str | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
@@ -166,6 +169,7 @@ class StreamHandle:
         self._resolved = resolved
         self._lease = lease
         self._workspace_id = workspace_id
+        self._reservation_id = reservation_id
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
 
@@ -219,10 +223,18 @@ class StreamHandle:
             self._offer(None)
 
     async def _run(self) -> None:
+        from opengateway.usage import (
+            extract_completion_delta,
+            has_observed_usage,
+            settle_stream_usage,
+        )
+
         total_tokens = 0
         usage: dict[str, int] = {}
         stream_failed = False
         content_parts: list[str] = []
+        completion_parts: list[str] = []
+        settled_usage: dict[str, int] = {"total_tokens": 0}
         requirement = structured_output_requirement(self._body)
         attempts = self._trace.attempts if self._trace is not None else None
         try:
@@ -240,6 +252,9 @@ class StreamHandle:
                 if parsed_usage:
                     usage = parsed_usage
                     total_tokens = int(parsed_usage.get("total_tokens", 0))
+                completion_piece = extract_completion_delta(chunk)
+                if completion_piece:
+                    completion_parts.append(completion_piece)
                 if self._trace is not None:
                     self._trace.capture_stream_chunk(chunk)
                 piece = extract_stream_delta_content(chunk)
@@ -302,7 +317,24 @@ class StreamHandle:
             if not self._cancel.is_set():
                 self._offer(upstream_stream_error_frame())
         finally:
-            if not self._cancel.is_set():
+            observed = dict(usage)
+            if total_tokens and not observed:
+                observed["total_tokens"] = total_tokens
+            completion_text = "".join(completion_parts)
+            cancelled = self._cancel.is_set()
+            failed_only = stream_failed and not cancelled
+            skip_empty_failure = (
+                failed_only and not completion_text and not has_observed_usage(observed)
+            )
+            if not skip_empty_failure:
+                settled_usage, metadata = settle_stream_usage(
+                    self._body,
+                    completion_text,
+                    observed,
+                    cancelled=cancelled,
+                    failed=failed_only,
+                )
+                total_tokens = int(settled_usage.get("total_tokens") or 0)
                 record_usage_for(self._key_id, total_tokens)
                 model = self._body.get("model")
                 if isinstance(model, str):
@@ -311,23 +343,29 @@ class StreamHandle:
                         record_spend(
                             self._budget_ctx,
                             model,
-                            usage or {"total_tokens": total_tokens},
+                            settled_usage,
                             route=self._route,
                             resolved=self._resolved,
                             accepted_at=self._accepted_at,
+                            metadata=metadata,
+                            reservation_id=self._reservation_id,
                         )
+                        self._reservation_id = None
+            if self._reservation_id:
+                release_reservation(self._reservation_id)
+                self._reservation_id = None
             if self._lease is not None:
                 self._lease.release()
                 self._lease = None
             if self._trace is not None:
-                if self._cancel.is_set():
-                    self._trace.finish_cancelled()
+                if cancelled:
+                    self._trace.finish_cancelled(usage=settled_usage)
                 elif not stream_failed:
                     self._trace.finish_success(
                         route=self._route,
                         provider=self._provider_from_attempts(),
                         primary_provider=provider_name(self._primary_module),
-                        usage={"total_tokens": total_tokens},
+                        usage=settled_usage,
                         stream=True,
                     )
                 self._trace.submit()
@@ -385,6 +423,7 @@ def start_streaming_chat(
     route: Any = None
     primary_module = ""
     lease: ConcurrencyLease | None = None
+    reservation_id: str | None = None
     try:
         auth = authenticate_authorization(authorization)
         if trace is None:
@@ -437,8 +476,15 @@ def start_streaming_chat(
             route=route,
             resolved=resolved,
         )
+        reservation_id = evaluation.reservation_id
         lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
         _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+        _enforce_tpm_limit(
+            auth.key_id,
+            auth.tpm_limit,
+            body,
+            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+        )
 
         targets = resolved.targets
         attempt_cap = validate_max_attempts(
@@ -485,15 +531,20 @@ def start_streaming_chat(
             resolved=resolved,
             lease=lease,
             workspace_id=auth.workspace_id,
+            reservation_id=reservation_id,
         )
         handle.start()
         lease = None
+        reservation_id = None
         response_headers = dict(evaluation.headers)
         response_headers.update(negotiation.headers())
         response_headers.update(trust_headers_for_model(model_name))
         headers = [[name, value] for name, value in response_headers.items()]
         return {"status": 200, "handle": handle, "headers": headers}
     except Exception as exc:
+        if reservation_id:
+            release_reservation(reservation_id)
+            reservation_id = None
         if lease is not None:
             lease.release()
             lease = None

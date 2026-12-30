@@ -157,7 +157,7 @@ def test_stream_counts_tokens_from_the_usage_chunk(monkeypatch: pytest.MonkeyPat
     assert _token_total() == 7.0
 
 
-def test_stream_without_usage_adds_no_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_without_usage_estimates_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     _root_env(monkeypatch)
     _register_fake_provider(["Hello"], usage=None)
 
@@ -169,11 +169,11 @@ def test_stream_without_usage_adds_no_tokens(monkeypatch: pytest.MonkeyPatch) ->
 
     assert envelope["status"] == 200
     _drain_stream(envelope["handle"])
-    assert _token_total() == 0.0
+    assert _token_total() > 0.0
 
 
-def test_cancelled_stream_adds_no_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A client cancel after a usage frame must not publish that total."""
+def test_cancelled_stream_settles_observed_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client cancel after a usage frame still settles the observed total."""
     _root_env(monkeypatch)
     hold = threading.Event()
     _install_holding_provider(hold)
@@ -190,7 +190,7 @@ def test_cancelled_stream_adds_no_tokens(monkeypatch: pytest.MonkeyPatch) -> Non
     handle.cancel()
     hold.set()
     assert _drain_stream(handle) is not None
-    assert _token_total() == 0.0
+    assert _token_total() == 9.0
 
 
 def test_label_values_are_escaped() -> None:

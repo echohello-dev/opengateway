@@ -17,6 +17,8 @@ from opengateway.budgets import (
     evaluate_request,
     now_iso,
     record_spend,
+    release_reservation,
+    validate_output_token_cap,
 )
 from opengateway.capabilities import capabilities_for
 from opengateway.catalogue import (
@@ -159,9 +161,17 @@ def chat_completion_with_headers(
         route=route,
         resolved=resolved,
     )
-    lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
+    reservation_id = evaluation.reservation_id
+    lease: Any = None
     try:
+        lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
         _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+        _enforce_tpm_limit(
+            auth.key_id,
+            auth.tpm_limit,
+            body,
+            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+        )
 
         targets = resolved.targets
         primary_module = targets[0].module
@@ -196,7 +206,9 @@ def chat_completion_with_headers(
             resolved=resolved,
             used_module=used_module,
             accepted_at=accepted_at,
+            reservation_id=reservation_id,
         )
+        reservation_id = None
         observe_bridge_tokens(str(effective_body["model"]), total_tokens)
 
         structured_output = structured_output_requirement(effective_body)
@@ -230,6 +242,8 @@ def chat_completion_with_headers(
         headers = [[name, value] for name, value in response_headers.items()]
         return result, headers
     finally:
+        if reservation_id:
+            release_reservation(reservation_id)
         if lease is not None:
             lease.release()
 
@@ -277,6 +291,7 @@ def _validate_request(body: dict[str, Any]) -> None:
     messages = body.get("messages")
     if not isinstance(messages, list) or len(messages) == 0:
         raise InvalidRequestError("missing or empty field: messages")
+    validate_output_token_cap(body)
 
 
 def _enforce_model_access(
@@ -337,6 +352,43 @@ def _enforce_rate_limit(key_id: str, rpm_limit: int | None) -> None:
         raise RateLimitedError(
             f"rate limit exceeded: {rpm_limit} rpm",
             retry_after_s=_seconds_until_next_window(),
+        )
+
+
+def _enforce_tpm_limit(
+    key_id: str,
+    tpm_limit: int | None,
+    body: dict[str, Any],
+    *,
+    max_output_tokens: int | None = None,
+) -> None:
+    """Per-key TPM admission check against the distributed limiter.
+
+    Charges a conservative estimate of prompt tokens plus the requested
+    maximum output tokens (or route/default ceiling) using the same
+    weighted sliding window as RPM. Fails open on Redis errors like RPM.
+    """
+    if tpm_limit is None:
+        return
+    from opengateway.mojo_bridge.ratelimit import get_limiter
+    from opengateway.usage import estimate_request_tokens
+
+    limiter = get_limiter()
+    if limiter is None:
+        return
+    allow_tokens = getattr(limiter, "allow_tokens", None)
+    if not callable(allow_tokens):
+        return
+    estimated = estimate_request_tokens(body, max_output_tokens=max_output_tokens)
+    if not allow_tokens(key_id, tpm_limit, estimated):
+        raise RateLimitedError(
+            f"rate limit exceeded: {tpm_limit} tpm",
+            retry_after_s=_seconds_until_next_window(),
+            extra_headers={
+                "x-og-limit-scope": "key",
+                "x-og-limit-kind": "tpm",
+            },
+            limit={"scope": "key", "window": "tpm"},
         )
 
 

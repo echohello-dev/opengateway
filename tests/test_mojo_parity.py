@@ -663,6 +663,7 @@ class _FakeResolved:
 class _FakeEvaluation:
     headers: dict[str, str] = {}
     applicable_budgets: tuple[Any, ...] = ()
+    reservation_id: str | None = None
 
 
 class _FakeNegotiation:

@@ -672,15 +672,22 @@ class TraceContext:
             error_message=_truncate(error_message or "") or None,
         )
 
-    def finish_cancelled(self, *, status_code: int = 499) -> None:
+    def finish_cancelled(
+        self,
+        *,
+        status_code: int = 499,
+        usage: Mapping[str, Any] | None = None,
+        route: Any = None,
+        provider: str | None = None,
+    ) -> None:
         if not self._active or self._finished:
             return
         self._common_finish(
             outcome="cancelled",
             status_code=status_code,
-            usage=None,
-            route=None,
-            provider=self._derive_provider(None),
+            usage=usage,
+            route=route,
+            provider=self._derive_provider(provider),
             primary_provider=self.record.get("primary_provider"),
             error_code=None,
             error_message="client disconnected",
@@ -1388,13 +1395,16 @@ def observability_status() -> dict[str, Any]:
         state = "degraded" if _is_degraded() else "ok"
     try:
         from opengateway.audit import audit_status
+        from opengateway.budgets import ledger_status
         from opengateway.otel import otel_status
 
         export_status = otel_status(settings)
         audit_state = audit_status(settings)
+        budget_ledger = ledger_status()
     except Exception:  # pragma: no cover - defensive
         export_status = {"enabled": False, "destinations": []}
         audit_state = {"enabled": False, "state": "degraded"}
+        budget_ledger = {"status": "degraded", "pending_spooled": 0, "last_error": None}
     return {
         "state": state,
         "recording": recording,
@@ -1413,6 +1423,7 @@ def observability_status() -> dict[str, Any]:
             "token_configured": bool(settings.trace_ingest_token),
         },
         "audit": audit_state,
+        "budget_ledger": budget_ledger,
         "last_error": _last_error_value(),
         "per_replica": True,
     }

@@ -397,14 +397,23 @@ def test_authenticate_unknown_virtual_key_raises(monkeypatch: pytest.MonkeyPatch
         authenticate_authorization("Bearer sk-og-nobody")
 
 
-def test_authenticate_virtual_key_uses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authenticate_virtual_key_looks_up_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutable budget state and revocation must not be cached stale."""
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
-    store = _FakeStore({_hash_key("sk-og-tenant"): _fake_record()})
+    key_hash = _hash_key("sk-og-tenant")
+    store = _FakeStore({key_hash: _fake_record(max_budget=100.0, budget_used=0.0)})
     monkeypatch.setattr("opengateway.mojo_bridge.db.get_store", lambda: store)
 
-    authenticate_authorization("Bearer sk-og-tenant")
-    authenticate_authorization("Bearer sk-og-tenant")
-    assert store.calls == 1
+    first = authenticate_authorization("Bearer sk-og-tenant")
+    assert first.budget_used == 0.0
+    store._records[key_hash] = _fake_record(max_budget=100.0, budget_used=100.0)
+    second = authenticate_authorization("Bearer sk-og-tenant")
+    assert second.budget_used == 100.0
+    assert store.calls == 2
+
+    del store._records[key_hash]
+    with pytest.raises(PermissionError):
+        authenticate_authorization("Bearer sk-og-tenant")
 
 
 def test_authenticate_root_key_bypasses_store(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -527,7 +536,9 @@ def test_stream_records_usage_from_usage_chunk(monkeypatch: pytest.MonkeyPatch) 
     assert store.recorded == [("vk_test", 7)]
 
 
-def test_stream_without_usage_chunk_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_without_usage_chunk_records_estimated_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     store = _FakeStore({_hash_key("sk-og-tenant"): _fake_record()})
@@ -541,7 +552,9 @@ def test_stream_without_usage_chunk_records_nothing(monkeypatch: pytest.MonkeyPa
     )
     assert envelope["status"] == 200
     _drain_stream(envelope["handle"])
-    assert store.recorded == []
+    assert len(store.recorded) == 1
+    assert store.recorded[0][0] == "vk_test"
+    assert store.recorded[0][1] > 0
 
 
 def test_budget_enforcement_uses_recorded_spend(monkeypatch: pytest.MonkeyPatch) -> None:
