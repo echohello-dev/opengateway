@@ -72,10 +72,15 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`mistral`](https://docs.mistral.ai/inference/conversations/chat-completion) | `https://api.mistral.ai/v1` |
 | [`moonshot`](https://platform.moonshot.ai/docs/guide/start-using-kimi-api) | `https://api.moonshot.ai/v1` |
 | [`morph`](https://docs.morphllm.com/general-inference) | `https://api.morphllm.com/v1` |
+| [`nadir`](https://getnadir.com/docs/quickstart/) | `https://api.getnadir.com/v1` |
 | [`nanogpt`](https://nano-gpt.com/blog/blog-typingmind-api) | `https://nano-gpt.com/api/v1` |
 | [`nebius`](https://docs.tokenfactory.nebius.com/quickstart) | `https://api.tokenfactory.nebius.com/v1` |
+| [`neosantara`](https://docs.neosantara.xyz/en/gateway/chat-completions) | `https://api.neosantara.xyz/v1` |
 | [`novita`](https://blogs.novita.ai/typingmind-novita-ai-integration/) | `https://api.novita.ai/openai/v1` |
+| [`nscale`](https://docs.nscale.com/docs/use-cases/chat) | `https://inference.api.nscale.com/v1` |
 | [`nvidia`](https://docs.api.nvidia.com/nim/reference/openai-gpt-oss-20b-infer) | `https://integrate.api.nvidia.com/v1` |
+| [`oathbreaker`](https://oathbreaker.ai/llms.txt) | `https://oathbreaker.ai/v1` |
+| [`opencode`](https://opencode.ai/docs/console/gateways.md) | `https://opencode.ai/inference/openai/v1` |
 | [`openrouter`](https://www.openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) | `https://openrouter.ai/api/v1` |
 | [`ovh`](https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-routers-getting-started) | `https://ai-routers.eu-west-gra.ai.cloud.ovh.net/v1` |
 | [`poe`](https://creator.poe.com/docs/external-applications/openai-compatible-api) | `https://api.poe.com/v1` |
@@ -222,30 +227,30 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Mistral AI | T B V C L | `mistral` |
 | Mixedbread | V | Retrieval / agents |
 | Modaic | V | Not chat completions |
-| Modal | V | Check chat spec |
+| Modal | V | Custom root (`hosted_*`) |
 | MongoDB - Vector Store (BETA) | L | Retrieval / agents |
 | Moonshot AI | V L | `moonshot` |
 | Morph | V L | `morph` |
-| Nace AI | V | Check chat spec |
-| Nace Drex | L | Check chat spec |
+| Nace AI | V | Not chat completions |
+| Nace Drex | L | Not chat completions |
 | Nace OCR | L | Retrieval / agents |
-| Nadir | L | Check chat spec |
+| Nadir | L | `nadir` |
 | NanoGPT | L | `nanogpt` |
 | Nebius | B V L | `nebius` |
-| Neosantara | L | Check chat spec |
-| NLP Cloud | L | Check chat spec |
+| Neosantara | L | `neosantara` |
+| NLP Cloud | L | Needs adapter |
 | Novita AI | V L | `novita` |
-| Nscale (EU Sovereign) | L | Check chat spec |
+| Nscale (EU Sovereign) | L | `nscale` |
 | NVIDIA | V | `nvidia` |
-| Nvidia NIM | L | Check chat spec |
+| Nvidia NIM | L | `nvidia` |
 | Nvidia Riva (Speech-to-Text) | L | Speech |
-| Oathbreaker | L | Check chat spec |
+| Oathbreaker | L | `oathbreaker` |
 | Ollama | B L | Separate work |
 | OpenAI | T B V C L | `openai` |
-| OpenAI-Compatible Endpoints | L | Check chat spec |
-| OpenCode | B | Check chat spec |
-| OpenCode Console | L | Check chat spec |
-| OpenCode Go | L | Check chat spec |
+| OpenAI-Compatible Endpoints | L | Custom root (`hosted_*`) |
+| OpenCode | B | `opencode` |
+| OpenCode Console | L | `opencode` |
+| OpenCode Go | L | Needs adapter |
 | OpenInfer | L | Check chat spec |
 | OpenRouter | T B C L | `openrouter` |
 | Oracle Cloud Infrastructure (OCI) | L | Native / account |

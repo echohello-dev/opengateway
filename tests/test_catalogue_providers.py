@@ -42,6 +42,11 @@ API_ROOTS = {
     "lyceum": "https://api.lyceum.technology/openai/v1",
     "longcat": "https://api.longcat.chat/openai/v1",
     "meta": "https://api.meta.ai/v1",
+    "nadir": "https://api.getnadir.com/v1",
+    "neosantara": "https://api.neosantara.xyz/v1",
+    "nscale": "https://inference.api.nscale.com/v1",
+    "oathbreaker": "https://oathbreaker.ai/v1",
+    "opencode": "https://opencode.ai/inference/openai/v1",
 }
 
 PEER = "groq"
