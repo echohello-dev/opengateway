@@ -37,6 +37,22 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `TRACE_RETENTION_BYTES` | `536870912` | Trace retention max total payload bytes (512 MiB). |
 | `TRACE_RETENTION_MAX_COUNT` | _(unset)_ | Optional trace retention max record count. |
 | `TRACE_SWEEP_INTERVAL_SECONDS` | `0` | Automatic retention sweep interval (`0` = every write). |
+| `TRACE_INGEST_TOKEN` | _(unset)_ | Write-only token for `POST /observability/v1/traces`; rejected on read routes. Aliases: `OBSERVABILITY_INGEST_TOKEN`, `OTEL_INGEST_TOKEN`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP/HTTP collector base URL; `/v1/traces` appended unless present. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(unset)_ | Explicit OTLP/HTTP traces URL; wins over the base endpoint. |
+| `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | _(unset)_ | URL-encoded `key=value` headers for the collector. |
+| `OTEL_SERVICE_NAME` | `opengateway` | OTLP `service.name` resource attribute. |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` (ms) | OTLP export timeout, capped at 10 seconds. Seconds overrides: `OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS`, `OTEL_EXPORT_TIMEOUT_SECONDS`. |
+| `OTEL_MAX_INFLIGHT` | `64` | Maximum concurrent OTLP destination exports (capped at 64); excess spans are dropped. |
+| `OTEL_SDK_DISABLED` | `false` | Disable all OTLP export. |
+| `OTEL_DRAINS` | _(all resolvable)_ | Optional comma-separated named-drain allow-list (`braintrust`, `arize`, `signoz`, `langsmith`, `langfuse`, `weave`, `galileo`, `datadog`, `honeycomb`, `new-relic`). Each drain reads its vendor env keys and is skipped when required vars are missing; see [docs/observability.md](observability.md). |
+| `AUDIT_ENABLED` | `true` | Enable the control-plane audit log. |
+| `AUDIT_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise SQLite. |
+| `AUDIT_DB_PATH` | `.opengateway/audit.sqlite3` | Embedded SQLite audit log path. |
+| `AUDIT_RETENTION_DAYS` | `365` | Audit event max age. |
+| `AUDIT_RETENTION_MAX_EVENTS` | `100000` | Audit event max count (aliases `AUDIT_MAX_EVENTS`, `AUDIT_RETENTION_EVENTS`). |
+| `AUDIT_RETENTION_MAX_COUNT` | _(unset)_ | Optional second audit count cap. |
+| `AUDIT_SWEEP_INTERVAL_SECONDS` | `0` | Automatic audit retention sweep interval (`0` = every write). |
 
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
@@ -156,9 +172,9 @@ When the primary provider returns a retryable failure (`5xx`, `429`, connection 
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
 
-## Request traces
+## Request traces and OpenTelemetry
 
-Metadata traces are recorded by default for authenticated chat requests. Prompt, response and tool text is captured only when `TRACE_CAPTURE_TEXT=true` and the request sends `x-og-trace-text: true`. Requests can opt out entirely with `x-og-trace: false`. Session, project and tags use `x-og-session-id`, `x-og-project` and `x-og-tags`. Traces use embedded SQLite by default, or shared Postgres when `DATABASE_URL` is set, and retention deletes oldest beyond age/bytes/count limits. See [docs/observability.md](observability.md) for the full capture contract, admin observability endpoints, privacy review and backup guidance. Trace storage failures mark observability state `degraded` and never fail model requests.
+Metadata traces are recorded by default for authenticated chat requests. Prompt, response and tool text is captured only when `TRACE_CAPTURE_TEXT=true` and the request sends `x-og-trace-text: true`. Requests can opt out entirely with `x-og-trace: false`. Session, project and tags use `x-og-session-id`, `x-og-project` and `x-og-tags`. Traces use embedded SQLite by default, or shared Postgres when `DATABASE_URL` is set, and retention deletes oldest beyond age/bytes/count limits. See [docs/observability.md](observability.md) for the full capture contract, admin observability endpoints, OTLP export/named drains, write-only OTLP ingest, control-plane audit log, privacy review and backup guidance. Trace storage and export failures mark observability state `degraded`/log warnings and never fail model requests.
 
 ## Request id
 
