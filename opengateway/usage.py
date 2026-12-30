@@ -175,3 +175,30 @@ def settle_stream_usage(
         },
         metadata,
     )
+
+
+def response_usage_headers(route: Any, usage: Any) -> dict[str, str]:
+    """Response headers exposing usage and route-priced cost for unary replies.
+
+    Streaming responses commit headers before terminal usage is known, so
+    these headers are only emitted for non-streaming responses.
+    """
+    if not isinstance(usage, dict) or not usage:
+        return {}
+    try:
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
+        total = int(usage.get("total_tokens") or (prompt + completion))
+    except (TypeError, ValueError):
+        return {}
+    headers = {
+        "x-og-tokens-prompt": str(prompt),
+        "x-og-tokens-completion": str(completion),
+        "x-og-tokens-total": str(total),
+    }
+    if route is not None:
+        input_price = float(getattr(route, "input_price_per_1k", 0.0) or 0.0)
+        output_price = float(getattr(route, "output_price_per_1k", 0.0) or 0.0)
+        cost = (prompt / 1000.0) * input_price + (completion / 1000.0) * output_price
+        headers["x-og-cost-usd"] = f"{round(cost, 8):.8f}"
+    return headers

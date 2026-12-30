@@ -441,6 +441,7 @@ class TraceContext:
             "cost_usd": 0.0,
             "tool_names": [],
             "attempts": self.attempts,
+            "guardrails": [],
             "text_captured": self._capture_text,
             "prompt_text": None,
             "response_text": None,
@@ -477,6 +478,26 @@ class TraceContext:
                 self.record["tool_text"] = _json_text(tools)
         except Exception:  # pragma: no cover - defensive
             logger.debug("trace request metadata capture failed", exc_info=True)
+
+    def record_guardrails(self, findings: list[Mapping[str, Any]]) -> None:
+        if not self._active or not findings:
+            return
+        try:
+            existing = self.record.setdefault("guardrails", [])
+            for finding in findings:
+                item = {
+                    "rule_id": finding.get("rule_id"),
+                    "plugin": finding.get("plugin"),
+                    "stage": finding.get("stage"),
+                    "mode": finding.get("mode"),
+                    "action": finding.get("action"),
+                }
+                if finding.get("detail") is not None:
+                    item["detail"] = finding.get("detail")
+                if item not in existing:
+                    existing.append(item)
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("trace guardrail capture failed", exc_info=True)
 
     def capture_stream_chunk(self, chunk: str) -> None:
         if not self._active:

@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, cast
+from typing import Any
 
 from opengateway.errors import (
     GatewayError,
@@ -166,6 +166,8 @@ def handle_chat_completions(
     provider_header: str | None = None,
     provider_order_header: str | None = None,
     max_attempts_header: str | None = None,
+    content_type: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Serve one ``POST /v1/chat/completions`` for the Mojo server.
 
@@ -196,7 +198,9 @@ def handle_chat_completions(
         workspace=auth.workspace_id,
     )
     try:
-        payload = _parse_json_object(body_text)
+        payload = _parse_json_object(
+            body_text, content_type=content_type, content_encoding=content_encoding
+        )
         trace.take_request(payload)
         _validate_request(payload)
         parse_fidelity_policy(fidelity_header)
@@ -249,6 +253,8 @@ def handle_chat_completions_mojo(
     provider_header: str | None = None,
     provider_order_header: str | None = None,
     max_attempts_header: str | None = None,
+    content_type: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Mojo-interop wrapper around :func:`handle_chat_completions`.
 
@@ -269,19 +275,25 @@ def handle_chat_completions_mojo(
         provider_header,
         provider_order_header,
         max_attempts_header,
+        content_type,
+        content_encoding,
     )
 
 
-def _parse_json_object(body_text: str | bytes) -> dict[str, Any]:
-    from opengateway.config import get_settings
-    from opengateway.errors import InvalidRequestError
-    from opengateway.request_validation import parse_json_bytes, parse_json_text
+def _parse_json_object(
+    body_text: str | bytes,
+    *,
+    content_type: str | None = None,
+    content_encoding: str | None = None,
+) -> dict[str, Any]:
+    from opengateway.request_validation import decode_json_bytes, parse_json_text
 
     if isinstance(body_text, bytes):
-        limit = get_settings().max_json_body_bytes
-        if len(body_text) > limit:
-            raise InvalidRequestError(f"request body exceeds maximum size ({limit} bytes)")
-        return cast(dict[str, Any], parse_json_bytes(body_text))
+        return decode_json_bytes(
+            body_text,
+            content_type=content_type,
+            content_encoding=content_encoding,
+        )
     return parse_json_text(body_text)
 
 
@@ -394,6 +406,7 @@ def handle_dashboard_request(
     x_goog_api_key: str | None = None,
     host: str | None = None,
     x_forwarded_proto: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Serve dashboard assets, control plane, SCIM and docs from Mojo."""
     from opengateway.dashboard.routes import handle_dashboard_request as _handle
@@ -411,6 +424,7 @@ def handle_dashboard_request(
         x_goog_api_key,
         host,
         x_forwarded_proto,
+        content_encoding,
     )
 
 
@@ -427,6 +441,7 @@ def handle_dashboard_request_mojo(
     x_goog_api_key: str | None = None,
     host: str | None = None,
     x_forwarded_proto: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Mojo-interop wrapper around :func:`handle_dashboard_request`.
 
@@ -446,6 +461,7 @@ def handle_dashboard_request_mojo(
         x_goog_api_key,
         host,
         x_forwarded_proto,
+        content_encoding,
     )
 
 

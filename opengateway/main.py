@@ -85,6 +85,7 @@ from opengateway.dialects.pipeline import (
 from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
+    GuardrailBlockedError,
     InvalidApiKeyError,
     InvalidRequestError,
     ModelNotFoundError,
@@ -110,6 +111,12 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.guardrails import (
+    apply_stream_output_guardrails,
+    run_input_guardrails,
+    run_output_guardrails,
+)
+from opengateway.guardrails_routes import router as guardrails_router
 from opengateway.ingest import ingest_otlp_payload
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
@@ -135,6 +142,7 @@ from opengateway.mojo_bridge.routing import (
 from opengateway.mojo_bridge.stream import _extract_total_tokens
 from opengateway.request_id import RequestIdMiddleware
 from opengateway.request_validation import (
+    json_content_types,
     parse_json_bytes,
     read_body_limited,
 )
@@ -153,6 +161,7 @@ from opengateway.traces import (
     session_traces,
     set_runtime_recording,
 )
+from opengateway.usage import response_usage_headers
 
 logger = structlog.get_logger()
 
@@ -400,18 +409,46 @@ async def _relay_chat_stream(
 
     try:
         try:
+
+            def guard_chunk(chunk: str) -> str:
+                guarded, blocked = apply_stream_output_guardrails(
+                    chunk,
+                    model=model,
+                    workspace=(trace.record.get("workspace") if trace is not None else None),
+                    trace=trace,
+                    key_id=key_id,
+                    request_id=(trace.request_id if trace is not None else None),
+                )
+                if blocked is not None:
+                    raise blocked
+                return guarded
+
             if first_chunk is not None:
+                first_chunk = guard_chunk(first_chunk)
                 note(first_chunk)
                 piece = extract_stream_delta_content(first_chunk)
                 if piece:
                     content_parts.append(piece)
                 yield format_data_event(first_chunk)
                 async for chunk in stream:
+                    chunk = guard_chunk(chunk)
                     note(chunk)
                     piece = extract_stream_delta_content(chunk)
                     if piece:
                         content_parts.append(piece)
                     yield format_data_event(chunk)
+        except GuardrailBlockedError as exc:
+            stream_failed = True
+            if trace is not None:
+                trace.finish_error(
+                    exc,
+                    status_code=200,
+                    route=route,
+                    provider=_stream_provider(trace),
+                    primary_provider=provider_name(primary_module),
+                )
+            yield stream_error_frame(exc)
+            return
         except StreamFallbackError as exc:
             stream_failed = True
             on_mid_stream_error(exc)
@@ -582,6 +619,7 @@ app.add_middleware(RequestIdMiddleware)
 app.include_router(control_plane_router)
 app.include_router(scim_router)
 app.include_router(dashboard_router)
+app.include_router(guardrails_router)
 
 
 def gateway_error_response(error: GatewayError) -> JSONResponse:
@@ -749,6 +787,14 @@ async def chat_completions(
         payload = await _read_json_object(request)
         trace.take_request(payload)
         _validate_request(payload)
+        payload = run_input_guardrails(
+            payload,
+            model=str(payload.get("model")),
+            workspace=virtual_key.workspace_id,
+            trace=trace,
+            key_id=virtual_key.key_id,
+            request_id=request_id_from_state(request),
+        )
         try:
             body = ChatCompletionRequest.model_validate(payload)
         except ValidationError as exc:
@@ -950,6 +996,15 @@ async def chat_completions(
         failure = check_response_structured_output(structured_output, envelope)
         if failure is not None:
             raise structured_output_error(failure)
+        envelope = run_output_guardrails(
+            envelope,
+            model=body.model,
+            workspace=virtual_key.workspace_id,
+            trace=trace,
+            key_id=virtual_key.key_id,
+            request_id=request_id_from_state(request),
+        )
+        response_headers.update(response_usage_headers(route, usage))
         trace.finish_success(
             result=envelope,
             route=route,
@@ -1033,6 +1088,7 @@ async def responses_endpoint(request: Request) -> Response:
             provider_order_header=request.headers.get("x-og-provider-order"),
             workspace_id=getattr(auth, "workspace_id", None),
             max_attempts_header=request.headers.get(MAX_ATTEMPTS_HEADER),
+            trace=trace,
         )
         if parsed.stream:
             translator = responses_dialect.ResponsesStreamTranslator(parsed)
@@ -1092,6 +1148,7 @@ async def _handle_messages_fastapi(request: Request, *, count_tokens: bool) -> R
             provider_order_header=request.headers.get("x-og-provider-order"),
             workspace_id=getattr(auth, "workspace_id", None),
             max_attempts_header=request.headers.get(MAX_ATTEMPTS_HEADER),
+            trace=trace,
         )
         if count_tokens:
             tokens = count_input_tokens(prepared)
@@ -1175,6 +1232,7 @@ async def _gemini_endpoint(request: Request) -> Response:
             provider_order_header=request.headers.get("x-og-provider-order"),
             workspace_id=getattr(auth, "workspace_id", None),
             max_attempts_header=request.headers.get(MAX_ATTEMPTS_HEADER),
+            trace=trace,
         )
         if gemini_method == "countTokens":
             tokens = count_input_tokens(prepared)
@@ -1408,7 +1466,7 @@ async def ingest_otlp_traces(
     _ingest: None = Depends(get_ingest_token),
 ) -> dict[str, Any]:
     """OTLP/HTTP JSON trace ingest. Write-only ingest token required."""
-    raw = await read_body_limited(request)
+    raw = await read_body_limited(request, allowed_content_types=json_content_types())
     payload = parse_json_bytes(raw)
     result = await asyncio.to_thread(ingest_otlp_payload, payload)
     response: dict[str, Any] = {
@@ -2211,7 +2269,7 @@ async def _alert_worker_loop() -> None:
 
 
 async def _read_optional_json_object(request: Request) -> dict[str, Any]:
-    raw = await read_body_limited(request)
+    raw = await read_body_limited(request, allowed_content_types=json_content_types())
     if not raw:
         return {}
     payload = parse_json_bytes(raw)

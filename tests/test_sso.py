@@ -230,6 +230,7 @@ def client() -> TestClient:
 
 def _configure_idp(monkeypatch: pytest.MonkeyPatch, idp: _IdP, **extra: str) -> None:
     env = {
+        "OUTBOUND_ALLOW_PRIVATE_NETWORKS": "1",
         "SSO_ISSUER": idp.issuer,
         "SSO_CLIENT_ID": "og-client",
         "SSO_CLIENT_SECRET": "og-secret",

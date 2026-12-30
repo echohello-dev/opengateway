@@ -243,6 +243,18 @@ _GATEWAY_ENV_VARS = (
     "NEW_RELIC_ACCOUNT_ID",
     "NEW_RELIC_OTEL_ENDPOINT",
     "NEWRELIC_OTEL_ENDPOINT",
+    "MAX_REQUEST_BODY_BYTES",
+    "MAX_DECOMPRESSED_BODY_BYTES",
+    "MAX_JSON_DECOMPRESSED_BYTES",
+    "MAX_COMPRESSION_RATIO",
+    "MAX_DECOMPRESS_RATIO",
+    "MAX_CONTENT_ENCODING_LAYERS",
+    "JSON_CONTENT_TYPES",
+    "OUTBOUND_ALLOWED_HOSTS",
+    "OUTBOUND_ALLOW_PRIVATE_NETWORKS",
+    "OG_OUTBOUND_ALLOW_PRIVATE",
+    "GUARDRAILS_JSON",
+    "GUARDRAIL_EXECUTION",
 )
 
 
@@ -265,6 +277,9 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_audit_store_cache()
     reset_audit_state()
     reset_otel_exporter()
+    from opengateway.guardrails import reset_guardrail_state
+
+    reset_guardrail_state()
 
     get_settings.cache_clear()
     reset_pool_manager()
@@ -279,6 +294,7 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_response_store_cache()
     reset_audit_store_cache()
     reset_audit_state()
+    reset_guardrail_state()
 
     get_settings.cache_clear()
     reset_pool_manager()

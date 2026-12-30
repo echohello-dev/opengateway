@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -90,6 +91,29 @@ class OIDCDiscovery:
     userinfo_endpoint: str | None = None
 
 
+def _validated_request(
+    url: str,
+    *,
+    field_name: str,
+    headers: Mapping[str, str] | None = None,
+) -> tuple[str, dict[str, str], dict[str, str] | None]:
+    from opengateway.errors import GatewayError
+    from opengateway.outbound import validate_oidc_endpoint
+
+    try:
+        target = validate_oidc_endpoint(url, field_name=field_name)
+    except GatewayError as exc:
+        raise OIDCError(str(exc)) from exc
+    request_headers = dict(headers or {})
+    extensions: dict[str, str] | None = None
+    if target.pin:
+        request_headers["Host"] = target.host_header
+        if target.https:
+            extensions = {"sni_hostname": target.host}
+        return target.pinned_url, request_headers, extensions
+    return target.url, request_headers, extensions
+
+
 def normalize_issuer(issuer: str) -> str:
     return issuer.strip().rstrip("/")
 
@@ -103,17 +127,34 @@ def discover(config: OIDCProviderConfig) -> OIDCDiscovery:
     issuer = normalize_issuer(config.issuer)
     if not issuer or not config.client_id:
         raise OIDCError("OIDC provider is not configured")
+    _validated_request(issuer, field_name="OIDC issuer")
     if config.authorization_endpoint and config.token_endpoint and config.jwks_uri:
+        authz_url = _validated_request(
+            config.authorization_endpoint, field_name="OIDC authorization endpoint"
+        )[0]
+        token_url = _validated_request(config.token_endpoint, field_name="OIDC token endpoint")[0]
+        jwks_url = _validated_request(config.jwks_uri, field_name="OIDC JWKS URI")[0]
+        userinfo_url = config.userinfo_endpoint
+        if userinfo_url:
+            userinfo_url = _validated_request(userinfo_url, field_name="OIDC userinfo endpoint")[0]
         return OIDCDiscovery(
             issuer=issuer,
-            authorization_endpoint=config.authorization_endpoint,
-            token_endpoint=config.token_endpoint,
-            jwks_uri=config.jwks_uri,
-            userinfo_endpoint=config.userinfo_endpoint,
+            authorization_endpoint=authz_url,
+            token_endpoint=token_url,
+            jwks_uri=jwks_url,
+            userinfo_endpoint=userinfo_url,
         )
     url = f"{issuer}/.well-known/openid-configuration"
+    request_url, request_headers, extensions = _validated_request(
+        url, field_name="OIDC discovery URL"
+    )
     try:
-        response = httpx.get(url, timeout=config.timeout)
+        with httpx.Client(timeout=config.timeout) as client:
+            response = client.get(
+                request_url,
+                headers=request_headers or None,
+                extensions=extensions,
+            )
     except httpx.HTTPError as exc:
         raise OIDCError("OIDC discovery request failed") from exc
     if response.status_code >= 400:
@@ -132,16 +173,24 @@ def discover(config: OIDCProviderConfig) -> OIDCDiscovery:
     discovered_issuer = payload.get("issuer")
     if isinstance(discovered_issuer, str) and normalize_issuer(discovered_issuer) != issuer:
         raise OIDCError("OIDC discovery issuer does not match configured issuer")
+    authz_url = _validated_request(str(authz), field_name="OIDC authorization endpoint")[0]
+    token_url = _validated_request(str(token), field_name="OIDC token endpoint")[0]
+    jwks_url = _validated_request(str(jwks), field_name="OIDC JWKS URI")[0]
     userinfo = payload.get("userinfo_endpoint")
+    userinfo_raw = config.userinfo_endpoint or (
+        str(userinfo) if isinstance(userinfo, str) and userinfo else None
+    )
+    userinfo_url = (
+        _validated_request(userinfo_raw, field_name="OIDC userinfo endpoint")[0]
+        if userinfo_raw
+        else None
+    )
     return OIDCDiscovery(
         issuer=issuer,
-        authorization_endpoint=str(authz),
-        token_endpoint=str(token),
-        jwks_uri=str(jwks),
-        userinfo_endpoint=(
-            config.userinfo_endpoint
-            or (str(userinfo) if isinstance(userinfo, str) and userinfo else None)
-        ),
+        authorization_endpoint=authz_url,
+        token_endpoint=token_url,
+        jwks_uri=jwks_url,
+        userinfo_endpoint=userinfo_url,
     )
 
 
@@ -183,13 +232,19 @@ def exchange_code(
     }
     if config.client_secret:
         form["client_secret"] = config.client_secret
+    token_url, token_headers, token_extensions = _validated_request(
+        discovery.token_endpoint,
+        field_name="OIDC token endpoint",
+        headers={"Accept": "application/json"},
+    )
     try:
-        response = httpx.post(
-            discovery.token_endpoint,
-            data=form,
-            headers={"Accept": "application/json"},
-            timeout=config.timeout,
-        )
+        with httpx.Client(timeout=config.timeout) as client:
+            response = client.post(
+                token_url,
+                data=form,
+                headers=token_headers,
+                extensions=token_extensions,
+            )
     except httpx.HTTPError as exc:
         raise OIDCError("OIDC token exchange request failed") from exc
     if response.status_code >= 400:
@@ -213,12 +268,18 @@ def fetch_userinfo(
 ) -> dict[str, Any] | None:
     if not discovery.userinfo_endpoint:
         return None
+    userinfo_url, userinfo_headers, userinfo_extensions = _validated_request(
+        discovery.userinfo_endpoint,
+        field_name="OIDC userinfo endpoint",
+        headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+    )
     try:
-        response = httpx.get(
-            discovery.userinfo_endpoint,
-            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
-            timeout=config.timeout,
-        )
+        with httpx.Client(timeout=config.timeout) as client:
+            response = client.get(
+                userinfo_url,
+                headers=userinfo_headers,
+                extensions=userinfo_extensions,
+            )
     except httpx.HTTPError as exc:
         raise OIDCError("OIDC userinfo request failed") from exc
     if response.status_code >= 400:
@@ -231,8 +292,16 @@ def fetch_userinfo(
 
 
 def fetch_jwks(*, discovery: OIDCDiscovery, config: OIDCProviderConfig) -> list[dict[str, Any]]:
+    jwks_url, jwks_headers, jwks_extensions = _validated_request(
+        discovery.jwks_uri, field_name="OIDC JWKS URI"
+    )
     try:
-        response = httpx.get(discovery.jwks_uri, timeout=config.timeout)
+        with httpx.Client(timeout=config.timeout) as client:
+            response = client.get(
+                jwks_url,
+                headers=jwks_headers or None,
+                extensions=jwks_extensions,
+            )
     except httpx.HTTPError as exc:
         raise OIDCError("OIDC JWKS request failed") from exc
     if response.status_code >= 400:

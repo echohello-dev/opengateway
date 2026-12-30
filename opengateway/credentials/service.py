@@ -63,6 +63,12 @@ from opengateway.errors import (
 )
 
 
+def _validate_base_url(url: str, settings: Settings) -> str:
+    from opengateway.outbound import validate_provider_base_url
+
+    return validate_provider_base_url(url, settings)
+
+
 class CredentialValidationError(ValueError):
     """A save/update request failed credential validation."""
 
@@ -403,12 +409,12 @@ class CredentialService:
         if base_name is not None:
             resolved = self.resolve_companion(provider, base_name)
             if resolved is not None:
-                return resolved.value
+                return _validate_base_url(resolved.value, self.settings)
         field = f"{provider}_base_url"
         if hasattr(self.settings, field):
             value = getattr(self.settings, field, None)
             if value:
-                return str(value)
+                return _validate_base_url(str(value), self.settings)
         return None
 
     def _resolve_primary(self, provider_module: str, provider: str) -> ResolvedCredential | None:

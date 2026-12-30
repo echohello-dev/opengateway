@@ -20,6 +20,9 @@ recording is disabled):
 - token counts (prompt, completion, total), computed cost in USD
 - error code/message and HTTP status for failed requests
 - tool/function names declared in the request
+- guardrail findings (`rule_id`, `plugin`, `stage`, `mode`, `action`, short
+  non-content `detail`); a blocked request records `error_code:
+  guardrail_blocked`
 - `stream` flag and outcome (`success`, `error`, or `cancelled`)
 
 Prompt/response/tool **text** (`prompt_text`, `response_text`, `tool_text`)

@@ -100,8 +100,16 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `GEMINI_FILES_MAX_COUNT` | `100` | Gemini Files maximum stored files per key. |
 | `TRACE_INGEST_TOKEN` | _(unset)_ | Write-only token for `POST /observability/v1/traces`; rejected on read routes. Aliases: `OBSERVABILITY_INGEST_TOKEN`, `OTEL_INGEST_TOKEN`. |
 | `TRACE_INGEST_WORKSPACE_ID` | _(unset)_ | Pin all OTLP-ingested spans to this workspace; client `gateway.workspace` attributes are ignored. |
-| `MAX_JSON_BODY_BYTES` | `10485760` | Maximum JSON request body size in bytes (10 MiB) for FastAPI, dashboard and OTLP ingest endpoints. Alias: `MAX_REQUEST_BODY_BYTES`. |
+| `MAX_JSON_BODY_BYTES` | `10485760` | Maximum raw request body size in bytes (10 MiB) for FastAPI, Mojo bridge, dialect, control-plane, dashboard and OTLP ingest endpoints. Alias: `MAX_REQUEST_BODY_BYTES`. |
 | `MAX_JSON_DEPTH` | `64` | Maximum JSON nesting depth for request bodies. |
+| `MAX_DECOMPRESSED_BODY_BYTES` | `33554432` | Maximum decoded body size after gzip/deflate/brotli decompression (32 MiB). Alias: `MAX_JSON_DECOMPRESSED_BYTES`. |
+| `MAX_COMPRESSION_RATIO` | `100` | Maximum decoded/raw expansion ratio for compressed request bodies above the 1 KiB evaluation floor; prevents zip bombs. Alias: `MAX_DECOMPRESS_RATIO`. |
+| `MAX_CONTENT_ENCODING_LAYERS` | `1` | Maximum stacked `Content-Encoding` values accepted (1–4); multiple layers fail closed. |
+| `JSON_CONTENT_TYPES` | `application/json` | Allowlist of media types for JSON request bodies; `application/*+json` is always accepted for `application/json`. Missing/wrong content type is `400 invalid_request`. |
+| `GUARDRAILS_JSON` | _(empty)_ | JSON array of deterministic guardrail rules; see [guardrails.md](guardrails.md). Invalid rules fail startup. |
+| `GUARDRAIL_EXECUTION` | `sequential` | `sequential` or `parallel` guardrail evaluation (parallel is used only when no matched rule uses `modify`). |
+| `OUTBOUND_ALLOWED_HOSTS` | _(empty)_ | Additional hostnames explicitly allowed by the central outbound policy for operator-configured destinations. Host allowlisting does not bypass private-address resolution checks. |
+| `OUTBOUND_ALLOW_PRIVATE_NETWORKS` | `false` | Explicit local/test override permitting loopback/private/link-local outbound targets for OIDC, OTLP, provider base URLs and alert webhooks. Never enable on a reachable production deployment; alert-specific `ALERT_ALLOW_PRIVATE_WEBHOOKS` remains supported. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP/HTTP collector base URL; `/v1/traces` appended unless present. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(unset)_ | Explicit OTLP/HTTP traces URL; wins over the base endpoint. |
 | `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | _(unset)_ | URL-encoded `key=value` headers for the collector. |
@@ -123,6 +131,40 @@ Multi-scope budgets, UTC windows, `/v1/limits`, budget headers, alert inbox, del
 API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix shape as OpenAI, branded to OpenGateway.
 
 Encrypted provider credentials, companion settings, key pools, workload identity principals, management endpoints, backup guidance and rotation flow are documented in [docs/provider-credentials.md](provider-credentials.md). The control-plane workspaces, roles, API key lifecycle, admin-key presets, authz boundaries and review-before-apply workflow are documented in [docs/control-plane.md](control-plane.md). Dashboard OIDC SSO (including Entra ID and Okta setup, account linking, require-SSO and recovery) is documented in [docs/sso.md](sso.md); SCIM 2.0 token management, Users/Groups provisioning, disable holds, conflict codes and group default budgets are documented in [docs/scim.md](scim.md).
+
+## Request and outbound safeguards
+
+JSON routes accept `application/json` and `application/*+json` only (empty
+bodies still report `invalid_json`). Gzip/x-gzip, deflate and brotli request
+bodies are decoded with bounded streaming decompression: raw size, decoded
+size, encoding-layer count and expansion ratio are capped, and unknown,
+multiple-layer, malformed or truncated encodings fail closed. The same shared
+validation runs on FastAPI routes, dialect handlers, the control-plane/SCIM
+JSON routes, OTLP ingest and the Mojo bridge (which receives the
+`Content-Type`/`Content-Encoding` headers from the Mojo handler).
+
+Operator-configured outbound URLs (alert webhooks, OIDC discovery/token/JWKS/
+userinfo, OTLP collector and named drains, provider/custom-model base URLs)
+pass through the central outbound policy in `opengateway/outbound.py`: only
+HTTP(S) without embedded credentials, DNS resolved and checked against
+private/loopback/link-local/metadata addresses, with public targets pinned to
+the validated IP and Host header. Local tests and private collectors/IdPs must
+set `OUTBOUND_ALLOW_PRIVATE_NETWORKS=1` (or the alert-specific
+`ALERT_ALLOW_PRIVATE_WEBHOOKS=1` + `ALERT_WEBHOOK_ALLOWED_HOSTS`).
+
+## Response usage headers
+
+Non-streaming successful responses include:
+
+| Header | Example | Meaning |
+|---|---|---|
+| `x-og-tokens-prompt` | `12` | Prompt/input tokens reported by the provider |
+| `x-og-tokens-completion` | `34` | Completion/output tokens reported by the provider |
+| `x-og-tokens-total` | `46` | Total tokens |
+| `x-og-cost-usd` | `0.00123400` | Route-priced cost from catalogue pricing (0 when unpriced/route has no price) |
+
+Streaming responses send headers before terminal usage is known, so usage is
+settled at stream end and is not available as response headers.
 
 ## Error responses
 

@@ -31,6 +31,13 @@ from opengateway.otel import (
 from opengateway.providers.base import BaseProvider, ChatResponse
 from opengateway.traces import get_trace
 
+
+@pytest.fixture(autouse=True)
+def _allow_local_otlp_collector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Local 127.0.0.1 collector tests use the explicit outbound override."""
+    monkeypatch.setenv("OUTBOUND_ALLOW_PRIVATE_NETWORKS", "1")
+
+
 ROOT_KEY = "sk-root-otel-secret-9876"
 ROOT = {"Authorization": f"Bearer {ROOT_KEY}"}
 BODY = {

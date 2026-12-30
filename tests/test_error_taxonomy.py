@@ -397,6 +397,7 @@ def mock_upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
     monkeypatch.setenv("OPENAI_API_KEY", "sk-mock")
+    monkeypatch.setenv("OUTBOUND_ALLOW_PRIVATE_NETWORKS", "1")
     monkeypatch.setenv("OPENAI_BASE_URL", base_url)
     get_settings.cache_clear()
     try:

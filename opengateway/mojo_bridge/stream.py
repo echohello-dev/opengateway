@@ -62,6 +62,7 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.guardrails import apply_stream_output_guardrails, run_input_guardrails
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
@@ -238,6 +239,7 @@ class StreamHandle:
         requirement = structured_output_requirement(self._body)
         attempts = self._trace.attempts if self._trace is not None else None
         try:
+            guardrail_blocked = False
             async for chunk in chat_stream_with_fallback(
                 self._body,
                 primary_module=self._primary_module,
@@ -248,6 +250,29 @@ class StreamHandle:
                 attempts=attempts,
                 max_attempts=self._max_attempts,
             ):
+                model_name = self._body.get("model")
+                chunk, blocked = apply_stream_output_guardrails(
+                    chunk,
+                    model=str(model_name) if model_name is not None else None,
+                    workspace=self._workspace_id,
+                    trace=self._trace,
+                    key_id=self._key_id,
+                    request_id=(self._trace.request_id if self._trace is not None else None),
+                )
+                if blocked is not None:
+                    guardrail_blocked = True
+                    stream_failed = True
+                    if self._trace is not None:
+                        self._trace.finish_error(
+                            blocked,
+                            status_code=200,
+                            route=self._route,
+                            provider=self._provider_from_attempts(),
+                            primary_provider=provider_name(self._primary_module),
+                        )
+                    if not self._cancel.is_set():
+                        self._offer(stream_error_frame(blocked))
+                    break
                 parsed_usage = _extract_usage(chunk)
                 if parsed_usage:
                     usage = parsed_usage
@@ -261,7 +286,9 @@ class StreamHandle:
                 if piece:
                     content_parts.append(piece)
                 self._offer(format_data_event(chunk))
-            failure = check_structured_output(requirement, "".join(content_parts))
+            failure: str | None = None
+            if not guardrail_blocked:
+                failure = check_structured_output(requirement, "".join(content_parts))
             if failure is not None:
                 stream_failed = True
                 if self._trace is not None:
@@ -274,7 +301,7 @@ class StreamHandle:
                         primary_provider=provider_name(self._primary_module),
                     )
                 self._offer(stream_error_frame(structured_output_error(failure)))
-            else:
+            elif not guardrail_blocked:
                 self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
             stream_failed = True
@@ -438,6 +465,14 @@ def start_streaming_chat(
             )
         trace.take_request(body)
         _validate_request(body)
+        body = run_input_guardrails(
+            body,
+            model=str(body.get("model")),
+            workspace=auth.workspace_id,
+            trace=trace,
+            key_id=auth.key_id,
+            request_id=(trace.request_id if trace is not None else None),
+        )
         policy = parse_fidelity_policy(fidelity_header)
         allow, preference = parse_provider_controls(provider_header, provider_order_header)
         max_attempts = parse_max_attempts_header(max_attempts_header)

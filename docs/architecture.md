@@ -152,6 +152,11 @@ One deliberate transport difference remains: Mojo applies `Compress`
 traffic, while FastAPI does not include those middleware. Metrics
 exposition series names also differ (`flare_http_*` on Mojo vs
 `opengateway_http_*` on FastAPI); both expose `opengateway_tokens_total`.
+Mojo forwards `Content-Type`/`Content-Encoding` to the Python bridge so
+request media-type and decompression limits match FastAPI; management routes
+are dispatched through the in-process FastAPI app. Guardrails, outbound SSRF
+validation and request safeguards live in shared Python modules (see
+[guardrails.md](guardrails.md) and [capabilities.md](capabilities.md)).
 All other status/body/error/header contracts are documented and tested.
 
 ```mermaid

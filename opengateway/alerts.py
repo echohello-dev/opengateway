@@ -16,7 +16,6 @@ with exponential backoff up to a bounded attempt count and time window.
 from __future__ import annotations
 
 import contextlib
-import ipaddress
 import logging
 import secrets
 import smtplib
@@ -27,7 +26,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from opengateway.budgets import (
     Budget,
@@ -45,6 +43,7 @@ from opengateway.errors import (
     PermissionDeniedError,
     RateLimitedError,
 )
+from opengateway.outbound import OutboundTarget, is_public_ip, validate_outbound_url
 
 logger = logging.getLogger("opengateway.alerts")
 
@@ -910,125 +909,36 @@ def _dispatch_alert(
     return created
 
 
-@dataclass(frozen=True, slots=True)
-class WebhookTarget:
-    """Validated destination with a pinned IP for the outbound connection."""
-
-    url: str
-    pinned_url: str
-    host: str
-    host_header: str
-    port: int
-    resolved_ip: str | None
-    pin: bool
-    https: bool
+WebhookTarget = OutboundTarget
 
 
 def _is_public_ip(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-        or getattr(ip, "is_site_local", False)
-    ):
-        return False
-    return bool(ip.is_global)
+    return is_public_ip(address)
 
 
 def validate_webhook_destination(url: str, settings: Settings) -> WebhookTarget:
-    """Validate an alert webhook destination and resolve it once for pinning.
+    """Validate an alert webhook destination with the central outbound guard.
 
-    Default policy: HTTPS only, host in ``hooks.slack.com`` or
-    ``ALERT_WEBHOOK_ALLOWED_HOSTS``, and every resolved address must be
-    globally routable (no loopback, private, link-local, metadata, CGNAT,
-    multicast or reserved ranges). ``ALERT_ALLOW_PRIVATE_WEBHOOKS=1`` is an
-    explicit local/test override.
+    Default policy is unchanged: HTTPS only, host in ``hooks.slack.com`` or
+    ``ALERT_WEBHOOK_ALLOWED_HOSTS``/``OUTBOUND_ALLOWED_HOSTS``, and every
+    resolved address globally routable. ``ALERT_ALLOW_PRIVATE_WEBHOOKS=1`` or
+    ``OUTBOUND_ALLOW_PRIVATE_NETWORKS=1`` is the explicit local/test override.
     """
-    raw = str(url or "").strip()
-    if not raw:
-        raise InvalidRequestError("webhook_url is required")
-    try:
-        parts = urlsplit(raw)
-        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
-    except ValueError as exc:
-        raise InvalidRequestError("webhook_url is not a valid URL") from exc
-    scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise InvalidRequestError("webhook_url must use http or https")
-    if parts.username is not None or parts.password is not None:
-        raise InvalidRequestError("webhook_url must not include credentials")
-    host = (parts.hostname or "").lower().rstrip(".")
-    if not host:
-        raise InvalidRequestError("webhook_url must include a host")
-    if any(ch.isspace() or ord(ch) < 32 for ch in host):
-        raise InvalidRequestError("webhook_url host is invalid")
-    allow_private = bool(settings.alert_allow_private_webhooks)
-    if not allow_private:
-        allowed_hosts = DEFAULT_SLACK_WEBHOOK_HOSTS | {
-            item.lower().rstrip(".") for item in settings.alert_webhook_allowed_hosts
-        }
-        if host not in allowed_hosts:
-            raise InvalidRequestError(
-                f"webhook host {host!r} is not allowed; configure "
-                "ALERT_WEBHOOK_ALLOWED_HOSTS or use hooks.slack.com"
-            )
-        if scheme != "https":
-            raise InvalidRequestError("webhook_url must use https")
-        if host in DEFAULT_SLACK_WEBHOOK_HOSTS and port != 443:
-            raise InvalidRequestError("Slack webhooks must use port 443")
-
-    resolved_ip: str | None = None
-    dns_failed = False
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        infos = []
-        dns_failed = True
-        if not (not allow_private and host in DEFAULT_SLACK_WEBHOOK_HOSTS):
-            raise InvalidRequestError(f"webhook host could not be resolved: {host}") from exc
-    addresses: list[str] = []
-    for info in infos:
-        addr = str(info[4][0])
-        if not allow_private and not _is_public_ip(addr):
-            raise InvalidRequestError(
-                "webhook destination resolves to a private, loopback, link-local "
-                "or metadata address"
-            )
-        if addr not in addresses:
-            addresses.append(addr)
-    if addresses:
-        resolved_ip = addresses[0]
-
-    host_header = parts.netloc
-    if resolved_ip is not None:
-        ip_host = f"[{resolved_ip}]" if ":" in resolved_ip else resolved_ip
-        default_port = 443 if scheme == "https" else 80
-        pinned_netloc = ip_host if port == default_port else f"{ip_host}:{port}"
-        pinned_url = urlunsplit((scheme, pinned_netloc, parts.path or "/", parts.query, ""))
-        pin = True
-    else:
-        pinned_url = urlunsplit((scheme, parts.netloc, parts.path or "/", parts.query, ""))
-        pin = False
-    if dns_failed:
-        pin = False
-    return WebhookTarget(
-        url=raw,
-        pinned_url=pinned_url,
-        host=host,
-        host_header=host_header,
-        port=port,
-        resolved_ip=resolved_ip,
-        pin=pin,
-        https=scheme == "https",
+    allow_private = bool(
+        settings.alert_allow_private_webhooks or settings.outbound_allow_private_networks
+    )
+    return validate_outbound_url(
+        url,
+        settings,
+        purpose="webhook",
+        field_name="webhook_url",
+        allowed_hosts=DEFAULT_SLACK_WEBHOOK_HOSTS | set(settings.alert_webhook_allowed_hosts),
+        require_allowed_host=True,
+        allow_private=allow_private,
+        allow_unresolved_hosts=DEFAULT_SLACK_WEBHOOK_HOSTS,
+        require_https=True,
+        host_port_rules=dict.fromkeys(DEFAULT_SLACK_WEBHOOK_HOSTS, 443),
+        resolver=lambda host, port: socket.getaddrinfo(host, port, type=socket.SOCK_STREAM),
     )
 
 

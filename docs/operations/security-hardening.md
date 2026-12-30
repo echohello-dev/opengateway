@@ -35,6 +35,28 @@ Use this checklist before exposing a release to production traffic.
 - [ ] For HA/production, consider external managed Postgres/Redis with
       TLS and automated backups.
 
+## Application safeguards
+
+- [ ] `MAX_JSON_BODY_BYTES`, `MAX_DECOMPRESSED_BODY_BYTES`,
+      `MAX_COMPRESSION_RATIO` and `MAX_CONTENT_ENCODING_LAYERS` reviewed for
+      expected request sizes (defaults 10 MiB raw / 32 MiB decoded / ratio
+      100 / 1 layer).
+- [ ] JSON clients send `Content-Type: application/json` (or
+      `application/*+json`); other media types are rejected.
+- [ ] `GUARDRAILS_JSON` / `GUARDRAIL_EXECUTION` reviewed; deny/modify rules
+      use `fail_closed: true` (default). Streaming output guardrails are
+      chunk-level only; use non-streaming where whole-message inspection is
+      required.
+- [ ] Guardrail admin rules (`/admin/v1/guardrails`) are runtime/process-local;
+      use declarative config for multi-replica consistency and restrict
+      `policies:write`.
+- [ ] `OUTBOUND_ALLOW_PRIVATE_NETWORKS` is **false** in production;
+      `OUTBOUND_ALLOWED_HOSTS` only lists required operator destinations.
+      Alert webhooks, OIDC endpoints, OTLP exporters and provider base URLs
+      are validated/pinned by the central outbound policy.
+- [ ] Only OIDC SSO is available; SAML is not implemented. Restrict IdP group
+      administration because mapped groups can grant admin roles.
+
 ## Secrets and key custody
 
 - [ ] Production key set present: master key, fingerprint key,

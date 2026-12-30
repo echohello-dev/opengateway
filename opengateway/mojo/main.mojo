@@ -439,6 +439,8 @@ struct GatewayRoutes(Copyable, Defaultable, Handler, Movable):
                 req.headers.get("x-og-provider"),
                 req.headers.get("x-og-provider-order"),
                 req.headers.get("x-og-max-attempts"),
+                req.headers.get("content-type"),
+                req.headers.get("content-encoding"),
             )
             return _serve_bridge_envelope(req, envelope)
         if route == ROUTE_LIMITS and method == "GET":
@@ -476,6 +478,7 @@ struct GatewayRoutes(Copyable, Defaultable, Handler, Movable):
                 req.headers.get("x-og-provider-order"),
                 req.headers.get("x-og-max-attempts"),
                 req.headers.get("x-goog-upload-file-name"),
+                req.headers.get("content-encoding"),
             )
             return _serve_bridge_envelope(req, envelope)
 
@@ -496,6 +499,7 @@ struct GatewayRoutes(Copyable, Defaultable, Handler, Movable):
             req.headers.get("x-goog-api-key"),
             req.headers.get("host"),
             req.headers.get("x-forwarded-proto"),
+            req.headers.get("content-encoding"),
         )
         return _serve_bridge_envelope(req, envelope)
 

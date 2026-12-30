@@ -62,6 +62,7 @@ dialects.
 | `invalid_api_key` | 401 | no | `authentication_error` | The bearer token is missing, malformed, unknown or revoked. |
 | `budget_exceeded` | 402 | no | `insufficient_quota` | The key's token budget is spent, a multi-scope budget is exhausted, or its worst-case request cost exceeds the remaining key/person budget. Carries `error.limit` (`scope`, `window`, `resets_at`, plus `limit_usd`/`spent_usd` only for visible key/person budgets). |
 | `permission_denied` | 403 | no | `permission_error` | The model is outside the key's allow-list. |
+| `guardrail_blocked` | 403 | no | `permission_error` | A configured deterministic input/output guardrail denied the request (or failed closed). |
 | `key_disabled` | 403 | no | `permission_error` | The key is disabled or suspended. |
 | `key_expired` | 403 | no | `permission_error` | The key has expired. |
 | `price_unavailable` | 403 | no | `permission_error` | A refusing budget applies to a model with no known price. Carries `x-should-retry: false`. |

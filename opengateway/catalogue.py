@@ -495,7 +495,11 @@ def resolve_provider_base_url_for_module(
     if field_name is None:
         return None
     value = getattr(settings, field_name, None)
-    return str(value) if value else None
+    if not value:
+        return None
+    from opengateway.outbound import validate_provider_base_url
+
+    return validate_provider_base_url(str(value), settings)
 
 
 # ── Provider ordering ────────────────────────────────────────────────────────

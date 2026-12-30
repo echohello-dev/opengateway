@@ -166,6 +166,8 @@ def _mojo_dispatch(
             lowered.get("x-og-provider"),
             lowered.get("x-og-provider-order"),
             lowered.get("x-og-max-attempts"),
+            lowered.get("content-type") or "",
+            lowered.get("content-encoding"),
         )
         return _envelope_response(envelope)
     if route == ROUTE_LIMITS and method == "GET":
@@ -181,7 +183,7 @@ def _mojo_dispatch(
             lowered.get("anthropic-version"),
             lowered.get("anthropic-beta"),
             lowered.get("x-og-fidelity"),
-            lowered.get("content-type"),
+            lowered.get("content-type") or "",
             rid,
             lowered.get("x-og-trace"),
             lowered.get("x-og-trace-text"),
@@ -192,6 +194,7 @@ def _mojo_dispatch(
             lowered.get("x-og-provider-order"),
             lowered.get("x-og-max-attempts"),
             lowered.get("x-goog-upload-file-name"),
+            lowered.get("content-encoding"),
         )
         return _envelope_response(envelope)
     envelope = handle_dashboard_request_mojo(
@@ -200,13 +203,14 @@ def _mojo_dispatch(
         body_text,
         lowered.get("authorization"),
         lowered.get("x-og-session"),
-        lowered.get("content-type"),
+        lowered.get("content-type") or "",
         rid,
         lowered.get("accept"),
         lowered.get("x-og-ingest-token"),
         lowered.get("x-goog-api-key"),
         lowered.get("host"),
         lowered.get("x-forwarded-proto"),
+        lowered.get("content-encoding"),
     )
     return _envelope_response(envelope)
 

@@ -249,17 +249,11 @@ def content_text_from_blocks(blocks: Any, *, block_type: str = "text") -> str:
 def parse_json_object_body(
     raw: bytes, *, empty_message: str = "empty request body"
 ) -> dict[str, Any]:
-    from opengateway.errors import InvalidJsonError
+    from typing import cast
 
-    if not raw:
-        raise InvalidJsonError(empty_message)
-    try:
-        payload = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    from opengateway.request_validation import parse_json_bytes
+
+    return cast(dict[str, Any], parse_json_bytes(raw, empty_error=empty_message))
 
 
 def error_response_headers(error: GatewayError) -> list[list[str]]:

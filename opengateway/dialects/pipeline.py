@@ -40,6 +40,7 @@ from opengateway.dialects.common import DialectRequest
 from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
+    GuardrailBlockedError,
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderAdapterMissingError,
@@ -62,6 +63,11 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.guardrails import (
+    apply_stream_output_guardrails,
+    run_input_guardrails,
+    run_output_guardrails,
+)
 from opengateway.metrics import observe_tokens
 from opengateway.mojo_bridge.chat import _enforce_rate_limit, _enforce_tpm_limit
 from opengateway.mojo_bridge.db import record_usage_for
@@ -76,6 +82,7 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.response_store import get_response_store
 from opengateway.traces import TraceContext, provider_name
+from opengateway.usage import response_usage_headers
 
 
 @dataclass
@@ -158,6 +165,7 @@ def prepare_dialect_request(
     provider_order_header: str | None = None,
     workspace_id: str | None = None,
     max_attempts_header: str | None = None,
+    trace: TraceContext | None = None,
 ) -> PreparedDialect:
     policy = parse_fidelity_policy(fidelity_header)
     allow, preference = parse_provider_controls(provider_header, provider_order_header)
@@ -168,6 +176,16 @@ def prepare_dialect_request(
     previous_messages: list[dict[str, Any]] = []
     if request.dialect == "responses":
         previous_messages = _apply_responses_context(request, auth)
+    guarded_body = run_input_guardrails(
+        request.chat_body,
+        model=request.model,
+        workspace=workspace_id,
+        trace=trace,
+        key_id=str(getattr(auth, "key_id", "") or ""),
+        request_id=(trace.request_id if trace is not None else None),
+    )
+    if guarded_body is not request.chat_body:
+        request.chat_body = guarded_body
     if not request.count_tokens:
         validate_output_token_cap(request.chat_body)
 
@@ -350,6 +368,15 @@ async def execute_unary(prepared: PreparedDialect, trace: TraceContext) -> dict[
         failure = check_response_structured_output(prepared.structured_output, envelope)
         if failure is not None:
             raise structured_output_error(failure)
+        envelope = run_output_guardrails(
+            envelope,
+            model=prepared.request.model,
+            workspace=prepared.workspace_id,
+            trace=trace,
+            key_id=str(getattr(prepared.auth, "key_id", "") or ""),
+            request_id=(trace.request_id if trace is not None else None),
+        )
+        prepared.response_headers.update(response_usage_headers(prepared.route, usage))
         trace.finish_success(
             result=envelope,
             route=prepared.route,
@@ -481,6 +508,17 @@ async def dialect_stream_frames(
     completion_parts: list[str] = []
 
     def process(chunk: str) -> list[str]:
+        guarded, blocked = apply_stream_output_guardrails(
+            chunk,
+            model=prepared.request.model,
+            workspace=prepared.workspace_id,
+            trace=trace,
+            key_id=str(getattr(prepared.auth, "key_id", "") or ""),
+            request_id=(trace.request_id if trace is not None else None),
+        )
+        if blocked is not None:
+            raise blocked
+        chunk = guarded
         if trace is not None:
             trace.capture_stream_chunk(chunk)
         piece = extract_completion_delta(chunk)
@@ -499,6 +537,18 @@ async def dialect_stream_frames(
             async for chunk in stream:
                 for frame in process(chunk):
                     yield frame
+        except GuardrailBlockedError as exc:
+            stream_failed = True
+            if trace is not None:
+                trace.finish_error(
+                    exc,
+                    status_code=200,
+                    route=prepared.route,
+                    provider=None,
+                    primary_provider=provider_name(prepared.primary_module),
+                )
+            yield translator.error(exc)
+            return
         except StreamFallbackError:
             stream_failed = True
             trace.finish_error(

@@ -99,6 +99,15 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "Key is not allowed to use the requested model or endpoint.",
         ),
         _spec(
+            "guardrail_blocked",
+            403,
+            False,
+            "permission_error",
+            "permission_error",
+            "PERMISSION_DENIED",
+            "A configured input or output guardrail blocked the request.",
+        ),
+        _spec(
             "key_disabled",
             403,
             False,
@@ -456,6 +465,10 @@ class InvalidJsonError(GatewayError, ValueError):
 
 class ModelNotFoundError(GatewayError, ValueError):
     code = "model_not_found"
+
+
+class GuardrailBlockedError(GatewayError, PermissionError):
+    code = "guardrail_blocked"
 
 
 class InvalidStrategyError(GatewayError, ValueError):

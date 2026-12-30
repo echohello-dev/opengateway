@@ -45,6 +45,7 @@ from opengateway.fidelity import (
     structured_output_error,
     structured_output_requirement,
 )
+from opengateway.guardrails import run_input_guardrails, run_output_guardrails
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
@@ -56,6 +57,7 @@ from opengateway.mojo_bridge.routing import (
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.providers.base import ChatRequest
 from opengateway.traces import TraceContext, provider_name
+from opengateway.usage import response_usage_headers
 
 logger = logging.getLogger("opengateway.mojo_bridge.chat")
 
@@ -123,6 +125,14 @@ def chat_completion_with_headers(
     """
     auth = authenticate_authorization(authorization)
     _validate_request(body)
+    body = run_input_guardrails(
+        body,
+        model=str(body.get("model")),
+        workspace=auth.workspace_id,
+        trace=_trace,
+        key_id=auth.key_id,
+        request_id=(_trace.request_id if _trace is not None else None),
+    )
     policy = parse_fidelity_policy(fidelity_header)
     allow, preference = parse_provider_controls(provider_header, provider_order_header)
     max_attempts = parse_max_attempts_header(max_attempts_header)
@@ -225,6 +235,26 @@ def chat_completion_with_headers(
                 )
                 _trace.submit()
             raise error
+        try:
+            result = run_output_guardrails(
+                result,
+                model=model_name,
+                workspace=auth.workspace_id,
+                trace=_trace,
+                key_id=auth.key_id,
+                request_id=(_trace.request_id if _trace is not None else None),
+            )
+        except Exception as exc:
+            if _trace is not None and not getattr(_trace, "_finished", False):
+                _trace.finish_error(
+                    exc,
+                    route=route,
+                    provider=provider_name(used_module),
+                    primary_provider=provider_name(primary_module),
+                    usage=usage if isinstance(usage, dict) else None,
+                )
+                _trace.submit()
+            raise
 
         if _trace is not None:
             _trace.finish_success(
@@ -239,6 +269,9 @@ def chat_completion_with_headers(
         response_headers = dict(evaluation.headers)
         response_headers.update(negotiation.headers())
         response_headers.update(trust_headers_for_model(body["model"]))
+        response_headers.update(
+            response_usage_headers(route, usage if isinstance(usage, dict) else None)
+        )
         headers = [[name, value] for name, value in response_headers.items()]
         return result, headers
     finally:

@@ -147,6 +147,7 @@ def handle_dashboard_request(
     x_goog_api_key: str | None = None,
     host: str | None = None,
     x_forwarded_proto: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch dashboard/control-plane HTTP requests through the FastAPI app.
 
@@ -163,6 +164,8 @@ def handle_dashboard_request(
         headers["x-og-session"] = x_og_session
     if content_type:
         headers["content-type"] = content_type
+    if content_encoding:
+        headers["content-encoding"] = content_encoding
     if request_id:
         headers["x-request-id"] = request_id
     if accept:

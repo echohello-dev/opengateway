@@ -40,18 +40,20 @@ def _map_error(exc: Exception) -> GatewayError:
 
 
 async def _read_object(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
-    raw = await request.body()
+    from opengateway.request_validation import (
+        json_content_types,
+        parse_json_bytes,
+        read_body_limited,
+    )
+
+    raw = await read_body_limited(request, allowed_content_types=json_content_types())
     if not raw:
         if allow_empty:
             return {}
         raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    from typing import cast
+
+    return cast(dict[str, Any], parse_json_bytes(raw))
 
 
 def _authorize_workspace(
@@ -603,7 +605,17 @@ async def apply_workspace_policy_file(
         _authorize_workspace(service, principal, workspace_id, "policies:write")
     except Exception as exc:
         raise _handle(exc) from exc
-    raw = await request.body()
+    from opengateway.request_validation import json_content_types, read_body_limited
+
+    raw = await read_body_limited(
+        request,
+        allowed_content_types=(
+            *json_content_types(),
+            "application/yaml",
+            "text/yaml",
+            "text/plain",
+        ),
+    )
     if not raw:
         raise InvalidJsonError("empty request body")
     content_type = request.headers.get("content-type", "")

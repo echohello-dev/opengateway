@@ -61,17 +61,22 @@ _EOF = 2
 _QUEUE_MAXSIZE = 64
 
 
-def _parse_json_object(body_text: str | bytes | dict[str, Any]) -> dict[str, Any]:
+def _parse_json_object(
+    body_text: str | bytes | dict[str, Any],
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     from opengateway.mojo_bridge import _parse_json_object as parse_body
 
     if isinstance(body_text, dict):
         return dict(body_text)
+    header_map = headers or {}
+    content_type = header_map.get("content-type")
+    content_encoding = header_map.get("content-encoding")
     if isinstance(body_text, bytes):
-        try:
-            body_text = body_text.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise InvalidRequestError("request body must be valid UTF-8") from exc
-    return parse_body(body_text)
+        return parse_body(body_text, content_type=content_type, content_encoding=content_encoding)
+    from opengateway.request_validation import parse_json_text
+
+    return parse_json_text(body_text)
 
 
 def _build_headers(
@@ -244,7 +249,7 @@ def handle_responses_request(
         auth, request_id=trace_id, headers=trace_headers, authorization=authorization_value
     )
     try:
-        payload = _parse_json_object(body_text)
+        payload = _parse_json_object(body_text, headers=header_map)
         trace.take_request(payload)
         parsed = responses_dialect.parse_responses_request(payload)
         prepared = prepare_dialect_request(
@@ -255,6 +260,7 @@ def handle_responses_request(
             provider_order_header=provider_order_header,
             workspace_id=getattr(auth, "workspace_id", None),
             max_attempts_header=header_map.get("x-og-max-attempts"),
+            trace=trace,
         )
         if parsed.stream:
             translator = responses_dialect.ResponsesStreamTranslator(parsed)
@@ -353,7 +359,7 @@ def handle_messages_request(
     try:
         validate_anthropic_version(header_map)
         beta = parse_anthropic_beta(header_map)
-        payload = _parse_json_object(body_text)
+        payload = _parse_json_object(body_text, headers=header_map)
         trace.take_request(payload)
         parsed = anthropic_dialect.parse_anthropic_request(payload, count_tokens=count_tokens)
         parsed.metadata["anthropic_beta"] = beta
@@ -365,6 +371,7 @@ def handle_messages_request(
             provider_order_header=provider_order_header,
             workspace_id=getattr(auth, "workspace_id", None),
             max_attempts_header=header_map.get("x-og-max-attempts"),
+            trace=trace,
         )
         if count_tokens:
             tokens = count_input_tokens(prepared)
@@ -468,7 +475,7 @@ def handle_gemini_request(
         gemini_dialect.validate_gemini_query(gemini_method, parts.query)
         if method.upper() != "POST":
             raise GatewayError("Method Not Allowed", code="method_not_allowed")
-        payload = _parse_json_object(body_text)
+        payload = _parse_json_object(body_text, headers=header_map)
         trace.take_request(payload)
         parsed = gemini_dialect.parse_gemini_request(payload, model=model, method=gemini_method)
         prepared = prepare_dialect_request(
@@ -479,6 +486,7 @@ def handle_gemini_request(
             provider_order_header=provider_order_header,
             workspace_id=getattr(auth, "workspace_id", None),
             max_attempts_header=header_map.get("x-og-max-attempts"),
+            trace=trace,
         )
         if gemini_method == "countTokens":
             tokens = count_input_tokens(prepared)
@@ -703,6 +711,7 @@ def handle_http_request(
     headers: Mapping[str, str] | None = None,
     max_attempts_header: str | None = None,
     x_goog_upload_file_name: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Route a dialect HTTP request from the Mojo AppShell to the right bridge.
 
@@ -719,6 +728,10 @@ def handle_http_request(
         merged_headers["x-og-max-attempts"] = max_attempts_header
     if x_goog_upload_file_name is not None:
         merged_headers["x-goog-upload-file-name"] = x_goog_upload_file_name
+    if content_type is not None:
+        merged_headers["content-type"] = content_type
+    if content_encoding is not None:
+        merged_headers["content-encoding"] = content_encoding
     headers = merged_headers
     dialect = _error_dialect_for(path, x_goog_api_key=x_goog_api_key, headers=headers)
     common: dict[str, Any] = {
@@ -933,6 +946,7 @@ def handle_http_request_mojo(
     provider_order_header: str | None = None,
     max_attempts_header: str | None = None,
     x_goog_upload_file_name: str | None = None,
+    content_encoding: str | None = None,
 ) -> dict[str, Any]:
     """Positional-argument wrapper for the Mojo AppShell interop.
 
@@ -961,6 +975,7 @@ def handle_http_request_mojo(
         provider_order_header=provider_order_header,
         max_attempts_header=max_attempts_header,
         x_goog_upload_file_name=x_goog_upload_file_name,
+        content_encoding=content_encoding,
     )
 
 

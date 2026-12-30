@@ -437,6 +437,35 @@ class Settings(BaseSettings):
     slack_bot_token: str | None = Field(default=None)
     slack_channel: str | None = Field(default=None)
 
+    # Central outbound destination policy (SSRF guard) used by OIDC, OTLP
+    # export, provider base URLs, alert webhooks and other operator-configured
+    # URLs. Private/loopback/link-local/metadata targets are refused unless
+    # explicitly allowlisted or the local/test override is enabled.
+    outbound_allowed_hosts: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            "OUTBOUND_ALLOWED_HOSTS",
+            "outbound_allowed_hosts",
+        ),
+    )
+    outbound_allow_private_networks: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "OUTBOUND_ALLOW_PRIVATE_NETWORKS",
+            "OG_OUTBOUND_ALLOW_PRIVATE",
+            "outbound_allow_private_networks",
+        ),
+    )
+    # Guardrails: deterministic input/output rules, see docs/guardrails.md.
+    guardrails: list[dict[str, object]] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("GUARDRAILS_JSON", "guardrails"),
+    )
+    guardrail_execution: str = Field(
+        default="sequential",
+        validation_alias=AliasChoices("GUARDRAIL_EXECUTION", "guardrail_execution"),
+    )
+
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
@@ -529,6 +558,40 @@ class Settings(BaseSettings):
     max_json_depth: int = Field(
         default=64,
         validation_alias=AliasChoices("MAX_JSON_DEPTH", "max_json_depth"),
+    )
+    # Compressed request bodies (gzip/deflate/brotli) are decoded with bounded
+    # streaming decompression. Raw and decoded sizes, encoding layers and
+    # expansion ratio are all capped to blunt zip bombs.
+    max_decompressed_body_bytes: int = Field(
+        default=32 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "MAX_DECOMPRESSED_BODY_BYTES",
+            "MAX_JSON_DECOMPRESSED_BYTES",
+            "max_decompressed_body_bytes",
+        ),
+    )
+    max_compression_ratio: float = Field(
+        default=100.0,
+        validation_alias=AliasChoices(
+            "MAX_COMPRESSION_RATIO",
+            "MAX_DECOMPRESS_RATIO",
+            "max_compression_ratio",
+        ),
+    )
+    max_content_encoding_layers: int = Field(
+        default=1,
+        ge=1,
+        le=4,
+        validation_alias=AliasChoices(
+            "MAX_CONTENT_ENCODING_LAYERS",
+            "max_content_encoding_layers",
+        ),
+    )
+    # Allowed media types for JSON request bodies. application/*+json is also
+    # accepted. Other routes (for example Gemini multipart uploads) opt out.
+    json_content_types: list[str] = Field(
+        default_factory=lambda: ["application/json"],
+        validation_alias=AliasChoices("JSON_CONTENT_TYPES", "json_content_types"),
     )
 
     # Trace ingest (ADR-010 / issue #142): write-only token for
@@ -701,6 +764,35 @@ class Settings(BaseSettings):
     def _parse_benchmarks(cls, value: object) -> object:
         """Accept ``BENCHMARKS_JSON`` as a JSON string or an already-parsed list."""
         return _parse_json_array(value, "BENCHMARKS_JSON")
+
+    @field_validator("guardrails", mode="before")
+    @classmethod
+    def _parse_guardrails(cls, value: object) -> object:
+        """Accept ``GUARDRAILS_JSON`` as a JSON string or an already-parsed list."""
+        return _parse_json_array(value, "GUARDRAILS_JSON")
+
+    @field_validator("guardrail_execution", mode="after")
+    @classmethod
+    def _validate_guardrail_execution(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"sequential", "parallel"}:
+            raise ValueError("GUARDRAIL_EXECUTION must be sequential or parallel")
+        return cleaned
+
+    @field_validator("outbound_allowed_hosts", mode="before")
+    @classmethod
+    def _parse_outbound_allowed_hosts(cls, value: object) -> object:
+        return _parse_alert_webhook_allowed_hosts_value(value, "OUTBOUND_ALLOWED_HOSTS")
+
+    @field_validator("outbound_allowed_hosts", mode="after")
+    @classmethod
+    def _normalize_outbound_allowed_hosts(cls, value: list[str]) -> list[str]:
+        return _normalize_host_list(value, "OUTBOUND_ALLOWED_HOSTS")
+
+    @field_validator("json_content_types", mode="before")
+    @classmethod
+    def _parse_json_content_types(cls, value: object) -> object:
+        return _parse_alert_webhook_allowed_hosts_value(value, "JSON_CONTENT_TYPES")
 
     @field_validator("provider_key_pools", mode="before")
     @classmethod
@@ -886,6 +978,38 @@ class Settings(BaseSettings):
         return str(self.redis_url) if self.redis_url else None
 
 
+def _parse_alert_webhook_allowed_hosts_value(value: object, name: str) -> object:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{name} is not valid JSON: {exc}") from exc
+            if not isinstance(parsed, list):
+                raise ValueError(f"{name} must be a list")
+            return parsed
+        return [part.strip() for part in stripped.split(",") if part.strip()]
+    return value
+
+
+def _normalize_host_list(value: list[str], name: str) -> list[str]:
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{name} entries must be non-empty strings")
+        host = item.strip().lower().rstrip(".")
+        if "/" in host or " " in host or "@" in host:
+            raise ValueError(f"{name} entries must be hostnames")
+        if host not in cleaned:
+            cleaned.append(host)
+    return cleaned
+
+
 def _parse_json_array(value: object, name: str) -> object:
     if isinstance(value, str):
         stripped = value.strip()
@@ -928,6 +1052,9 @@ def validate_startup_security(settings: Settings | None = None) -> None:
     resolved = settings or get_settings()
     reason = insecure_root_key_reason(resolved.root_key)
     if reason is None or resolved.allow_insecure_dev_defaults:
+        from opengateway.guardrails import validate_guardrail_settings
+
+        validate_guardrail_settings(resolved)
         return
     raise InsecureConfigurationError(
         f"refusing to start with insecure configuration: {reason}. "

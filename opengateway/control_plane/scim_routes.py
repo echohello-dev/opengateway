@@ -7,7 +7,6 @@ inference keys are never accepted here.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from fastapi import APIRouter, Query, Request, Response
@@ -104,16 +103,18 @@ def _authenticate_scim(request: Request) -> dict[str, Any]:
 
 
 async def _read_scim_object(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+    from opengateway.request_validation import (
+        json_content_types,
+        parse_json_bytes,
+        read_body_limited,
+    )
+
+    raw = await read_body_limited(request, allowed_content_types=json_content_types())
     if not raw:
         raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    from typing import cast
+
+    return cast(dict[str, Any], parse_json_bytes(raw))
 
 
 # ── Discovery resources ─────────────────────────────────────────────────────

@@ -406,7 +406,21 @@ def resolve_otel_destinations(settings: Settings | None = None) -> list[OtelDest
                 service_name=settings.otel_service_name,
             )
         destinations.append(destination)
-    return destinations
+    validated: list[OtelDestination] = []
+    from opengateway.outbound import validate_otlp_endpoint
+
+    for destination in destinations:
+        try:
+            validate_otlp_endpoint(destination.endpoint, settings, allow_unresolved=True)
+        except Exception as exc:
+            logger.warning(
+                "otel_destination_rejected destination=%s error=%s",
+                destination.name,
+                str(exc),
+            )
+            continue
+        validated.append(destination)
+    return validated
 
 
 # Backwards-friendly aliases for callers/tests.
@@ -889,13 +903,25 @@ class OtelExporter:
 
     def _send(self, destination: OtelDestination, body: bytes) -> None:
         try:
-            headers = {"Content-Type": "application/json", **destination.headers}
-            response = httpx.post(
-                destination.endpoint,
-                content=body,
-                headers=headers,
-                timeout=self.timeout,
-            )
+            from opengateway.outbound import validate_otlp_endpoint
+
+            target = validate_otlp_endpoint(destination.endpoint)
+            headers = {
+                "Content-Type": "application/json",
+                "Host": target.host_header,
+                **destination.headers,
+            }
+            extensions: dict[str, Any] = {}
+            if target.pin and target.https:
+                extensions["sni_hostname"] = target.host
+            request_url = target.pinned_url if target.pin else target.url
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.post(
+                    request_url,
+                    content=body,
+                    headers=headers,
+                    extensions=extensions or None,
+                )
             if response.status_code >= 400:
                 self._record_failure()
                 logger.warning(
