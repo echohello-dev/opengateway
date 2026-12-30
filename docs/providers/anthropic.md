@@ -75,5 +75,6 @@ stream overload before the first chunk. Other upstream 4xx responses
 do not trigger fallback. The fallback receives the original model name,
 so configure a destination that accepts it. Failed non-streaming upstream
 calls return 502. Once streaming starts, an [error](https://platform.claude.com/docs/en/api/errors)
-or premature disconnect ends the stream without switching providers.
-Treat a missing finish reason as an incomplete response.
+or premature disconnect sends one error event and `[DONE]` without switching
+providers. See the [upstream failure codes](../configuration.md#upstream-failure-codes).
+A request the adapter cannot translate is also a 502 `upstream_error`.

@@ -129,7 +129,7 @@ Each ID links to provider documentation. Defaults select one service or region, 
 
 Snapshot on 29 December 2026 from [T - TrueFoundry](https://www.truefoundry.com/docs/ai-gateway/supported-providers), [B - Bifrost](https://docs.getbifrost.ai/providers/supported-providers/overview), [V - Vercel AI Gateway](https://vercel.com/ai-gateway/models/providers), [C - Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/), [L - LiteLLM](https://docs.litellm.ai/docs/providers). Only public names were used for discovery. The 230 rows group common spelling and service aliases, including Google AI Studio under Gemini. Some directories also name frameworks, custom endpoints and product variants. A listing indicates discovery only.
 
-Route IDs identify configured integrations. The other labels are gaps, explained in [provider verification](provider-verification.md#outcomes). Custom root, Needs adapter, Not chat completions, Local runtime, No public API and Unverified come from official pages read on 30 December 2026. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Local server is a named adapter configured through [`LOCAL_SERVERS`](local-models.md). Separate work covers the remaining local runtimes and Anthropic. Those last labels are first backlog triage, not a capability assessment.
+Route IDs identify configured integrations. The other labels are gaps, explained in [provider verification](provider-verification.md#outcomes). Custom root, Needs adapter, Not chat completions, Local runtime, No public API and Unverified come from official pages read on 30 December 2026. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Local server is a named adapter configured through [`LOCAL_SERVERS`](local-models.md), and `anthropic` is the [native Messages adapter](providers/anthropic.md). Separate work covers the remaining local runtimes. Those last labels are first backlog triage, not a capability assessment.
 
 | Public name | Catalogues | Route or follow-up |
 |---|---|---|
@@ -140,7 +140,7 @@ Route IDs identify configured integrations. The other labels are gaps, explained
 | Alibaba Cloud | V | `dashscope` |
 | Amazon Nova | L | Native / account |
 | Amazon OpenSearch - Vector Store | L | Retrieval / agents |
-| Anthropic | T B V C L | Separate work |
+| Anthropic | T B V C L | Native adapter `anthropic` |
 | Anyscale | L | Custom root (`hosted_*`) |
 | Apertis AI (Stima API) | L | `apertis` |
 | AssemblyAI | V | Speech |

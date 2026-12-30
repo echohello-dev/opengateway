@@ -48,6 +48,8 @@ class Upstream:
             raise httpx.ConnectError("refused", request=request)
         if mode == "garbage":
             return httpx.Response(200, text="<html>not json</html>")
+        if mode == "unreadable":
+            return httpx.Response(200, text="data: <html>\n\n")
         if mode == "midstream":
             return httpx.Response(200, stream=_Broken())
         if streaming:
@@ -210,3 +212,17 @@ def test_success_is_unchanged(
     assert status == 200, text
     assert "ok" in text and "error" not in text
     assert upstream.hosts == [PRIMARY_HOST]
+
+
+@PATHS
+@STREAMING
+def test_unreadable_anthropic_reply_is_an_invalid_response(
+    stream: bool, send: Any, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+    monkeypatch.setenv("ROUTES_JSON", json.dumps([{"model": "m", "primary": "anthropic"}]))
+    get_settings.cache_clear()
+    upstream.modes = {"api.anthropic.com": "unreadable"}
+    status, text = send(stream)
+    assert status == 502, text
+    assert json.loads(text)["error"]["code"] == "upstream_invalid_response"

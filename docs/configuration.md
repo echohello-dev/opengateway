@@ -96,7 +96,7 @@ A provider failure is 502 `upstream_error` with the message `upstream provider e
 | `upstream_rate_limited` | The provider answered 429. | Yes |
 | `upstream_timeout` | No reply within `DEFAULT_TIMEOUT`. | Yes |
 | `upstream_unavailable` | A 5xx, a refused or dropped connection. | Yes |
-| `upstream_invalid_response` | A non-streaming reply that was not JSON. | Unknown |
+| `upstream_invalid_response` | A reply the gateway could not read. | Unknown |
 | `upstream_error` | Any other provider failure. | Unknown |
 
 A stream that fails after its first frame has already answered 200, so it ends with one error event and then `[DONE]`:

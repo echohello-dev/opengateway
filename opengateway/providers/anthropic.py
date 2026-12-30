@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from opengateway.errors import UpstreamError
 from opengateway.providers.base import BaseProvider, ChatRequest, ChatResponse
 
 Object = dict[str, Any]
@@ -205,7 +206,7 @@ class AnthropicProvider(BaseProvider):
                 finish_reason=_finish(data.get("stop_reason")),
             )
         except (TypeError, KeyError, ValueError, AttributeError) as exc:
-            raise RuntimeError("Invalid Anthropic response") from exc
+            raise UpstreamError("Invalid Anthropic response", "upstream_invalid_response") from exc
 
     async def chat_stream(self, request: ChatRequest) -> AsyncGenerator[str, None]:
         async with self._client.stream(
@@ -216,7 +217,9 @@ class AnthropicProvider(BaseProvider):
                 async for chunk in _chunks(response, request):
                     yield chunk
             except (TypeError, KeyError, ValueError, AttributeError) as exc:
-                raise RuntimeError("Invalid Anthropic stream") from exc
+                raise UpstreamError(
+                    "Invalid Anthropic stream", "upstream_invalid_response"
+                ) from exc
 
 
 async def _events(response: httpx.Response) -> AsyncGenerator[Object, None]:
