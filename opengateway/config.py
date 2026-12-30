@@ -67,6 +67,16 @@ class Settings(BaseSettings):
     # Auth
     root_key: str = Field(default="sk-root-change-me")
     require_auth: bool = Field(default=True)
+    # Local-development escape hatch: allow the known default/weak ROOT_KEY
+    # at startup. Never enable this on a reachable deployment.
+    allow_insecure_dev_defaults: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "OG_ALLOW_INSECURE_DEV_DEFAULTS",
+            "ALLOW_INSECURE_DEV_DEFAULTS",
+            "allow_insecure_dev_defaults",
+        ),
+    )
 
     # Database (unset = root-key-only auth, no persistence)
     database_url: str | None = Field(default=None)
@@ -154,8 +164,23 @@ class Settings(BaseSettings):
     # Provider credential store (ADR-012 / issue #137)
     credential_store_path: str = Field(default="provider-credentials.json")
     credential_kek_file: str | None = Field(default=None)
-    credential_kms_key_id: str | None = Field(default=None)
-    credential_kms_region: str | None = Field(default=None)
+    credential_kms_key_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "CREDENTIAL_KMS_KEY_ID",
+            "CREDENTIAL_KEK_KMS_KEY_ID",
+            "credential_kms_key_id",
+        ),
+    )
+    credential_kms_region: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "CREDENTIAL_KMS_REGION",
+            "CREDENTIAL_KEK_REGION",
+            "AWS_REGION",
+            "credential_kms_region",
+        ),
+    )
     provider_key_pools_file: str | None = Field(default=None)
     provider_key_pools: list[KeyPool] = Field(
         default_factory=list,
@@ -372,10 +397,29 @@ class Settings(BaseSettings):
         default=True,
         validation_alias=AliasChoices("SMTP_USE_TLS", "SMTP_TLS", "smtp_use_tls"),
     )
+    smtp_ssl: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("SMTP_SSL", "SMTP_IMPLICIT_TLS", "smtp_ssl"),
+    )
     smtp_from: str = Field(default="opengateway@localhost")
     alert_email_to: str | None = Field(default=None)
     # Slack incoming webhook and optional Slack app token.
     slack_webhook_url: str | None = Field(default=None)
+    # Outbound alert webhook destination policy. Slack webhooks must target
+    # hooks.slack.com or a host explicitly listed here; private, loopback,
+    # link-local and metadata targets are refused by default.
+    alert_webhook_allowed_hosts: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("ALERT_WEBHOOK_ALLOWED_HOSTS", "alert_webhook_allowed_hosts"),
+    )
+    alert_allow_private_webhooks: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "ALERT_ALLOW_PRIVATE_WEBHOOKS",
+            "OG_ALERT_ALLOW_PRIVATE_WEBHOOKS",
+            "alert_allow_private_webhooks",
+        ),
+    )
     slack_bot_token: str | None = Field(default=None)
     slack_channel: str | None = Field(default=None)
 
@@ -422,6 +466,13 @@ class Settings(BaseSettings):
         default="auto",
         validation_alias=AliasChoices("RESPONSE_STORE", "response_store"),
     )
+    response_store_purge_interval_seconds: float = Field(
+        default=60.0,
+        validation_alias=AliasChoices(
+            "RESPONSE_STORE_PURGE_INTERVAL_SECONDS",
+            "response_store_purge_interval_seconds",
+        ),
+    )
 
     # Gemini Files API limits (issue #130), scoped per authenticating key.
     gemini_files_max_file_bytes: int = Field(
@@ -452,6 +503,20 @@ class Settings(BaseSettings):
         ),
     )
 
+    # Request body parsing limits (JSON endpoints).
+    max_json_body_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "MAX_JSON_BODY_BYTES",
+            "MAX_REQUEST_BODY_BYTES",
+            "max_json_body_bytes",
+        ),
+    )
+    max_json_depth: int = Field(
+        default=64,
+        validation_alias=AliasChoices("MAX_JSON_DEPTH", "max_json_depth"),
+    )
+
     # Trace ingest (ADR-010 / issue #142): write-only token for
     # POST /observability/v1/traces. It is never accepted on read routes.
     trace_ingest_token: str | None = Field(
@@ -463,6 +528,14 @@ class Settings(BaseSettings):
             "TRACE_INGEST_API_KEY",
             "OG_INGEST_TOKEN",
             "trace_ingest_token",
+        ),
+    )
+    trace_ingest_workspace_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "TRACE_INGEST_WORKSPACE_ID",
+            "OTEL_INGEST_WORKSPACE_ID",
+            "trace_ingest_workspace_id",
         ),
     )
 
@@ -670,6 +743,42 @@ class Settings(BaseSettings):
     ) -> list[WorkloadIdentityPrincipal]:
         return validate_workload_identities(value)
 
+    @field_validator("alert_webhook_allowed_hosts", mode="before")
+    @classmethod
+    def _parse_alert_webhook_allowed_hosts(cls, value: object) -> object:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"ALERT_WEBHOOK_ALLOWED_HOSTS is not valid JSON: {exc}"
+                    ) from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("ALERT_WEBHOOK_ALLOWED_HOSTS must be a list")
+                return parsed
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        return value
+
+    @field_validator("alert_webhook_allowed_hosts", mode="after")
+    @classmethod
+    def _normalize_alert_webhook_allowed_hosts(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("ALERT_WEBHOOK_ALLOWED_HOSTS entries must be non-empty strings")
+            host = item.strip().lower().rstrip(".")
+            if "/" in host or " " in host or "@" in host:
+                raise ValueError("ALERT_WEBHOOK_ALLOWED_HOSTS entries must be hostnames")
+            if host not in cleaned:
+                cleaned.append(host)
+        return cleaned
+
     @field_validator("sso_preset", mode="after")
     @classmethod
     def _validate_sso_preset(cls, value: str) -> str:
@@ -776,6 +885,41 @@ def _parse_json_array(value: object, name: str) -> object:
             raise ValueError(f"{name} must be a JSON array of route objects")
         return parsed
     return value
+
+
+INSECURE_DEFAULT_ROOT_KEYS = frozenset({"sk-root-change-me"})
+MIN_ROOT_KEY_LENGTH = 12
+
+
+class InsecureConfigurationError(RuntimeError):
+    """The gateway refused to start with an unsafe security configuration."""
+
+
+def insecure_root_key_reason(root_key: str) -> str | None:
+    """Return why ``root_key`` is unsafe, or ``None`` when it is acceptable."""
+    value = str(root_key or "")
+    if not value.strip():
+        return "ROOT_KEY is not set"
+    if value in INSECURE_DEFAULT_ROOT_KEYS:
+        return "ROOT_KEY is set to the publicly known default sk-root-change-me"
+    if len(value) < MIN_ROOT_KEY_LENGTH:
+        return f"ROOT_KEY must be at least {MIN_ROOT_KEY_LENGTH} characters"
+    if len(set(value)) < 4:
+        return "ROOT_KEY does not have enough character variety"
+    return None
+
+
+def validate_startup_security(settings: Settings | None = None) -> None:
+    """Fail closed when the gateway would start with an insecure root key."""
+    resolved = settings or get_settings()
+    reason = insecure_root_key_reason(resolved.root_key)
+    if reason is None or resolved.allow_insecure_dev_defaults:
+        return
+    raise InsecureConfigurationError(
+        f"refusing to start with insecure configuration: {reason}. "
+        "Set a strong ROOT_KEY, or set OG_ALLOW_INSECURE_DEV_DEFAULTS=1 for local "
+        "development only."
+    )
 
 
 @lru_cache

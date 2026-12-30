@@ -12,13 +12,48 @@ import json
 import os
 import tempfile
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:  # POSIX advisory locks; Windows falls back to the process lock.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
+
 
 class CredentialStoreError(Exception):
     """The encrypted credential store file is unreadable or corrupt."""
+
+
+_process_locks_guard = threading.Lock()
+_process_locks: dict[str, threading.Lock] = {}
+
+
+def _process_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _process_locks_guard:
+        return _process_locks.setdefault(key, threading.Lock())
+
+
+@contextlib.contextmanager
+def _locked_store_file(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+    """Serialise store access across threads and processes via an advisory lock."""
+    lock = _process_lock_for(path)
+    with lock:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = path.with_name(f".{path.name}.lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a+", encoding="utf-8") as handle:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,12 +129,16 @@ class EncryptedFileCredentialStore:
         records = payload.get("credentials", {})
         if not isinstance(records, dict):
             raise CredentialStoreError("credential store credentials must be an object")
-        return {
-            str(name): StoredCredentialRecord.from_dict(record) for name, record in records.items()
-        }
+        result: dict[str, StoredCredentialRecord] = {}
+        for name, record in records.items():
+            parsed = StoredCredentialRecord.from_dict(record)
+            if parsed.name != str(name):
+                raise CredentialStoreError("credential store record name does not match its key")
+            result[str(name)] = parsed
+        return result
 
     def _write_all(self, records: dict[str, StoredCredentialRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         payload = {
             "version": 1,
             "credentials": {name: records[name].to_dict() for name in sorted(records)},
@@ -122,21 +161,21 @@ class EncryptedFileCredentialStore:
             raise
 
     def list_records(self) -> list[StoredCredentialRecord]:
-        with self._lock:
+        with self._lock, _locked_store_file(self.path, exclusive=False):
             return sorted(self._read_all().values(), key=lambda record: record.name)
 
     def get_record(self, name: str) -> StoredCredentialRecord | None:
-        with self._lock:
+        with self._lock, _locked_store_file(self.path, exclusive=False):
             return self._read_all().get(name)
 
     def put_record(self, record: StoredCredentialRecord) -> None:
-        with self._lock:
+        with self._lock, _locked_store_file(self.path, exclusive=True):
             records = self._read_all()
             records[record.name] = record
             self._write_all(records)
 
     def delete_record(self, name: str) -> bool:
-        with self._lock:
+        with self._lock, _locked_store_file(self.path, exclusive=True):
             records = self._read_all()
             if name not in records:
                 return False

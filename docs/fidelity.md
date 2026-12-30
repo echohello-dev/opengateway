@@ -151,6 +151,14 @@ The report never includes message content or prompt text.
 
 ## Structured-output enforcement
 
+Client-supplied `json_schema` definitions are bounded before dispatch:
+maximum depth 32, maximum 1000 schema nodes, and regex `pattern` values are
+limited to 256 characters with nested/alternating quantified groups
+rejected to avoid catastrophic backtracking. Invalid/unsafe schemas return
+`400 invalid_request`. Capability negotiation intersects the primary and
+fallback targets, so a failover request is not forwarded with features the
+fallback cannot honour.
+
 When `response_format` requests `json_object` or `json_schema` and the
 route supports structured output, the gateway validates the model output:
 

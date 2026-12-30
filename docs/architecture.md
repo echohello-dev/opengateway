@@ -216,6 +216,13 @@ pinned env (`bash .pixi/envs/mojo/lib/mojo/json/cpu/simdjson_ffi/build.sh`,
 or pass `-include iterator` to `clang++`/`g++` in that script) or reuse
 the prebuilt env. Do not use `mojo test`; Mojo b2 rejects it.
 
+The reactor runs worker threads while `serve()` has released the main
+thread's CPython GIL. `GatewayRoutes`, `PythonQueueSource` and the
+`/metrics` token-counter bridge call therefore bracket every PythonObject
+operation with `PyGILState_Ensure` / `PyGILState_Release` (resolved from
+the loaded libpython via `OwnedDLHandle`). Keep that discipline for any
+new Mojo handler that touches Python.
+
 ## Adding a provider
 
 To add a new provider (Anthropic, Bedrock, Mistral, etc.):

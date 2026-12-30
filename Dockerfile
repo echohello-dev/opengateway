@@ -70,7 +70,7 @@ WORKDIR /app
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir --only-binary=:all: \
     fastapi "uvicorn[standard]" pydantic pydantic-settings \
-    "httpx[http2]" structlog redis asyncpg prometheus-client python-dotenv
+    "httpx[http2]" structlog redis asyncpg prometheus-client python-dotenv boto3
 
 COPY --from=builder /src/opengateway /app/opengateway
 COPY --from=builder /src/opengateway-mojo /usr/local/bin/opengateway-mojo

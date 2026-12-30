@@ -44,8 +44,7 @@ gateway Secret, or in the backup directory unencrypted.
   `credentialKek.file.existingClaim` to reuse a pre-provisioned claim.
 - Mounted read-only at `credentialKek.mountPath` (default
   `/etc/opengateway/kek`); the chart sets
-  `CREDENTIAL_KEK_FILE=/etc/opengateway/kek/credential-kek` and
-  `CREDENTIAL_KEK_MODE=file`.
+  `CREDENTIAL_KEK_FILE=/etc/opengateway/kek/credential-kek`.
 - Provision the file before relying on it (or restore from backup):
 
 ```bash
@@ -78,9 +77,8 @@ credentialKek:
       eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/opengateway-kek
 ```
 
-The chart sets `CREDENTIAL_KEK_MODE=kms`,
-`CREDENTIAL_KEK_KMS_KEY_ID`, `AWS_REGION` and optional
-`AWS_ENDPOINT_URL_KMS`. KMS key material never leaves AWS. Grant the
+The chart sets `CREDENTIAL_KMS_KEY_ID`, `CREDENTIAL_KMS_REGION`,
+`AWS_REGION` and optional `AWS_ENDPOINT_URL_KMS`. KMS key material never leaves AWS. Grant the
 workload identity/IRSA role `kms:Decrypt`/`kms:GenerateDataKey` (and
 `kms:DescribeKey`) on the key. On EKS use IRSA annotations via
 `serviceAccount.annotations` or `credentialKek.kms.serviceAccountAnnotations`,

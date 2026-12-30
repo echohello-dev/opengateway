@@ -6,7 +6,9 @@ services:
       - "8080:8080"
     environment:
       # Provider keys + auth — read by opengateway.mojo_bridge.
-      - ROOT_KEY=${ROOT_KEY:-sk-root-change-me}
+      # Required: generate a strong secret, e.g. openssl rand -hex 32.
+      # The gateway refuses to start with the public default key.
+      - ROOT_KEY=${ROOT_KEY:?set ROOT_KEY to a strong non-default secret}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}

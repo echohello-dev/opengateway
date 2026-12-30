@@ -3,28 +3,30 @@
 Uses Postgres when ``DATABASE_URL`` is configured (or
 ``CONTROL_PLANE_STORE=postgres``) and an embedded SQLite file otherwise.
 State is a versioned JSON document so the same model is shared by both
-backends and schema creation/migration stays idempotent. Mutations are
-serialised by a process lock in the service layer; for multi-replica
-deployments the state read-modify-write is optimistic-free but acceptable
-for the control-plane write rate (shared transactional tables are tracked
-as a follow-up in ADR-009).
+backends and schema creation/migration stays idempotent. Mutations run
+inside a store transaction (``BEGIN IMMEDIATE`` for SQLite, ``SELECT ...
+FOR UPDATE`` for Postgres) so concurrent replicas serialise read-modify-
+write updates and cannot lose revocations, pauses or role changes.
 """
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
+from opengateway.async_utils import run_sync
 from opengateway.config import Settings, get_settings
 from opengateway.control_plane.errors import ControlPlaneStoreError
 
 DEFAULT_CONTROL_PLANE_DB_PATH = ".opengateway/control-plane.sqlite3"
 STATE_VERSION = 1
+T = TypeVar("T")
 
 _SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS control_plane_state (
@@ -49,6 +51,8 @@ class ControlPlaneStore(Protocol):
     def load(self) -> dict[str, Any] | None: ...
 
     def save(self, state: dict[str, Any]) -> None: ...
+
+    def update(self, mutate: Callable[[dict[str, Any]], T]) -> T: ...
 
     def close(self) -> None: ...
 
@@ -136,8 +140,9 @@ class SQLiteControlPlaneStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
-        if str(path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
+        prepare_private_sqlite_path(str(path))
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -203,6 +208,50 @@ class SQLiteControlPlaneStore:
             except sqlite3.Error as exc:  # pragma: no cover
                 raise ControlPlaneStoreError(f"control-plane store write failed: {exc}") from exc
 
+    def update(self, mutate: Callable[[dict[str, Any]], T]) -> T:
+        """Apply ``mutate`` to the latest state inside one SQLite transaction."""
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT payload FROM control_plane_state WHERE id = 1"
+                    ).fetchone()
+                    if row is None:
+                        state = normalise_state(None)
+                    else:
+                        try:
+                            state = normalise_state(json.loads(row["payload"]))
+                        except json.JSONDecodeError as exc:
+                            raise ControlPlaneStoreError(
+                                "control-plane state is not valid JSON"
+                            ) from exc
+                    result = mutate(state)
+                    payload = json.dumps(state, sort_keys=True, separators=(",", ":"))
+                    conn.execute(
+                        """
+                        INSERT INTO control_plane_state (id, payload, updated_at)
+                        VALUES (1, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            payload = excluded.payload,
+                            updated_at = excluded.updated_at
+                        """,
+                        (payload, time.time()),
+                    )
+                    conn.execute("COMMIT")
+                    return result
+                except Exception:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+            except ControlPlaneStoreError:
+                raise
+            except sqlite3.Error as exc:  # pragma: no cover - corrupt db
+                raise ControlPlaneStoreError(f"control-plane store write failed: {exc}") from exc
+
     def close(self) -> None:
         return None
 
@@ -214,16 +263,22 @@ class PostgresControlPlaneStore:
 
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
+        self._schema_ready = False
+
+    async def _ensure_schema_pg(self, conn: Any) -> None:
+        if not self._schema_ready:
+            await conn.execute(_PG_SCHEMA)
+            self._schema_ready = True
 
     def load(self) -> dict[str, Any] | None:
-        return asyncio.run(self._load())
+        return run_sync(self._load())
 
     async def _load(self) -> dict[str, Any] | None:
         import asyncpg
 
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema_pg(conn)
             row = await conn.fetchrow("SELECT payload FROM control_plane_state WHERE id = 1")
         finally:
             await conn.close()
@@ -235,7 +290,7 @@ class PostgresControlPlaneStore:
         return normalise_state(payload)
 
     def save(self, state: dict[str, Any]) -> None:
-        asyncio.run(self._save(state))
+        run_sync(self._save(state))
 
     async def _save(self, state: dict[str, Any]) -> None:
         import asyncpg
@@ -243,7 +298,7 @@ class PostgresControlPlaneStore:
         payload = json.dumps(state, sort_keys=True, separators=(",", ":"))
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema_pg(conn)
             await conn.execute(
                 """
                 INSERT INTO control_plane_state (id, payload, updated_at)
@@ -254,6 +309,47 @@ class PostgresControlPlaneStore:
                 """,
                 payload,
             )
+        finally:
+            await conn.close()
+
+    def update(self, mutate: Callable[[dict[str, Any]], T]) -> T:
+        return run_sync(self._update(mutate))
+
+    async def _update(self, mutate: Callable[[dict[str, Any]], T]) -> T:
+        import asyncpg
+
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            await self._ensure_schema_pg(conn)
+            async with conn.transaction():
+                default_payload = json.dumps(
+                    normalise_state(None), sort_keys=True, separators=(",", ":")
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO control_plane_state (id, payload, updated_at)
+                    VALUES (1, $1::jsonb, now())
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    default_payload,
+                )
+                row = await conn.fetchrow(
+                    "SELECT payload FROM control_plane_state WHERE id = 1 FOR UPDATE"
+                )
+                payload = row["payload"] if row is not None else normalise_state(None)
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                state = normalise_state(payload)
+                result = mutate(state)
+                await conn.execute(
+                    """
+                    UPDATE control_plane_state
+                    SET payload = $1::jsonb, updated_at = now()
+                    WHERE id = 1
+                    """,
+                    json.dumps(state, sort_keys=True, separators=(",", ":")),
+                )
+                return result
         finally:
             await conn.close()
 

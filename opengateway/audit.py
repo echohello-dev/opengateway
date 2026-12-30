@@ -12,7 +12,6 @@ Audit write/read failures are logged and never fail a request.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import logging
@@ -23,9 +22,9 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Protocol
 
+from opengateway.async_utils import run_sync
 from opengateway.config import Settings, get_settings
 
 logger = logging.getLogger("opengateway.audit")
@@ -111,6 +110,7 @@ class AuditStore(Protocol):
         actor: str | None = None,
         action: str | None = None,
         target: str | None = None,
+        workspace_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def sweep(self, now: float | None = None) -> int: ...
@@ -215,8 +215,9 @@ class SQLiteAuditStore:
     def __init__(self, path: str, retention: AuditRetentionPolicy | None = None) -> None:
         self.path = path
         self.retention = retention or AuditRetentionPolicy()
-        if path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
+        prepare_private_sqlite_path(path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(
             path,
@@ -264,8 +265,11 @@ class SQLiteAuditStore:
         actor: str | None = None,
         action: str | None = None,
         target: str | None = None,
+        workspace_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 1000))
+        if workspace_ids is not None and not workspace_ids:
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (
@@ -276,6 +280,10 @@ class SQLiteAuditStore:
             if value is not None:
                 clauses.append(f"{column} = ?")
                 params.append(value)
+        if workspace_ids is not None:
+            placeholders = ", ".join("?" for _ in workspace_ids)
+            clauses.append(f"workspace_id IN ({placeholders})")
+            params.extend(sorted(workspace_ids))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"SELECT * FROM audit_log {where} ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(limit)
@@ -344,9 +352,15 @@ class PostgresAuditStore:
     def __init__(self, database_url: str, retention: AuditRetentionPolicy | None = None) -> None:
         self._database_url = database_url
         self.retention = retention or AuditRetentionPolicy()
+        self._schema_ready = False
+
+    async def _ensure_schema(self, conn: Any) -> None:
+        if not self._schema_ready:
+            await conn.execute(_PG_SCHEMA)
+            self._schema_ready = True
 
     def insert(self, event: Mapping[str, Any]) -> None:
-        asyncio.run(self._insert(event))
+        run_sync(self._insert(event))
 
     async def _insert(self, event: Mapping[str, Any]) -> None:
         import asyncpg
@@ -356,7 +370,7 @@ class PostgresAuditStore:
         )
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             await conn.execute(
                 """
                 INSERT INTO audit_log
@@ -384,9 +398,16 @@ class PostgresAuditStore:
         actor: str | None = None,
         action: str | None = None,
         target: str | None = None,
+        workspace_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        return asyncio.run(
-            self._list_events(limit=limit, actor=actor, action=action, target=target)
+        return run_sync(
+            self._list_events(
+                limit=limit,
+                actor=actor,
+                action=action,
+                target=target,
+                workspace_ids=workspace_ids,
+            )
         )
 
     async def _list_events(
@@ -396,10 +417,13 @@ class PostgresAuditStore:
         actor: str | None = None,
         action: str | None = None,
         target: str | None = None,
+        workspace_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         import asyncpg
 
         limit = max(1, min(int(limit), 1000))
+        if workspace_ids is not None and not workspace_ids:
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (
@@ -410,6 +434,13 @@ class PostgresAuditStore:
             if value is not None:
                 params.append(value)
                 clauses.append(f"{column} = ${len(params)}")
+        if workspace_ids is not None:
+            start = len(params) + 1
+            params.extend(sorted(workspace_ids))
+            placeholders = ", ".join(
+                f"${index}" for index in range(start, start + len(workspace_ids))
+            )
+            clauses.append(f"workspace_id IN ({placeholders})")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         query = (
@@ -418,7 +449,7 @@ class PostgresAuditStore:
         )
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             rows = await conn.fetch(query, *params)
         finally:
             await conn.close()
@@ -445,7 +476,7 @@ class PostgresAuditStore:
         return events
 
     def sweep(self, now: float | None = None) -> int:
-        return asyncio.run(self._sweep(now))
+        return run_sync(self._sweep(now))
 
     async def _sweep(self, now: float | None = None) -> int:
         import asyncpg
@@ -455,7 +486,7 @@ class PostgresAuditStore:
         policy = self.retention
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             if policy.max_age_days > 0:
                 status = await conn.execute(
                     "DELETE FROM audit_log WHERE created_at < $1",
@@ -624,11 +655,18 @@ def list_audit_events(
     actor: str | None = None,
     action: str | None = None,
     target: str | None = None,
+    workspace_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     settings = get_settings()
     try:
         store = get_audit_store(settings)
-        events = store.list_events(limit=limit, actor=actor, action=action, target=target)
+        events = store.list_events(
+            limit=limit,
+            actor=actor,
+            action=action,
+            target=target,
+            workspace_ids=workspace_ids,
+        )
     except Exception as exc:
         _mark_degraded(exc)
         logger.warning("audit_store_read_failed error_type=%s", type(exc).__name__)

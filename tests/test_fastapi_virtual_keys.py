@@ -21,7 +21,7 @@ from opengateway.config import get_settings
 from opengateway.main import app
 from opengateway.mojo_bridge.auth import _hash_key
 
-ROOT_KEY = "sk-root-change-me"
+ROOT_KEY = "sk-root-test-secure-key-1234"
 TENANT_KEY = "sk-og-tenant"
 ROOT = {"Authorization": f"Bearer {ROOT_KEY}"}
 TENANT = {"Authorization": f"Bearer {TENANT_KEY}"}

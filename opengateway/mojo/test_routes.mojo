@@ -13,6 +13,7 @@ from opengateway.mojo.routes import (
     ROUTE_METRICS,
     ROUTE_NOT_FOUND,
     classify_path,
+    is_safe_request_id,
     metrics_enabled,
 )
 
@@ -73,6 +74,15 @@ def test_unknown_path_falls_back() raises:
     assert_equal(classify_path("/admin/v2/me"), ROUTE_NOT_FOUND)
 
 
+def test_request_id_validation() raises:
+    assert_true(is_safe_request_id("abc-123"))
+    assert_true(is_safe_request_id("req_1.2:3+4/5=6"))
+    assert_equal(is_safe_request_id(""), False)
+    assert_equal(is_safe_request_id("bad id"), False)
+    assert_equal(is_safe_request_id("x" * 129), False)
+    assert_equal(is_safe_request_id("snowman-\u2603"), False)
+
+
 def test_metrics_enabled_parsing() raises:
     assert_true(metrics_enabled(""))
     assert_true(metrics_enabled("true"))
@@ -88,5 +98,6 @@ def main() raises:
     test_dialect_paths()
     test_management_paths_go_to_fastapi_bridge()
     test_unknown_path_falls_back()
+    test_request_id_validation()
     test_metrics_enabled_parsing()
-    print("opengateway.mojo.routes: all 6 test groups passed")
+    print("opengateway.mojo.routes: all 7 test groups passed")

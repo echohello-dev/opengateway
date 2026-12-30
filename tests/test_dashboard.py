@@ -313,7 +313,7 @@ def test_invite_acceptance_creates_account_and_session_with_workspace_scope(
     traces = client.get("/observability/traces", headers=invitee).json()["traces"]
     assert [item["request_id"] for item in traces] == ["trace-a"]
     assert client.get("/observability/traces/trace-a", headers=invitee).status_code == 200
-    assert client.get("/observability/traces/trace-b", headers=invitee).status_code == 403
+    assert client.get("/observability/traces/trace-b", headers=invitee).status_code == 404
     models = client.get(f"/admin/v1/models?workspace_id={ws_a['id']}", headers=invitee)
     assert models.status_code == 200
     assert (
@@ -534,7 +534,7 @@ def test_sensitive_actions_require_session_and_secrets_are_redacted(client: Test
         json={
             "name": "ops-slack",
             "kind": "slack",
-            "config": {"webhook_url": "https://hooks.example.test/secret-webhook"},
+            "config": {"webhook_url": "https://hooks.slack.com/services/secret-webhook"},
             "recipient_role": "admin",
         },
         headers=owner,

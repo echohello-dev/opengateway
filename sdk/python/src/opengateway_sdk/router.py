@@ -147,6 +147,7 @@ class CoreRouter:
         hooks: Hooks | None = None,
         sleep: Callable[[float], None] | None = None,
         rand: Callable[[], float] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.routes = list(routes)
         self.retry_policy = retry_policy or RetryPolicy()
@@ -155,6 +156,7 @@ class CoreRouter:
         self.hooks = hooks
         self._sleep = sleep or time.sleep
         self._rand = rand
+        self._clock = clock or time.monotonic
 
     def _emit(self, kind: str, route: Route, dialect: str, attempt: int, **fields: Any) -> None:
         event: dict[str, Any] = {
@@ -203,6 +205,8 @@ class CoreRouter:
         requested_dialect = dialect or "openai"
         attempts: list[AttemptFailure] = []
         required = required_capabilities(base_request, stream=False)
+        deadline = self._clock() + self.retry_policy.max_elapsed_s
+        deadline_exceeded = False
 
         for route in self.routes:
             route_dialect = route.dialect or requested_dialect
@@ -284,6 +288,14 @@ class CoreRouter:
                         retry_after_s=error.retry_after_seconds,
                         rand=self._rand() if self._rand else None,
                     )
+                    remaining = deadline - self._clock()
+                    if delay > remaining:
+                        # The requested wait (for example a long Retry-After
+                        # maintenance window) would exceed the caller's retry
+                        # budget. Stop without sleeping and return this
+                        # retryable error with its timing metadata intact.
+                        deadline_exceeded = True
+                        break
                     self._emit(
                         "retry_scheduled",
                         route,
@@ -314,6 +326,8 @@ class CoreRouter:
                     if self.hooks.after_response is not None:
                         self.hooks.after_response(context, completion)
                 return completion
+            if deadline_exceeded:
+                break
 
         self._emit_request_failed(attempts, requested_dialect, stream=False)
         raise AllRoutesFailedError(attempts)
@@ -539,6 +553,7 @@ class Router:
         http_client: Any = None,
         sleep: Callable[[float], None] | None = None,
         rand: Callable[[], float] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if mode not in {"gateway", "direct"}:
             raise ValueError("mode must be 'gateway' or 'direct'")
@@ -663,6 +678,7 @@ class Router:
             hooks=hooks,
             sleep=sleep,
             rand=rand,
+            clock=clock,
         )
 
     @staticmethod

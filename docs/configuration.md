@@ -6,7 +6,7 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 
 | Variable | Default | Description |
 |---|---|---|
-| `ROOT_KEY` | `sk-root-change-me` | Admin key with full access. **Replace before deploying.** |
+| `ROOT_KEY` | _(required)_ | Admin key with full access. Startup fails if unset, set to the historical `sk-root-change-me` default, shorter than 12 characters, or trivially repetitive. Generate with `openssl rand -hex 32`. |
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
 | `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
@@ -28,11 +28,12 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `DEBUG` | `false` | Reload on file changes. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
+| `OG_ALLOW_INSECURE_DEV_DEFAULTS` | `false` | Local-development escape hatch that permits the default/weak `ROOT_KEY` at startup. Never enable on a reachable deployment. |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 | `CREDENTIAL_STORE_PATH` | `provider-credentials.json` | Encrypted provider credential store file. |
 | `CREDENTIAL_KEK_FILE` | _(unset)_ | File KEK path for credential encryption. Mutually exclusive with KMS. |
-| `CREDENTIAL_KMS_KEY_ID` | _(unset)_ | Optional AWS KMS key id/ARN for credential encryption (requires `boto3`). |
-| `CREDENTIAL_KMS_REGION` | _(unset)_ | AWS region for the KMS client. |
+| `CREDENTIAL_KMS_KEY_ID` | _(unset)_ | Optional AWS KMS key id/ARN for credential encryption (requires `boto3`, shipped in the runtime image). |
+| `CREDENTIAL_KMS_REGION` | _(unset)_ | AWS region for the KMS client (falls back to `AWS_REGION`). |
 | `PROVIDER_KEY_POOLS_FILE` | _(unset)_ | YAML/JSON provider key-pool config file. |
 | `PROVIDER_KEY_POOLS_JSON` | _(unset)_ | Inline JSON provider key-pool config. |
 | `WORKLOAD_IDENTITIES_JSON` | _(unset)_ | JSON array of workload identity principals. |
@@ -79,18 +80,25 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `SMTP_HOST` | _(unset)_ | SMTP host for alert email delivery. |
 | `SMTP_PORT` | `587` | SMTP port. |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | _(unset)_ | Optional SMTP auth (password never returned). |
-| `SMTP_USE_TLS` | `true` | STARTTLS when supported. |
+| `SMTP_USE_TLS` | `true` | Require a successful STARTTLS upgrade before login or send; a TLS failure aborts delivery (no plaintext downgrade). |
+| `SMTP_SSL` | `false` | Use implicit TLS (`SMTP_SSL`) instead of STARTTLS (for example port 465). |
 | `SMTP_FROM` | `opengateway@localhost` | Alert email sender. |
 | `ALERT_EMAIL_TO` | _(unset)_ | Comma-separated default alert email recipients. |
 | `SLACK_WEBHOOK_URL` | _(unset)_ | Default Slack incoming webhook (never returned by API). |
 | `SLACK_BOT_TOKEN` / `SLACK_CHANNEL` | _(unset)_ | Optional Slack app token and channel. |
+| `ALERT_WEBHOOK_ALLOWED_HOSTS` | _(empty)_ | Extra hostnames allowed for alert webhook delivery in addition to `hooks.slack.com`. HTTPS only. |
+| `ALERT_ALLOW_PRIVATE_WEBHOOKS` | `false` | Explicit local/test override permitting private/loopback webhook targets such as Mailpit/HTTP stubs. Never enable on a reachable deployment. |
 | `RESPONSE_STORE_TTL_SECONDS` | `86400` | TTL for OpenAI Responses state used by `previous_response_id`. |
 | `RESPONSE_STORE_PATH` | `.opengateway/responses.sqlite3` | Embedded SQLite response store when Redis/Postgres are unset. |
 | `RESPONSE_STORE` | `auto` | Responses store backend override: `auto`, `redis`, `postgres` or `sqlite`. |
+| `RESPONSE_STORE_PURGE_INTERVAL_SECONDS` | `60` | Minimum interval between expired-response purges (also purged on save and by the FastAPI lifespan task). |
 | `GEMINI_FILES_MAX_FILE_BYTES` | `20971520` | Gemini Files per-file upload limit in bytes. |
 | `GEMINI_FILES_MAX_BYTES` | `104857600` | Gemini Files total stored bytes per key. |
 | `GEMINI_FILES_MAX_COUNT` | `100` | Gemini Files maximum stored files per key. |
 | `TRACE_INGEST_TOKEN` | _(unset)_ | Write-only token for `POST /observability/v1/traces`; rejected on read routes. Aliases: `OBSERVABILITY_INGEST_TOKEN`, `OTEL_INGEST_TOKEN`. |
+| `TRACE_INGEST_WORKSPACE_ID` | _(unset)_ | Pin all OTLP-ingested spans to this workspace; client `gateway.workspace` attributes are ignored. |
+| `MAX_JSON_BODY_BYTES` | `10485760` | Maximum JSON request body size in bytes (10 MiB) for FastAPI, dashboard and OTLP ingest endpoints. Alias: `MAX_REQUEST_BODY_BYTES`. |
+| `MAX_JSON_DEPTH` | `64` | Maximum JSON nesting depth for request bodies. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP/HTTP collector base URL; `/v1/traces` appended unless present. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(unset)_ | Explicit OTLP/HTTP traces URL; wins over the base endpoint. |
 | `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | _(unset)_ | URL-encoded `key=value` headers for the collector. |
@@ -246,7 +254,7 @@ Metadata traces are recorded by default for authenticated chat requests. Prompt,
 
 ## Request id
 
-Both servers set the same id in `X-Request-Id`, `Request-Id` and `X-OG-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. An inbound `X-Request-Id` is echoed unchanged. When the header is missing or empty, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a response header only. It is not added to the OpenAI error envelope.
+Both servers set the same id in `X-Request-Id`, `Request-Id` and `X-OG-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. A valid inbound `X-Request-Id` (1–128 characters from `A-Z a-z 0-9 . _ : + / = -`) is echoed; invalid or overlong values are replaced with a generated id. When the header is missing, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a correlation header only; it is not added to the OpenAI error envelope and is not used as the trace storage primary key (traces use a server-generated key, so clients cannot overwrite another request's trace).
 
 ## Prometheus metrics (FastAPI)
 
@@ -264,7 +272,7 @@ The scrape is process-local and uses a private registry, so it does not include 
 
 `opengateway_http_errors_total` counts responses whose status is 500 or higher, including a handler that raises before a response starts.
 
-`opengateway_tokens_total` counts `usage.total_tokens` from a successful FastAPI chat completion, labelled by the request `model`. A missing or zero total adds nothing. A stream the client closes before it finishes adds nothing. Failed requests add nothing. `ENABLE_METRICS=false` leaves the counter at zero.
+`opengateway_tokens_total` counts `usage.total_tokens` from a successful FastAPI chat completion, labelled by the request `model` when that model is configured in `ROUTES_JSON`/`MODELS_JSON` (unknown names collapse to `other` to bound label cardinality). A missing or zero total adds nothing. A stream the client closes before it finishes adds nothing. Failed requests add nothing. `ENABLE_METRICS=false` leaves the counter at zero.
 
 The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_requests_total`, `flare_http_request_duration_seconds`, plus the in-flight gauge and error counter). Those HTTP names are not the same series. The scrape appends `opengateway_tokens_total`, the same series name as FastAPI, counted by the Mojo bridge from `usage.total_tokens` on a successful chat completion and labelled by the request `model`. A missing or zero total adds nothing. A stream the client cancels before it finishes adds nothing. A request that fails before a completion is returned adds nothing. A stream that already carried a usage object and then fails mid-flight still counts that total, matching the FastAPI server. `ENABLE_METRICS=false` disables the Mojo `/metrics` route (coded 404) and stops bridge token counting, matching FastAPI. Worker threads share one process-wide counter.
 

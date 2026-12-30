@@ -91,6 +91,37 @@ def classify_path(url: String) -> Int:
     return ROUTE_NOT_FOUND
 
 
+def is_safe_request_id(candidate: String) -> Bool:
+    """Validate an inbound ``X-Request-Id`` like FastAPI's middleware.
+
+    Accepts 1..128 ASCII characters from ``[A-Za-z0-9._:+/=-]``; unsafe
+    or overlong values are replaced with a generated ``req-<ns>`` instead
+    of being echoed into logs/headers.
+    """
+    var value = candidate.strip()
+    var n = value.byte_length()
+    if n == 0 or n > 128:
+        return False
+    var p = value.unsafe_ptr()
+    for i in range(n):
+        var c = Int(p[i])
+        var ok = (
+            (c >= 48 and c <= 57)
+            or (c >= 65 and c <= 90)
+            or (c >= 97 and c <= 122)
+            or c == 46  # .
+            or c == 95  # _
+            or c == 58  # :
+            or c == 43  # +
+            or c == 47  # /
+            or c == 61  # =
+            or c == 45  # -
+        )
+        if not ok:
+            return False
+    return True
+
+
 def metrics_enabled(raw: String) -> Bool:
     """Parse ``ENABLE_METRICS`` like pydantic-settings (empty = enabled)."""
     if raw.byte_length() == 0:

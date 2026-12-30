@@ -16,15 +16,18 @@ with exponential backoff up to a bounded attempt count and time window.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import secrets
 import smtplib
+import socket
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from opengateway.budgets import (
     Budget,
@@ -58,9 +61,41 @@ ROLES = frozenset(
     }
 )
 SECRET_CONFIG_KEYS = frozenset(
-    {"webhook_url", "bot_token", "token", "password", "secret", "api_key", "smtp_password"}
+    {
+        "webhook_url",
+        "bot_token",
+        "token",
+        "password",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "smtp_password",
+    }
 )
+_SECRET_KEY_MARKERS = (
+    "secret",
+    "token",
+    "password",
+    "webhook",
+    "api_key",
+    "apikey",
+    "authorization",
+)
+_SAFE_CONFIG_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "email": frozenset({"to", "recipients", "from"}),
+    "slack": frozenset({"channel", "username", "icon_emoji", "icon_url"}),
+    "slack_app": frozenset({"channel"}),
+}
+DEFAULT_SLACK_WEBHOOK_HOSTS = frozenset({"hooks.slack.com"})
 CHANNEL_KINDS = frozenset({"email", "smtp", "slack", "slack_webhook", "slack_app"})
+
+
+def _is_secret_config_key(key: str) -> bool:
+    lowered = str(key).lower()
+    if key in SECRET_CONFIG_KEYS or lowered in SECRET_CONFIG_KEYS:
+        return True
+    return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
 
 
 # ── Actor and visibility matrix ─────────────────────────────────────────────
@@ -125,13 +160,20 @@ class Actor:
             else:
                 role = "admin"
         user_id = getattr(principal, "user_id", None)
+        org_id: str | None = None
+        try:
+            from opengateway.control_plane.service import get_control_plane_service
+
+            org_id = get_control_plane_service().current_org_id()
+        except Exception:
+            org_id = None
         return cls(
             id=str(getattr(principal, "id", "unknown")),
             role=role or "admin",
             key_id=None,
             person_id=str(user_id) if user_id else None,
             workspace_id=getattr(principal, "workspace_id", None),
-            org_id=None,
+            org_id=org_id,
             groups=(),
         )
 
@@ -190,8 +232,11 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
     if role in {"owner", "admin", "finance"}:
         if actor.org_id and alert_org and actor.org_id != alert_org:
             return (False, False)
-        if actor.workspace_id and alert_workspace and actor.workspace_id != alert_workspace:
-            return (False, False)
+        if actor.workspace_id is not None:
+            if alert.get("scope") == "organisation":
+                return (False, False)
+            if alert_workspace != actor.workspace_id:
+                return (False, False)
         return (True, True)
     if role == "workspace_admin":
         if alert.get("scope") == "organisation":
@@ -219,7 +264,11 @@ def alert_visibility(actor: Actor, alert: dict[str, Any]) -> tuple[bool, bool]:
     if role in {"viewer", "workspace_viewer"}:
         if actor.org_id and alert_org and actor.org_id != alert_org:
             return (False, False)
-        if actor.workspace_id and alert_workspace and actor.workspace_id != alert_workspace:
+        if (
+            actor.workspace_id is not None
+            and alert.get("scope") != "organisation"
+            and alert_workspace != actor.workspace_id
+        ):
             return (False, False)
         if alert_workspace and alert.get("scope") not in {
             "workspace",
@@ -309,6 +358,9 @@ def _thresholds_to_alert(
     return selected
 
 
+_evaluation_lock = threading.RLock()
+
+
 def evaluate_alerts(
     *,
     store: GovernanceStore | None = None,
@@ -316,6 +368,16 @@ def evaluate_alerts(
     budget_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all budgets and raise grouped alerts for new crossings."""
+    with _evaluation_lock:
+        return _evaluate_alerts(store=store, now=now, budget_ids=budget_ids)
+
+
+def _evaluate_alerts(
+    *,
+    store: GovernanceStore | None = None,
+    now: datetime | None = None,
+    budget_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
     target_store = store or get_store()
     settings = get_settings()
     moment = (now or now_utc()).astimezone(UTC)
@@ -360,7 +422,20 @@ def evaluate_alerts(
             **identifiers,
             "created_at": moment.isoformat(timespec="microseconds").replace("+00:00", "Z"),
         }
-        target_store.insert_alert(alert)
+        claim_key = "|".join(
+            [
+                budget.id,
+                status.period_key,
+                f"{threshold_percent:g}",
+                f"{alert['limit_usd']:g}",
+                ",".join(f"{float(value):g}" for value in sorted(crossed)),
+            ]
+        )
+        claim = getattr(target_store, "claim_alert", None)
+        if callable(claim) and not claim(claim_key, alert["id"], alert["created_at"]):
+            continue
+        if not target_store.insert_alert(alert):
+            continue
         created.append(alert)
         _dispatch_alert(alert, target_store, settings, moment)
     # Process any deliveries whose retry backoff has elapsed.
@@ -514,20 +589,17 @@ def _normalize_channel_kind(kind: str) -> str:
 
 
 def _config_has_secret(config: dict[str, Any]) -> bool:
-    return any(key in SECRET_CONFIG_KEYS for key in config)
+    return any(_is_secret_config_key(str(key)) for key in config)
 
 
 def channel_summary(channel: dict[str, Any]) -> dict[str, Any]:
-    """Public channel view. Secret fields are omitted, never returned."""
+    """Public channel view. Only allowlisted non-secret fields are returned."""
     config = channel.get("config") or {}
+    allowed = _SAFE_CONFIG_KEYS_BY_KIND.get(str(channel.get("kind") or ""), frozenset())
     safe_config = {
         key: value
         for key, value in config.items()
-        if key not in SECRET_CONFIG_KEYS
-        and "webhook" not in key.lower()
-        and "token" not in key.lower()
-        and "password" not in key.lower()
-        and "secret" not in key.lower()
+        if key in allowed and not _is_secret_config_key(str(key))
     }
     return {
         "id": channel["id"],
@@ -572,8 +644,10 @@ def create_channel(
     config = dict(config or {})
     if norm_kind == "email" and not config.get("to") and not config.get("recipients"):
         raise InvalidRequestError("email channel requires 'to' or 'recipients'")
-    if norm_kind == "slack" and not config.get("webhook_url"):
-        raise InvalidRequestError("slack channel requires webhook_url")
+    if norm_kind == "slack":
+        if not config.get("webhook_url"):
+            raise InvalidRequestError("slack channel requires webhook_url")
+        validate_webhook_destination(str(config["webhook_url"]), get_settings())
     if norm_kind == "slack_app" and (not config.get("bot_token") or not config.get("channel")):
         raise InvalidRequestError("slack_app channel requires bot_token and channel")
     role = normalize_role(recipient_role) or "admin"
@@ -612,6 +686,10 @@ def update_channel(
     merged = dict(existing["config"])
     if config is not None:
         merged.update(config)
+    if existing.get("kind") == "slack":
+        if not merged.get("webhook_url"):
+            raise InvalidRequestError("slack channel requires webhook_url")
+        validate_webhook_destination(str(merged["webhook_url"]), get_settings())
     moment = (now or now_utc()).astimezone(UTC)
     timestamp = moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
     record = {
@@ -832,6 +910,128 @@ def _dispatch_alert(
     return created
 
 
+@dataclass(frozen=True, slots=True)
+class WebhookTarget:
+    """Validated destination with a pinned IP for the outbound connection."""
+
+    url: str
+    pinned_url: str
+    host: str
+    host_header: str
+    port: int
+    resolved_ip: str | None
+    pin: bool
+    https: bool
+
+
+def _is_public_ip(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or getattr(ip, "is_site_local", False)
+    ):
+        return False
+    return bool(ip.is_global)
+
+
+def validate_webhook_destination(url: str, settings: Settings) -> WebhookTarget:
+    """Validate an alert webhook destination and resolve it once for pinning.
+
+    Default policy: HTTPS only, host in ``hooks.slack.com`` or
+    ``ALERT_WEBHOOK_ALLOWED_HOSTS``, and every resolved address must be
+    globally routable (no loopback, private, link-local, metadata, CGNAT,
+    multicast or reserved ranges). ``ALERT_ALLOW_PRIVATE_WEBHOOKS=1`` is an
+    explicit local/test override.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise InvalidRequestError("webhook_url is required")
+    try:
+        parts = urlsplit(raw)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise InvalidRequestError("webhook_url is not a valid URL") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise InvalidRequestError("webhook_url must use http or https")
+    if parts.username is not None or parts.password is not None:
+        raise InvalidRequestError("webhook_url must not include credentials")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise InvalidRequestError("webhook_url must include a host")
+    if any(ch.isspace() or ord(ch) < 32 for ch in host):
+        raise InvalidRequestError("webhook_url host is invalid")
+    allow_private = bool(settings.alert_allow_private_webhooks)
+    if not allow_private:
+        allowed_hosts = DEFAULT_SLACK_WEBHOOK_HOSTS | {
+            item.lower().rstrip(".") for item in settings.alert_webhook_allowed_hosts
+        }
+        if host not in allowed_hosts:
+            raise InvalidRequestError(
+                f"webhook host {host!r} is not allowed; configure "
+                "ALERT_WEBHOOK_ALLOWED_HOSTS or use hooks.slack.com"
+            )
+        if scheme != "https":
+            raise InvalidRequestError("webhook_url must use https")
+        if host in DEFAULT_SLACK_WEBHOOK_HOSTS and port != 443:
+            raise InvalidRequestError("Slack webhooks must use port 443")
+
+    resolved_ip: str | None = None
+    dns_failed = False
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        infos = []
+        dns_failed = True
+        if not (not allow_private and host in DEFAULT_SLACK_WEBHOOK_HOSTS):
+            raise InvalidRequestError(f"webhook host could not be resolved: {host}") from exc
+    addresses: list[str] = []
+    for info in infos:
+        addr = str(info[4][0])
+        if not allow_private and not _is_public_ip(addr):
+            raise InvalidRequestError(
+                "webhook destination resolves to a private, loopback, link-local "
+                "or metadata address"
+            )
+        if addr not in addresses:
+            addresses.append(addr)
+    if addresses:
+        resolved_ip = addresses[0]
+
+    host_header = parts.netloc
+    if resolved_ip is not None:
+        ip_host = f"[{resolved_ip}]" if ":" in resolved_ip else resolved_ip
+        default_port = 443 if scheme == "https" else 80
+        pinned_netloc = ip_host if port == default_port else f"{ip_host}:{port}"
+        pinned_url = urlunsplit((scheme, pinned_netloc, parts.path or "/", parts.query, ""))
+        pin = True
+    else:
+        pinned_url = urlunsplit((scheme, parts.netloc, parts.path or "/", parts.query, ""))
+        pin = False
+    if dns_failed:
+        pin = False
+    return WebhookTarget(
+        url=raw,
+        pinned_url=pinned_url,
+        host=host,
+        host_header=host_header,
+        port=port,
+        resolved_ip=resolved_ip,
+        pin=pin,
+        https=scheme == "https",
+    )
+
+
 def _send_email(
     *,
     settings: Settings,
@@ -850,10 +1050,19 @@ def _send_email(
     with _connection_slot(settings):
         client: smtplib.SMTP | None = None
         try:
-            client = smtplib.SMTP(settings.smtp_host, int(settings.smtp_port), timeout=10)
-            if settings.smtp_use_tls:
-                with contextlib.suppress(smtplib.SMTPException):
-                    client.starttls()
+            if settings.smtp_ssl:
+                client = smtplib.SMTP_SSL(settings.smtp_host, int(settings.smtp_port), timeout=10)
+            else:
+                client = smtplib.SMTP(settings.smtp_host, int(settings.smtp_port), timeout=10)
+                if settings.smtp_use_tls:
+                    try:
+                        client.starttls()
+                    except Exception as exc:
+                        raise GatewayError(
+                            "SMTP STARTTLS upgrade failed; refusing to send alert "
+                            "credentials or contents over plaintext",
+                            code="upstream_error",
+                        ) from exc
             if settings.smtp_username:
                 client.login(settings.smtp_username, settings.smtp_password or "")
             client.sendmail(message["From"], [recipient], message.as_string())
@@ -866,8 +1075,20 @@ def _send_email(
 def _send_slack_webhook(webhook_url: str, text: str, settings: Settings) -> None:
     import httpx
 
+    target = validate_webhook_destination(webhook_url, settings)
+    headers = {"Host": target.host_header}
+    extensions: dict[str, Any] = {}
+    if target.pin and target.https:
+        extensions["sni_hostname"] = target.host
+    request_url = target.pinned_url if target.pin else target.url
     with _connection_slot(settings):
-        response = httpx.post(webhook_url, json={"text": text}, timeout=10.0)
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+            response = client.post(
+                request_url,
+                json={"text": text},
+                headers=headers,
+                extensions=extensions or None,
+            )
         if response.status_code >= 400:
             raise GatewayError(
                 f"slack webhook returned {response.status_code}", code="upstream_error"
@@ -961,54 +1182,75 @@ def attempt_delivery(
         )
         target_store.save_delivery(delivery)
         return delivery
-    channel = _find_channel(delivery.get("channel_id"), target_store, settings)
-    attempts = int(delivery.get("attempts", 0)) + 1
-    if channel is None:
-        error_message = "alert channel not found"
-        _record_delivery_failure(
-            delivery, target_store, settings, moment, attempts, window_end, error_message
-        )
+
+    claim_token = secrets.token_hex(12)
+    claim = getattr(target_store, "claim_delivery", None)
+    release = getattr(target_store, "release_delivery_claim", None)
+    if callable(claim) and not claim(
+        delivery_id,
+        claim_token,
+        _timestamp(moment),
+        _timestamp(moment + timedelta(seconds=300)),
+    ):
         return target_store.get_delivery(delivery_id) or delivery
-    payload = delivery.get("payload") or {}
     try:
-        _deliver_payload(
-            settings=settings,
-            kind=channel["kind"],
-            recipient=str(delivery.get("recipient") or ""),
-            config=channel.get("config") or {},
-            subject=str(payload.get("subject") or "OpenGateway budget alert"),
-            body=str(payload.get("body") or ""),
+        refreshed = target_store.get_delivery(delivery_id)
+        if refreshed is not None:
+            delivery = refreshed
+        if delivery["status"] == "sent":
+            return delivery
+        if int(delivery.get("attempts", 0)) >= int(delivery.get("max_attempts", 10)):
+            return delivery
+        channel = _find_channel(delivery.get("channel_id"), target_store, settings)
+        attempts = int(delivery.get("attempts", 0)) + 1
+        if channel is None:
+            error_message = "alert channel not found"
+            _record_delivery_failure(
+                delivery, target_store, settings, moment, attempts, window_end, error_message
+            )
+            return target_store.get_delivery(delivery_id) or delivery
+        payload = delivery.get("payload") or {}
+        try:
+            _deliver_payload(
+                settings=settings,
+                kind=channel["kind"],
+                recipient=str(delivery.get("recipient") or ""),
+                config=channel.get("config") or {},
+                subject=str(payload.get("subject") or "OpenGateway budget alert"),
+                body=str(payload.get("body") or ""),
+            )
+        except Exception as exc:
+            error_message = f"{type(exc).__name__}: {exc}"[:500]
+            if isinstance(exc, GatewayError):
+                error_message = exc.message[:500]
+            error_message = scrub_secrets(error_message, channel.get("config") or {})
+            _record_delivery_failure(
+                delivery, target_store, settings, moment, attempts, window_end, error_message
+            )
+            return target_store.get_delivery(delivery_id) or delivery
+        delivery.update(
+            {
+                "status": "sent",
+                "attempts": attempts,
+                "last_error": None,
+                "updated_at": _timestamp(moment),
+                "next_attempt_at": None,
+                "sent_at": _timestamp(moment),
+            }
         )
-    except Exception as exc:
-        error_message = f"{type(exc).__name__}: {exc}"[:500]
-        if isinstance(exc, GatewayError):
-            error_message = exc.message[:500]
-        error_message = scrub_secrets(error_message, channel.get("config") or {})
-        _record_delivery_failure(
-            delivery, target_store, settings, moment, attempts, window_end, error_message
-        )
-        return target_store.get_delivery(delivery_id) or delivery
-    delivery.update(
-        {
-            "status": "sent",
-            "attempts": attempts,
-            "last_error": None,
-            "updated_at": _timestamp(moment),
-            "next_attempt_at": None,
-            "sent_at": _timestamp(moment),
-        }
-    )
-    target_store.save_delivery(delivery)
-    return delivery
+        target_store.save_delivery(delivery)
+        return delivery
+    finally:
+        if callable(release):
+            with contextlib.suppress(Exception):
+                release(delivery_id, claim_token)
 
 
 def scrub_secrets(text: str, config: dict[str, Any] | None) -> str:
     """Replace configured secret values so logs and errors never leak them."""
     cleaned = text
     for key, value in (config or {}).items():
-        if key not in SECRET_CONFIG_KEYS and not any(
-            marker in key.lower() for marker in ("secret", "token", "password", "webhook")
-        ):
+        if not _is_secret_config_key(str(key)):
             continue
         if isinstance(value, str) and value:
             cleaned = cleaned.replace(value, "***")

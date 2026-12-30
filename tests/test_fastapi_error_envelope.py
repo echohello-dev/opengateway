@@ -15,6 +15,7 @@ from opengateway.mojo_bridge import error_response
 from tests.test_fastapi_virtual_keys import (
     BODY,
     ROOT,
+    ROOT_KEY,
     TENANT,
     TENANT_KEY,
     _FakeStore,
@@ -32,10 +33,11 @@ def client() -> TestClient:
 
 
 @pytest.fixture(autouse=True)
-def _clear_settings_cache() -> Any:
+def _clear_settings_cache(monkeypatch: pytest.MonkeyPatch) -> Any:
     from opengateway.mojo_bridge import auth as bridge_auth
     from opengateway.mojo_bridge.db import reset_store_cache
 
+    monkeypatch.setenv("ROOT_KEY", ROOT_KEY)
     get_settings.cache_clear()
     bridge_auth._cache.clear()
     reset_store_cache()

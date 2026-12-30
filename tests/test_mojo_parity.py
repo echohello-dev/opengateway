@@ -28,7 +28,7 @@ from opengateway.mojo_bridge import (
     handle_limits,
 )
 
-ROOT_KEY = "sk-root-change-me"
+ROOT_KEY = "sk-root-parity-9876-strong"
 PARITY_ID = "parity-req"
 
 ROUTE_NOT_FOUND = "not_found"

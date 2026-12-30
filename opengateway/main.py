@@ -48,14 +48,14 @@ from opengateway.budgets import (
     spend_report,
     update_budget,
 )
-from opengateway.capabilities import capabilities_for
+from opengateway.capabilities import capabilities_for_targets
 from opengateway.catalogue import (
     enforce_workspace_active,
     key_can_access_model,
     parse_provider_controls,
     resolve_model,
 )
-from opengateway.config import get_settings
+from opengateway.config import get_settings, validate_startup_security
 from opengateway.control_plane.auth import require_scope
 from opengateway.control_plane.principal import AdminPrincipal
 from opengateway.control_plane.routes import router as control_plane_router
@@ -85,7 +85,6 @@ from opengateway.errors import (
     BudgetExceededError,
     GatewayError,
     InvalidApiKeyError,
-    InvalidJsonError,
     InvalidRequestError,
     ModelNotFoundError,
     PermissionDeniedError,
@@ -133,6 +132,11 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.mojo_bridge.stream import _extract_total_tokens
 from opengateway.request_id import RequestIdMiddleware
+from opengateway.request_validation import (
+    parse_json_bytes,
+    read_body_limited,
+)
+from opengateway.request_validation import read_json_object as read_json_object_limited
 from opengateway.router import ProviderNotConfiguredError, Router
 from opengateway.sse import format_data_event
 from opengateway.traces import (
@@ -495,23 +499,47 @@ def _stream_provider(trace: TraceContext) -> str | None:
 # --- App ---
 
 _alert_worker_task: asyncio.Task[None] | None = None
+_response_purge_task: asyncio.Task[None] | None = None
+
+
+async def _response_purge_loop() -> None:
+    while True:
+        settings = get_settings()
+        interval = max(1.0, float(settings.response_store_purge_interval_seconds))
+        await asyncio.sleep(interval)
+        try:
+            from opengateway.response_store import purge_expired_responses
+
+            await asyncio.to_thread(purge_expired_responses, force=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("response store purge tick failed", exc_info=True)
 
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    global _alert_worker_task
+    global _alert_worker_task, _response_purge_task
     settings = get_settings()
+    validate_startup_security(settings)
     if settings.alert_eval_interval_seconds > 0:
         _alert_worker_task = asyncio.create_task(_alert_worker_loop())
+    if settings.response_store_purge_interval_seconds > 0:
+        from opengateway.response_store import purge_expired_responses
+
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(purge_expired_responses, force=True)
+        _response_purge_task = asyncio.create_task(_response_purge_loop())
     try:
         yield
     finally:
-        task = _alert_worker_task
-        _alert_worker_task = None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        for attr in ("_alert_worker_task", "_response_purge_task"):
+            task = globals().get(attr)
+            globals()[attr] = None
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
 
 app = FastAPI(
@@ -596,17 +624,8 @@ async def http_error_handler(request: Request, exc: StarletteHTTPException) -> J
 
 
 async def _read_json_object(request: Request) -> dict[str, Any]:
-    """Read a JSON object. Auth has already run, matching the bridge order."""
-    raw = await request.body()
-    if not raw:
-        raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    """Read a bounded JSON object. Auth has already run, matching the bridge order."""
+    return await read_json_object_limited(request)
 
 
 @app.get("/health")
@@ -761,7 +780,7 @@ async def chat_completions(
         # Fidelity negotiation runs before provider dispatch, so strict
         # refusals (422) and invalid policy headers (400) are plain JSON even
         # for streaming requests.
-        capabilities = capabilities_for(resolved.selected_model or body.model, primary_module)
+        capabilities = capabilities_for_targets(resolved.selected_model or body.model, targets)
         negotiation = negotiate_request(requested_body, capabilities, policy)
         request_body = negotiation.body
         response_headers = dict(evaluation.headers)
@@ -1173,7 +1192,12 @@ async def _gemini_files_endpoint(request: Request) -> Response:
         authenticate_gemini(headers)
     except Exception as exc:
         return _dialect_error_json(exc, "gemini", request_id)
-    body = await request.body()
+    settings = get_settings()
+    upload_limit = max(
+        int(settings.max_json_body_bytes),
+        int(settings.gemini_files_max_file_bytes) * 2 + 1024 * 1024,
+    )
+    body = await read_body_limited(request, limit=upload_limit)
     envelope = handle_gemini_files_request(
         request.method,
         _raw_url(request),
@@ -1297,7 +1321,7 @@ async def observability_trace(
         raise GatewayError("trace not found", code="not_found")
     allowed = _accessible_workspaces(principal)
     if allowed is not None and record.get("workspace") not in allowed:
-        raise PermissionDeniedError("trace is outside this principal's workspace scope")
+        raise GatewayError("trace not found", code="not_found")
     return record
 
 
@@ -1339,16 +1363,9 @@ async def ingest_otlp_traces(
     _ingest: None = Depends(get_ingest_token),
 ) -> dict[str, Any]:
     """OTLP/HTTP JSON trace ingest. Write-only ingest token required."""
-    raw = await request.body()
-    if not raw:
-        raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    result = ingest_otlp_payload(payload)
+    raw = await read_body_limited(request)
+    payload = parse_json_bytes(raw)
+    result = await asyncio.to_thread(ingest_otlp_payload, payload)
     response: dict[str, Any] = {
         "partialSuccess": {},
         "accepted": result["accepted"],
@@ -1368,13 +1385,14 @@ async def audit_log(
     actor: str | None = None,
     action: str | None = None,
     target: str | None = None,
-    _principal: AdminPrincipal = Depends(require_scope("audit:read")),
+    principal: AdminPrincipal = Depends(require_scope("audit:read")),
 ) -> dict[str, Any]:
     events = list_audit_events(
         limit=limit,
         actor=actor,
         action=action,
         target=target,
+        workspace_ids=_accessible_workspaces(principal),
     )
     return {"events": events, "count": len(events)}
 
@@ -1644,6 +1662,9 @@ async def admin_create_budget(
             "limit_usd": budget.limit_usd,
             "mode": budget.on_limit,
         },
+        workspace_id=(budget.target if budget.scope == "workspace" else budget.workspace_id)
+        if budget.workspace_id not in (None, "*") or budget.scope == "workspace"
+        else None,
     )
     return JSONResponse(status_code=201, content={"budget": budget.to_admin_dict()})
 
@@ -1681,6 +1702,9 @@ async def admin_update_budget(
             "mode": budget.on_limit,
             "window": budget.window,
         },
+        workspace_id=(budget.target if budget.scope == "workspace" else budget.workspace_id)
+        if budget.workspace_id not in (None, "*") or budget.scope == "workspace"
+        else None,
     )
     return {"budget": budget.to_admin_dict()}
 
@@ -1700,7 +1724,15 @@ async def admin_delete_budget(
     deleted = delete_budget(budget_id)
     if not deleted:
         raise GatewayError("budget not found", code="not_found")
-    record_audit_event(principal.id, "budget.delete", budget_id, details={})
+    record_audit_event(
+        principal.id,
+        "budget.delete",
+        budget_id,
+        details={},
+        workspace_id=(existing.target if existing.scope == "workspace" else existing.workspace_id)
+        if existing.workspace_id not in (None, "*") or existing.scope == "workspace"
+        else None,
+    )
     return {"id": budget_id, "deleted": True}
 
 
@@ -1856,6 +1888,8 @@ async def admin_mark_all_alerts_read_endpoint(
 async def admin_evaluate_alerts(
     principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    if _accessible_workspaces(principal) is not None:
+        raise PermissionDeniedError("evaluating all alerts requires organisation scope")
     created = evaluate_alerts()
     processed = process_due_deliveries()
     record_audit_event(
@@ -1946,6 +1980,7 @@ async def admin_create_alert_channel(
         "alert_channel.create",
         str(summary["id"]),
         details={"kind": summary["kind"], "name": summary["name"]},
+        workspace_id=summary.get("workspace_id"),
     )
     return JSONResponse(status_code=201, content={"channel": summary})
 
@@ -1970,6 +2005,7 @@ async def admin_update_alert_channel(
         "alert_channel.update",
         channel_id,
         details={"name": summary["name"]},
+        workspace_id=summary.get("workspace_id"),
     )
     return {"channel": summary}
 
@@ -1983,7 +2019,13 @@ async def admin_delete_alert_channel(
     deleted = delete_channel(channel_id)
     if not deleted:
         raise GatewayError("alert channel not found", code="not_found")
-    record_audit_event(principal.id, "alert_channel.delete", channel_id, details={})
+    record_audit_event(
+        principal.id,
+        "alert_channel.delete",
+        channel_id,
+        details={},
+        workspace_id=(getattr(principal, "workspace_id", None)),
+    )
     return {"id": channel_id, "deleted": True}
 
 
@@ -2018,6 +2060,10 @@ async def admin_test_send(
         channel_id = body.channel
     if channel_id:
         _check_channel_scope(principal, channel_id)
+    if (body.webhook_url or body.url) and _accessible_workspaces(principal) is not None:
+        raise PermissionDeniedError(
+            "arbitrary webhook test sends require org-level scope; use a stored channel instead"
+        )
     result = test_send(
         principal.id,
         kind=body.kind,
@@ -2053,11 +2099,7 @@ async def admin_list_deliveries(
             alert = store.get_alert(str(alert_id)) if alert_id else None
             if alert is None:
                 continue
-            if alert.get("workspace_id") in allowed or (
-                alert.get("scope") == "key"
-                and alert.get("key_id")
-                and not alert.get("workspace_id")
-            ):
+            if alert.get("workspace_id") in allowed:
                 filtered.append(delivery)
         deliveries = filtered
     return {"deliveries": deliveries, "count": len(deliveries)}
@@ -2068,6 +2110,8 @@ async def admin_process_deliveries(
     force: bool = False,
     principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    if _accessible_workspaces(principal) is not None:
+        raise PermissionDeniedError("processing all alert deliveries requires organisation scope")
     processed = process_due_deliveries(force=force)
     record_audit_event(
         principal.id,
@@ -2083,12 +2127,25 @@ async def admin_retry_delivery(
     delivery_id: str,
     principal: AdminPrincipal = Depends(require_scope("policies:write")),
 ) -> dict[str, Any]:
+    from opengateway.budgets import get_store as governance_store
+
+    allowed = _accessible_workspaces(principal)
+    if allowed is not None:
+        existing = governance_store().get_delivery(delivery_id)
+        if existing is None:
+            raise GatewayError("delivery not found", code="not_found")
+        alert = governance_store().get_alert(str(existing.get("alert_id") or ""))
+        if alert is None or alert.get("workspace_id") not in allowed:
+            raise GatewayError("delivery not found", code="not_found")
     delivery = attempt_delivery(delivery_id)
+    alert_id = delivery.get("alert_id")
+    alert = governance_store().get_alert(str(alert_id)) if alert_id else None
     record_audit_event(
         principal.id,
         "alert_delivery.retry",
         delivery_id,
         details={"status": delivery.get("status")},
+        workspace_id=(alert or {}).get("workspace_id"),
     )
     return {"delivery": delivery}
 
@@ -2109,15 +2166,11 @@ async def _alert_worker_loop() -> None:
 
 
 async def _read_optional_json_object(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+    raw = await read_body_limited(request)
     if not raw:
         return {}
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
+    payload = parse_json_bytes(raw)
+    assert isinstance(payload, dict)
     return payload
 
 

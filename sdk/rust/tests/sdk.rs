@@ -945,6 +945,64 @@ fn retry_policy_backoff_bounds_and_retry_after() {
     .is_err());
 }
 
+#[test]
+fn retry_deadline_bounds_server_directed_waits() {
+    let defaults = opengateway_sdk::RetryPolicy::default();
+    assert_eq!(defaults.max_elapsed_ms, 30000.0);
+    assert!(opengateway_sdk::RetryPolicy {
+        max_elapsed_ms: -1.0,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+
+    for (delay_ms, should_retry) in [(1500.0_f64, true), (2000.0, true), (2500.0, false)] {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let sleeps = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let now_clock = now.clone();
+        let now_sleep = now.clone();
+        let sleeps_clone = sleeps.clone();
+        let mut error = GatewayError::new("maintenance", "rate_limited")
+            .with_status(429)
+            .with_retryable(true);
+        error.retry_after_seconds = Some(delay_ms / 1000.0);
+        let client = FakeClient::new("a", vec![error]);
+        let core = CoreRouter::new(vec![
+            Route::new(client.clone(), "m1").with_name("primary"),
+        ])
+        .with_retry_policy(opengateway_sdk::RetryPolicy {
+            max_attempts: 2,
+            max_elapsed_ms: 2000.0,
+            ..Default::default()
+        })
+        .with_clock(move || *now_clock.lock().unwrap())
+        .with_sleep(move |ms| {
+            sleeps_clone.lock().unwrap().push(ms);
+            *now_sleep.lock().unwrap() += ms as f64;
+        })
+        .with_random(|| 0.5);
+        if should_retry {
+            let completion = core.complete("hi", Dialect::OpenAi).unwrap();
+            assert_eq!(completion.text, "ok:m1");
+            assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(*sleeps.lock().unwrap(), vec![delay_ms as u64]);
+        } else {
+            let error = core.complete("hi", Dialect::OpenAi).err().unwrap();
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+            assert!(sleeps.lock().unwrap().is_empty());
+            match error {
+                OpenGatewayError::AllRoutesFailed(failed) => {
+                    let last = failed.last_error.unwrap();
+                    assert_eq!(last.code, "rate_limited");
+                    assert!(last.retryable);
+                    assert_eq!(last.retry_after_seconds, Some(delay_ms / 1000.0));
+                }
+                other => panic!("expected AllRoutesFailed, got {other}"),
+            }
+        }
+    }
+}
+
 struct FakeClient {
     provider: String,
     dialects: Vec<Dialect>,

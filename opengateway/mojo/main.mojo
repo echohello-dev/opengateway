@@ -44,7 +44,6 @@ from flare.prelude import (
     HttpServer,
     Request,
     Response,
-    Router,
     ok,
 )
 from flare.http import (
@@ -70,6 +69,7 @@ from opengateway.mojo.routes import (
     ROUTE_METRICS,
     ROUTE_NOT_FOUND,
     classify_path,
+    is_safe_request_id,
     metrics_enabled,
 )
 
@@ -268,11 +268,13 @@ def _string_to_bytes(s: String) raises -> List[UInt8]:
 
 
 def _request_id(req: Request) -> String:
-    """Return the inbound ``X-Request-Id`` or a fresh ``req-<ns>``."""
-    var id = req.headers.get("x-request-id")
-    if id.byte_length() == 0:
-        id = String("req-") + String(perf_counter_ns())
-    return id^
+    """Return a validated inbound ``X-Request-Id`` or a fresh ``req-<ns>``."""
+    var raw = req.headers.get("x-request-id")
+    var candidate = String("")
+    candidate += raw.strip()
+    if is_safe_request_id(candidate):
+        return candidate^
+    return String("req-") + String(perf_counter_ns())
 
 
 def _stamp_request_ids(mut resp: Response, id: String) raises:
@@ -623,6 +625,13 @@ def serve(
             "pin once the reactor integration lands upstream."
         )
 
+    # Initialise CPython on the main thread before the startup guard runs;
+    # the GIL is released again around the reactor loop below.
+    var py = Python()
+    # Refuse to bind with the known default/weak ROOT_KEY unless the
+    # operator explicitly opted into insecure local-development defaults.
+    _import_bridge().validate_startup_config()
+
     var routes = GatewayRoutes()
     var app = StructuredLogger(Compress(routes^))
     var limited = RateLimit(
@@ -670,7 +679,6 @@ def serve(
     # main never releases, the Python-side daemon threads spawned by
     # the bridge (streaming pump) cannot schedule. Worker threads
     # re-acquire the GIL per bridge call via the interop layer.
-    var py = Python()
     with GILReleased(py):
         server.serve(stack^, num_workers=num_workers)
 

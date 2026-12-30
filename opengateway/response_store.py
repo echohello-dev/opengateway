@@ -14,15 +14,14 @@ another key's conversation.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import sqlite3
 import threading
 import time
-from pathlib import Path
 from typing import Any, Protocol
 
+from opengateway.async_utils import run_sync
 from opengateway.config import Settings, get_settings
 
 logger = logging.getLogger("opengateway.response_store")
@@ -64,8 +63,10 @@ class SQLiteResponseStore:
     kind = "sqlite"
 
     def __init__(self, path: str) -> None:
+        from opengateway.storage_permissions import prepare_private_sqlite_path
+
         self._path = path
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        prepare_private_sqlite_path(path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -134,9 +135,15 @@ class PostgresResponseStore:
 
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
+        self._schema_ready = False
+
+    async def _ensure_schema(self, conn: Any) -> None:
+        if not self._schema_ready:
+            await conn.execute(_PG_SCHEMA)
+            self._schema_ready = True
 
     def save(self, response_id: str, key_id: str, payload: dict[str, Any], ttl_s: float) -> None:
-        asyncio.run(self._save(response_id, key_id, payload, ttl_s))
+        run_sync(self._save(response_id, key_id, payload, ttl_s))
 
     async def _save(
         self, response_id: str, key_id: str, payload: dict[str, Any], ttl_s: float
@@ -147,7 +154,7 @@ class PostgresResponseStore:
         record = json.dumps(payload, separators=(",", ":"), default=str)
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             await conn.execute(
                 """
                 INSERT INTO response_store (id, created_at, expires_at, key_id, payload)
@@ -168,14 +175,14 @@ class PostgresResponseStore:
             await conn.close()
 
     def load(self, response_id: str, key_id: str) -> dict[str, Any] | None:
-        return asyncio.run(self._load(response_id, key_id))
+        return run_sync(self._load(response_id, key_id))
 
     async def _load(self, response_id: str, key_id: str) -> dict[str, Any] | None:
         import asyncpg
 
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             row = await conn.fetchrow(
                 "SELECT expires_at, key_id, payload FROM response_store WHERE id = $1",
                 response_id,
@@ -195,27 +202,27 @@ class PostgresResponseStore:
             await conn.close()
 
     def delete(self, response_id: str) -> None:
-        asyncio.run(self._delete(response_id))
+        run_sync(self._delete(response_id))
 
     async def _delete(self, response_id: str) -> None:
         import asyncpg
 
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             await conn.execute("DELETE FROM response_store WHERE id = $1", response_id)
         finally:
             await conn.close()
 
     def purge_expired(self) -> int:
-        return asyncio.run(self._purge())
+        return run_sync(self._purge())
 
     async def _purge(self) -> int:
         import asyncpg
 
         conn = await asyncpg.connect(self._database_url)
         try:
-            await conn.execute(_PG_SCHEMA)
+            await self._ensure_schema(conn)
             status = await conn.execute(
                 "DELETE FROM response_store WHERE expires_at <= $1", time.time()
             )
@@ -316,8 +323,47 @@ def get_response_store(settings: Settings | None = None) -> ResponseStore:
         return _store
 
 
+_purge_state_lock = threading.Lock()
+_last_purge_monotonic = 0.0
+
+
+def reset_response_purge_state() -> None:
+    """Reset automatic purge throttling. Used by tests."""
+    global _last_purge_monotonic
+    with _purge_state_lock:
+        _last_purge_monotonic = 0.0
+
+
+def purge_expired_responses(
+    *,
+    force: bool = False,
+    settings: Settings | None = None,
+    store: ResponseStore | None = None,
+) -> int:
+    """Purge expired stored responses, throttled by the configured interval."""
+    global _last_purge_monotonic
+    settings = settings or get_settings()
+    interval = max(0.0, float(settings.response_store_purge_interval_seconds))
+    now = time.monotonic()
+    with _purge_state_lock:
+        if (
+            not force
+            and interval > 0.0
+            and _last_purge_monotonic != 0.0
+            and now - _last_purge_monotonic < interval
+        ):
+            return 0
+        _last_purge_monotonic = now
+    try:
+        target = store or get_response_store(settings)
+        return int(target.purge_expired())
+    except Exception:
+        logger.warning("response_store_purge_failed", exc_info=True)
+        return 0
+
+
 def reset_response_store_cache() -> None:
-    global _store, _store_key
+    global _store, _store_key, _last_purge_monotonic
     with _store_lock:
         if _store is not None:
             import contextlib
@@ -326,3 +372,5 @@ def reset_response_store_cache() -> None:
                 _store.close()
         _store = None
         _store_key = None
+    with _purge_state_lock:
+        _last_purge_monotonic = 0.0

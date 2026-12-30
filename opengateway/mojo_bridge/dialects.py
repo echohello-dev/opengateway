@@ -551,6 +551,15 @@ def handle_gemini_files_request(
         path = parts.path
         query = parse_qsl(parts.query, keep_blank_values=True)
         raw_body = body.encode("utf-8") if isinstance(body, str) else body
+        from opengateway.config import get_settings
+
+        settings = get_settings()
+        upload_limit = max(
+            int(settings.max_json_body_bytes),
+            int(settings.gemini_files_max_file_bytes) * 2 + 1024 * 1024,
+        )
+        if len(raw_body) > upload_limit:
+            raise InvalidRequestError(f"request body exceeds maximum size ({upload_limit} bytes)")
         verb = method.upper()
         if verb == "POST" and path in {"/upload/v1beta/files", "/upload/v1/files"}:
             for name, value in query:
@@ -571,11 +580,8 @@ def handle_gemini_files_request(
             )
             mime_type = str(metadata.get("mimeType") or metadata.get("mime_type") or part_mime)
             display_name = metadata.get("displayName") or metadata.get("display_name") or filename
-            from opengateway.config import get_settings
-
             if content_type is None:
                 content_type = header_map.get("content-type")
-            _ = get_settings()
             resource = store_file(
                 str(auth.key_id),
                 data=data,

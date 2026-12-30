@@ -22,11 +22,10 @@ data:
   HOME: "/tmp"
   TMPDIR: "/tmp"
   {{- if eq .Values.credentialKek.mode "file" }}
-  CREDENTIAL_KEK_MODE: "file"
   CREDENTIAL_KEK_FILE: {{ include "opengateway.kekFilePath" . | quote }}
   {{- else }}
-  CREDENTIAL_KEK_MODE: "kms"
-  CREDENTIAL_KEK_KMS_KEY_ID: {{ .Values.credentialKek.kms.keyId | quote }}
+  CREDENTIAL_KMS_KEY_ID: {{ .Values.credentialKek.kms.keyId | quote }}
+  CREDENTIAL_KMS_REGION: {{ .Values.credentialKek.kms.region | quote }}
   AWS_REGION: {{ .Values.credentialKek.kms.region | quote }}
   {{- if .Values.credentialKek.kms.endpoint }}
   AWS_ENDPOINT_URL_KMS: {{ .Values.credentialKek.kms.endpoint | quote }}

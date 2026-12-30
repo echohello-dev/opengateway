@@ -77,7 +77,10 @@ FastAPI. Its concrete role is transport and routing:
   `opengateway/mojo/test_routes.mojo`, and by CI making the Mojo test and
   build steps blocking. Mojo 1.0.0b2 has no `mojo test` subcommand; the
   `scripts/mojo-test.sh` task runs each `opengateway/mojo/test_*.mojo` file
-  with `mojo -I . run`.
+  with `mojo -I . run`. Worker-thread bridge calls explicitly take/release
+  the CPython GIL via `PyGILState_Ensure` / `PyGILState_Release`, so the
+  built binary works with the main reactor GIL released; startup runs the
+  shared root-key security guard before binding.
 - The Python bridge remains the source of truth for business logic
   (auth, validation, routing tables, providers, control plane, budgets/
   alerts, observability). Mojo does not duplicate business rules.

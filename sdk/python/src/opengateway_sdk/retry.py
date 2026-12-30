@@ -14,12 +14,15 @@ class RetryPolicy:
     base_delay_s: float = 0.25
     max_delay_s: float = 8.0
     jitter: float = 0.25
+    max_elapsed_s: float = 30.0
 
     def __post_init__(self) -> None:
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
         if self.base_delay_s < 0 or self.max_delay_s < 0:
             raise ValueError("delays must be >= 0")
+        if self.max_elapsed_s < 0:
+            raise ValueError("max_elapsed_s must be >= 0")
         if not 0.0 <= self.jitter <= 1.0:
             raise ValueError("jitter must be between 0 and 1")
 

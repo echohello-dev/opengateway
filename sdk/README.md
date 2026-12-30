@@ -16,9 +16,11 @@ contract:
   response headers (budget, degradation, trust, request id), typed errors
   exposing status/gateway code/provider details.
 - **Retry policy**: configurable attempts per route with exponential
-  backoff (250ms base, 8s cap, ±25% jitter), Retry-After honoured and
-  streams limited to one attempt per route. `AllRoutesFailedError` carries
-  per-attempt failures, including capability-skipped routes.
+  backoff (250ms base, 8s cap, ±25% jitter), Retry-After honoured, an
+  overall retry deadline (30s default) that stops waits beyond the caller's
+  budget while preserving timing metadata, and streams limited to one
+  attempt per route. `AllRoutesFailedError` carries per-attempt failures,
+  including capability-skipped routes.
 - **Capability declarations**: `streaming`, `tools`, `structured_output`,
   `reasoning`, `images`, `files` and `web_search` are checked before
   dispatch so unsupported routes are skipped without a network call.

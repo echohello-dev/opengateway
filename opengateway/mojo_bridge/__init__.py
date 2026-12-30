@@ -41,11 +41,10 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, cast
 
 from opengateway.errors import (
     GatewayError,
-    InvalidJsonError,
     ModelNotFoundError,
     ProviderAdapterMissingError,
     ProviderNotConfiguredError,
@@ -96,6 +95,7 @@ __all__ = [
     "DialectStreamHandle",
     "health_check",
     "authenticate_authorization",
+    "validate_startup_config",
     "resolve_provider_module",
     "render_token_metrics",
     "AuthResult",
@@ -122,6 +122,13 @@ def _mojo_raw_bytes(body_text: str | bytes | None) -> bytes:
         return body_text.encode("latin-1")
     except UnicodeEncodeError:
         return body_text.encode("utf-8")
+
+
+def validate_startup_config() -> None:
+    """Startup guard called by the Mojo server before binding a listener."""
+    from opengateway.config import validate_startup_security
+
+    validate_startup_security()
 
 
 def _headers_from_mojo(
@@ -266,15 +273,16 @@ def handle_chat_completions_mojo(
 
 
 def _parse_json_object(body_text: str | bytes) -> dict[str, Any]:
-    if not body_text:
-        raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(body_text)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    from opengateway.config import get_settings
+    from opengateway.errors import InvalidRequestError
+    from opengateway.request_validation import parse_json_bytes, parse_json_text
+
+    if isinstance(body_text, bytes):
+        limit = get_settings().max_json_body_bytes
+        if len(body_text) > limit:
+            raise InvalidRequestError(f"request body exceeds maximum size ({limit} bytes)")
+        return cast(dict[str, Any], parse_json_bytes(body_text))
+    return parse_json_text(body_text)
 
 
 def handle_chat(
