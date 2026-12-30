@@ -52,11 +52,17 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`fireworks`](https://docs.fireworks.ai/tools-sdks/openai-compatibility) | `https://api.fireworks.ai/inference/v1` |
 | [`friendli`](https://learn.friendli.ai/articles/2289276183-q8-2-i-get-a-404-on-v1-chat-completions) | `https://api.friendli.ai/serverless/v1` |
 | [`gemini`](https://ai.google.dev/gemini-api/docs/openai) | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| [`gmi`](https://docs.gmicloud.ai/quickstart) | `https://api.gmi-serving.com/v1` |
 | [`groq`](https://console.groq.com/docs/openai) | `https://api.groq.com/openai/v1` |
 | [`helicone`](https://docs.helicone.ai/getting-started/quick-start) | `https://ai-gateway.helicone.ai` |
+| [`hostinger`](https://docs.hostinger.com/ai-router/router-api) | `https://router.hostinger.com/v1` |
 | [`huggingface`](https://huggingface.co/docs/inference-providers/index) | `https://router.huggingface.co/v1` |
+| [`hyperbolic`](https://www.hyperbolic.ai/docs/inference/overview) | `https://api.hyperbolic.ai/inference/v1` |
 | [`inception`](https://docs.inceptionlabs.ai/get-started) | `https://api.inceptionlabs.ai/v1` |
 | [`inference`](https://docs.inference.net/cli/deployment) | `https://api.inference.net/v1` |
+| [`inferenceapis`](https://inferenceapis.com/docs) | `https://api.inferenceapis.com/v1` |
+| [`interfaze`](https://interfaze.ai/docs/api/chat-completion) | `https://api.interfaze.ai/v1` |
+| [`ionet`](https://io.net/docs/reference/ai-models/get-started-with-io-intelligence-api) | `https://api.intelligence.io.solutions/api/v1` |
 | [`minimax`](https://platform.minimax.io/docs/guides/text-generation) | `https://api.minimax.io/v1` |
 | [`mistral`](https://docs.mistral.ai/inference/conversations/chat-completion) | `https://api.mistral.ai/v1` |
 | [`moonshot`](https://platform.moonshot.ai/docs/guide/start-using-kimi-api) | `https://api.moonshot.ai/v1` |
@@ -157,35 +163,35 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Fireworks AI | T B V L | `fireworks` |
 | Fish Audio | V | Speech |
 | FriendliAI | V L | `friendli` |
-| Galadriel | L | Check chat spec |
+| Galadriel | L | No public API |
 | Gemini Enterprise Agent Platform | L | Native / account |
-| Github | L | Check chat spec |
+| Github | L | No public API |
 | GitHub Copilot | B L | Native / account |
-| GMI Cloud | L | Check chat spec |
+| GMI Cloud | L | `gmi` |
 | Gnani | L | Speech |
 | Google Gemini | T B V C L | `gemini` |
 | Google Vertex AI | T B V C | Native / account |
-| GradientAI | L | Check chat spec |
+| GradientAI | L | `digitalocean` |
 | Gradium | L | Speech |
 | Groq | T B V C L | `groq` |
 | Helicone | L | `helicone` |
-| Heroku | L | Check chat spec |
+| Heroku | L | Custom root (`hosted_*`) |
 | HeyGen | V | Media |
-| Hostinger AI Router | L | Check chat spec |
+| Hostinger AI Router | L | `hostinger` |
 | Hugging Face | B C L | `huggingface` |
-| Humans& | V | Check chat spec |
-| Hyperbolic | L | Check chat spec |
+| Humans& | V | Needs adapter |
+| Hyperbolic | L | `hyperbolic` |
 | Ideogram | C | Media |
 | Inception | L | `inception` |
-| Inference APIs | L | Check chat spec |
+| Inference APIs | L | `inferenceapis` |
 | Inference.net | V | `inference` |
 | Infinity | L | Separate work |
-| Interfaze | V | Check chat spec |
+| Interfaze | V | `interfaze` |
 | Inworld | V | Speech |
-| io.net | T | Check chat spec |
-| Jev | T | Check chat spec |
+| io.net | T | `ionet` |
+| Jev | T | Not chat completions |
 | Jina AI | L | Retrieval / agents |
-| Juice AI | V | Check chat spec |
+| Juice AI | V | Not chat completions |
 | Kimchi | B | Check chat spec |
 | Kling AI | V | Media |
 | Lambda AI | L | Check chat spec |

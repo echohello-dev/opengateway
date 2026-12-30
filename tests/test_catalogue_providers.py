@@ -31,6 +31,12 @@ API_ROOTS = {
     "edenai": "https://api.edenai.run/v3",
     "elorian": "https://api.elorian.ai/v1",
     "empiriolabs": "https://api.empiriolabs.ai/v1",
+    "gmi": "https://api.gmi-serving.com/v1",
+    "hostinger": "https://router.hostinger.com/v1",
+    "hyperbolic": "https://api.hyperbolic.ai/inference/v1",
+    "inferenceapis": "https://api.inferenceapis.com/v1",
+    "interfaze": "https://api.interfaze.ai/v1",
+    "ionet": "https://api.intelligence.io.solutions/api/v1",
 }
 
 PEER = "groq"
