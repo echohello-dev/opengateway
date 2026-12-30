@@ -24,24 +24,28 @@ API keys follow [`sk-og-{token}`](../adr/001-api-key-format.md), the same prefix
 
 ## Error responses
 
-Both servers return a failed chat as one JSON object. The body is not a framework `detail` wrapper:
+Every failure has one JSON object with a stable `error.code`. The body is never a framework `detail` wrapper:
 
 ```json
-{"error": {"message": "budget exceeded", "type": "rate_limit_error"}}
+{"error": {"message": "budget exceeded", "type": "insufficient_quota", "param": null, "code": "budget_exceeded"}}
 ```
 
-| Status | `type` | When |
+| Status | `code` | When |
 |---|---|---|
-| 400 | `invalid_request_error` | The body is not a JSON object, or `model` / `messages` is missing or empty. Also an unknown model. |
-| 401 | `authentication_error` | The bearer token is missing or invalid. Auth is checked before the body. |
-| 403 | `permission_error` | The model is outside the key's allow-list. |
-| 429 | `rate_limit_error` | Token budget, USD cost cap, or per-key RPM. |
+| 400 | `invalid_json`, `invalid_request` | The body is not a JSON object, or `model` / `messages` is missing or empty. |
+| 401 | `invalid_api_key` | The bearer token is missing or invalid. Auth is checked before the body. |
+| 402 | `budget_exceeded` | Token budget spent, or the USD cost cap would be exceeded. Carries `x-should-retry: false`. |
+| 403 | `permission_denied` | The model is outside the key's allow-list. |
+| 404 | `model_not_found` | No route or provider serves the model. |
+| 429 | `rate_limited` | Per-key RPM. Carries `retry-after` and `retry-after-ms`. |
 | 502 | `upstream_error` | The provider call failed. |
-| 503 | `configuration_error` | The route matched, but the provider cannot be called. Both servers: that provider has no API key, or the primary adapter module is not installed. |
+| 503 | `provider_not_configured`, `provider_adapter_missing` | The route matched, but the provider cannot be called: it has no API key, or its adapter module is not installed. |
 
-A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `configuration_error` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response. This stays distinct from an unknown model (400) and from an upstream failure (502 `upstream_error`).
+The full code table, the retry headers, the streaming error event and the list of behaviour changes are in [docs/errors.md](errors.md).
 
-A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `configuration_error` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response. This is separate from a missing API key on a shipped adapter.
+A missing API key on a shipped adapter (`openai`, `anthropic`) is 503 `provider_not_configured` on both servers, including when `stream` is true. The message is `no API key configured for provider <module>`. Streaming requests get that JSON body, not an SSE response.
+
+A routed model whose primary adapter cannot be imported (`bedrock/*`, `amazon.*`, or a `ROUTES_JSON` provider that is not in the tree) is 503 `provider_adapter_missing` on both servers. The message is `provider adapter not installed: <module>`. Streaming requests get that JSON body, not an SSE response.
 
 ## Routing table (`ROUTES_JSON`)
 
@@ -82,7 +86,7 @@ Set `max_cost_usd` on a virtual key (column added to the `virtual_keys` table). 
 estimate = prompt_chars / 4 × input_price + max_tokens × output_price
 ```
 
-When `budget_used + estimate > max_cost_usd`, the request is rejected with `429 rate_limit_error` before any upstream call. Over-estimation is the right bias for a cap. The cap is independent from the token-denominated `max_budget` field (ADR-003 §166), so set both, set either, or set neither. The FastAPI dev server uses the same per-request estimate as the Mojo bridge and returns 429 before it resolves a provider, including when `stream` is true.
+When `budget_used + estimate > max_cost_usd`, the request is rejected with `402 budget_exceeded` (`x-should-retry: false`) before any upstream call. Over-estimation is the right bias for a cap. The cap is independent from the token-denominated `max_budget` field (ADR-003 §166), so set both, set either, or set neither. The FastAPI dev server uses the same per-request estimate as the Mojo bridge and returns 402 before it resolves a provider, including when `stream` is true.
 
 ## Token spend recording
 
@@ -90,17 +94,17 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 
 ## Per-key request rate
 
-`rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 and the message includes `rate limit`. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
+`rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
 
 ## Provider fallback
 
 When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
 
-Streaming falls back only before the first frame is queued. Mid-stream errors log a warning and emit the canonical `[DONE]` terminator; the client sees a clean stream end, not a silent provider swap mid-flight.
+Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
 
 ## Request id
 
-Both servers set `X-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. An inbound `X-Request-Id` is echoed unchanged. When the header is missing or empty, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a response header only. It is not added to the error envelope.
+Both servers set the same id in `X-Request-Id`, `Request-Id` and `X-OG-Request-Id` on every HTTP response, including `/health`, `/metrics`, JSON errors, and SSE streams. An inbound `X-Request-Id` is echoed unchanged. When the header is missing or empty, the server generates `req-` plus a monotonic counter (`time.perf_counter_ns` on FastAPI, flare's `perf_counter_ns` on Mojo). The value is a response header only. It is not added to the OpenAI error envelope.
 
 ## Prometheus metrics (FastAPI)
 

@@ -6,14 +6,14 @@ logging, content negotiation, panic safety, and graceful drain are all
 native to flare.
 
 Provider HTTP calls, auth validation, and request-shape validation live
-in the Python bridge (``opengateway.mojo_bridge``). The boundary for the
-non-streaming path is a single synchronous function call
-(``bridge.handle_chat``) that returns an envelope dict. The streaming
-path (``stream: true``) calls ``bridge.handle_chat_stream``, which
-spawns a background pump thread that feeds OpenAI-shaped SSE frames
-into a bounded queue; the Mojo reactor pulls one frame per writable
-edge through the ``PythonQueueSource`` ``ChunkSource`` below, with the
-queue's maxsize coupling upstream reads to downstream drain.
+in the Python bridge (``opengateway.mojo_bridge``). The boundary is a
+single synchronous function call (``bridge.handle_chat_completions``)
+that authenticates, parses and dispatches, returning an envelope dict.
+For ``stream: true`` the bridge spawns a background pump thread that
+feeds OpenAI-shaped SSE frames into a bounded queue; the Mojo reactor
+pulls one frame per writable edge through the ``PythonQueueSource``
+``ChunkSource`` below, with the queue's maxsize coupling upstream reads
+to downstream drain.
 
 Run:
 
@@ -26,6 +26,7 @@ or build a static binary for production:
 """
 from std.collections import Optional
 from std.os import getenv
+from std.time import perf_counter_ns
 
 from flare.prelude import (
     CatchPanic,
@@ -72,11 +73,6 @@ def _has_key(obj: PythonObject, key: String) -> Bool:
         return False
 
 
-@always_inline
-def _json_loads(text: String) raises -> PythonObject:
-    return Python.import_module("json").loads(text)
-
-
 def _ok_json_from_string(s: String) raises -> Response:
     var resp = Response(status=200)
     resp.body = _string_to_bytes(s)
@@ -91,12 +87,87 @@ def _build_error(status: Int, body_json: String) raises -> Response:
     return resp^
 
 
-def _json_error(status: Int, kind: String, message: String) raises -> Response:
-    var py_json = Python.import_module("json")
-    var body = py_json.dumps(
-        Python.dict(error=Python.dict(message=message, type=kind))
+def _apply_headers(mut resp: Response, envelope: PythonObject) raises:
+    """Copy the bridge's ``[[name, value], ...]`` headers onto ``resp``.
+
+    Error envelopes carry the ADR-005 retry guidance here
+    (``x-og-error-code``, ``x-should-retry``, ``retry-after``,
+    ``retry-after-ms``).
+    """
+    if not _has_key(envelope, "headers"):
+        return
+    var headers = envelope["headers"]
+    var n = Int(py=Python.import_module("builtins").len(headers))
+    for i in range(n):
+        var pair = headers[i]
+        resp.headers.set(String(py=pair[0]), String(py=pair[1]))
+
+
+def _code_framework_error(mut resp: Response) raises:
+    """Give flare-generated errors the ADR-005 coded envelope.
+
+    flare's ``RateLimit`` (429) and ``Router`` (404 / 405) answer before
+    any bridge code runs, with an empty or plain-text body. Bridge
+    errors are already JSON and pass through untouched. The bodies
+    match ``opengateway.errors.openai_error_body``.
+    """
+    if resp.status < 400:
+        return
+    if resp.headers.get("content-type").startswith("application/json"):
+        return
+    var code: String
+    var kind: String
+    var message: String
+    if resp.status == 429:
+        code = "rate_limited"
+        kind = "rate_limit_error"
+        message = "rate limit exceeded"
+        resp.headers.set("retry-after", "1")
+        resp.headers.set("retry-after-ms", "1000")
+        resp.headers.set("x-should-retry", "true")
+    elif resp.status == 404:
+        code = "not_found"
+        kind = "invalid_request_error"
+        message = "Not Found"
+        resp.headers.set("x-should-retry", "false")
+    elif resp.status == 405:
+        code = "method_not_allowed"
+        kind = "invalid_request_error"
+        message = "Method Not Allowed"
+        resp.headers.set("x-should-retry", "false")
+    else:
+        return
+    var body = (
+        String('{"error": {"message": "')
+        + message
+        + '", "type": "'
+        + kind
+        + '", "param": null, "code": "'
+        + code
+        + '"}}'
     )
-    return _build_error(status, String(body))
+    resp.body = _string_to_bytes(body)
+    resp.headers.set("Content-Type", "application/json")
+    resp.headers.set("x-og-error-code", code)
+
+
+def _internal_error_response() raises -> Response:
+    """Coded 500 envelope for an exception raised inside the stack.
+
+    ``CatchPanic`` sits outside ``AppShell`` and answers with plain text,
+    which would skip both the error code and the request-id headers.
+    Catching here first keeps the ADR-005 contract on panics too.
+    """
+    var body = (
+        String('{"error": {"message": "internal error", "type": ')
+        + '"internal_error", "param": null, "code": "internal_error"}}'
+    )
+    var resp = Response(status=500)
+    resp.body = _string_to_bytes(body)
+    resp.headers.set("Content-Type", "application/json")
+    resp.headers.set("x-og-error-code", "internal_error")
+    resp.headers.set("x-should-retry", "true")
+    return resp^
 
 
 @always_inline
@@ -166,6 +237,10 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
     ``opengateway_tokens_total`` from the Python bridge. Everything
     else delegates to the wrapped stack.
 
+    On the way out it stamps the three request-id headers on every
+    response (ADR-005 §5) and gives flare-generated 404 / 405 / 429
+    responses the coded error envelope.
+
     The registry is shared across worker copies (the middleware holds
     it as a heap address), so ``/metrics`` reports process-wide
     counters; increments are non-atomic under ``num_workers > 1``,
@@ -181,6 +256,19 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
         self.inner = inner^
 
     def serve(self, req: Request) raises -> Response:
+        var resp = self._serve_safely(req)
+        _code_framework_error(resp)
+        _set_request_ids(req, resp)
+        return resp^
+
+    def _serve_safely(self, req: Request) raises -> Response:
+        try:
+            var resp = self._serve(req)
+            return resp^
+        except:
+            return _internal_error_response()
+
+    def _serve(self, req: Request) raises -> Response:
         if req.url == "/metrics":
             var body = self.inner.render()
             # Token totals are recorded in the bridge so the unary and
@@ -199,6 +287,24 @@ struct AppShell(Copyable, Defaultable, Handler, Movable):
         return self.inner.serve(req)
 
 
+def _set_request_ids(req: Request, mut resp: Response) raises:
+    """Same id on ``x-request-id``, ``request-id`` and ``x-og-request-id``.
+
+    Prefers the id flare's ``RequestId`` already set (an echoed inbound
+    ``X-Request-Id`` or its generated ``req-<ns>``). Responses that never
+    reached ``RequestId`` (``/metrics``, flare's 429) fall back to the
+    inbound header, then a fresh ``req-<ns>``.
+    """
+    var id = resp.headers.get("x-request-id")
+    if id.byte_length() == 0:
+        id = req.headers.get("x-request-id")
+    if id.byte_length() == 0:
+        id = String("req-") + String(perf_counter_ns())
+    resp.headers.set("X-Request-Id", id)
+    resp.headers.set("Request-Id", id)
+    resp.headers.set("X-OG-Request-Id", id)
+
+
 # ── Routes ──────────────────────────────────────────────────────────────────
 
 
@@ -211,73 +317,36 @@ def health(req: Request) raises -> Response:
 def chat_completions(req: Request) raises -> Response:
     """OpenAI-compatible chat completions — dispatch + SSE.
 
-    Both variants share the same auth / validation path. Non-streaming
-    returns the bridge envelope mapped onto an HTTP response; streaming
-    (``stream: true``) starts the bridge pump thread and serves the
-    queue through ``stream_response`` with the canonical SSE headers.
-
-    The Mojo layer never catches Python exceptions: the bridge returns
-    an envelope ``{"status": <int>, "body": <json str>}`` (or
-    ``{"status": 200, "handle": StreamHandle}`` for streaming) that maps
-    cleanly onto an HTTP response.
+    The bridge owns the whole request pipeline in a fixed order:
+    authenticate (before the body is parsed), parse, validate, resolve
+    the model, then dispatch. It returns an envelope
+    ``{"status", "body", "headers"}`` for JSON responses, or
+    ``{"status": 200, "handle": StreamHandle, "headers"}`` for streams,
+    so the Mojo layer never catches Python exceptions and both servers
+    share one error taxonomy (ADR-005).
     """
-    var body_text = req.text()
-    if body_text.byte_length() == 0:
-        return _json_error(400, "invalid_request_error", "empty request body")
-
     var auth_header = req.headers.get("authorization")
-
-    var payload = _json_loads(body_text)
-    if not _has_key(payload, "model"):
-        return _json_error(400, "invalid_request_error", "missing field: model")
-    if not _has_key(payload, "messages"):
-        return _json_error(
-            400, "invalid_request_error", "missing field: messages"
-        )
-
-    var model = String(py=payload["model"])
     var bridge = _import_bridge()
-    # Ask the bridge so ROUTES_JSON is applied before the prefix table.
-    # A routed model with no legacy prefix used to die here as
-    # "unknown model". An empty result is still rejected before auth,
-    # matching the missing-field checks above.
-    var provider_module = String(py=bridge.resolve_provider_module(model))
-    if provider_module == "":
-        return _json_error(
-            400, "invalid_request_error", "unknown model: " + model
-        )
+    var envelope = bridge.handle_chat_completions(req.text(), auth_header)
+    var status = Int(py=envelope["status"])
 
-    if _wants_stream(payload):
-        var stream_env = bridge.handle_chat_stream(
-            payload, auth_header, provider_module
-        )
-        var stream_status = Int(py=stream_env["status"])
-        if stream_status != 200:
-            return _build_error(
-                stream_status, String(py=stream_env["body"])
-            )
-        var source = PythonQueueSource(stream_env["handle"])
+    if status == 200 and _has_key(envelope, "handle"):
+        var source = PythonQueueSource(envelope["handle"])
         var resp = stream_response[PythonQueueSource](source^, 200)
         resp.headers.set("Content-Type", "text/event-stream")
         resp.headers.set("Cache-Control", "no-cache")
         resp.headers.set("X-Accel-Buffering", "no")
+        _apply_headers(resp, envelope)
         return resp^
 
-    var envelope = bridge.handle_chat(payload, auth_header, provider_module)
-
-    var status = Int(py=envelope["status"])
     var body_json = String(py=envelope["body"])
     if status == 200:
-        return _ok_json_from_string(body_json)
-    return _build_error(status, body_json)
-
-
-@always_inline
-def _wants_stream(payload: PythonObject) raises -> Bool:
-    if not _has_key(payload, "stream"):
-        return False
-    var s = String(py=payload["stream"])
-    return s == "True" or s == "true"
+        var ok_resp = _ok_json_from_string(body_json)
+        _apply_headers(ok_resp, envelope)
+        return ok_resp^
+    var err = _build_error(status, body_json)
+    _apply_headers(err, envelope)
+    return err^
 
 
 def _env_int(name: String, default: Int) -> Int:

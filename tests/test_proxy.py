@@ -55,7 +55,8 @@ class TestRoutingErrors:
             },
             headers=ROOT,
         )
-        assert response.status_code == 400
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "model_not_found"
         assert response.json()["error"]["message"] == "Unknown model: totally-unknown-model"
 
     def test_missing_api_key_is_not_unknown_model(self, client):

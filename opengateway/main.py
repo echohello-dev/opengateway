@@ -7,16 +7,26 @@ from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 import structlog
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from opengateway.auth import AuthService, VirtualKey
 from opengateway.config import get_settings
 from opengateway.errors import (
+    BudgetExceededError,
+    GatewayError,
+    InvalidJsonError,
+    InvalidRequestError,
+    ModelNotFoundError,
+    PermissionDeniedError,
     ProviderAdapterMissingError,
-    error_envelope,
-    error_type_for_status,
+    code_for_status,
+    openai_error_body,
+    retry_headers,
+    to_gateway_error,
+    upstream_stream_error_frame,
 )
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
@@ -105,6 +115,10 @@ async def _relay_chat_stream(
                     yield format_data_event(chunk)
         except StreamFallbackError as exc:
             on_mid_stream_error(exc)
+            # Headers are already sent: report the failure in-stream, in
+            # the Chat Completions shape, after any text already relayed.
+            yield upstream_stream_error_frame()
+            return
         except (GeneratorExit, asyncio.CancelledError):
             client_gone = True
             raise
@@ -129,33 +143,43 @@ app.add_middleware(HttpMetricsMiddleware)
 app.add_middleware(RequestIdMiddleware)
 
 
-def _error_message(detail: object) -> str:
-    if isinstance(detail, str) and detail:
-        return detail
-    return "invalid request"
-
-
-@app.exception_handler(HTTPException)
-async def openai_error_envelope(_request: Request, exc: HTTPException) -> JSONResponse:
-    """Match the Mojo bridge: ``{"error": {"message", "type"}}``."""
+def gateway_error_response(error: GatewayError) -> JSONResponse:
+    """Same body and headers as the Mojo bridge's ``error_response``."""
     return JSONResponse(
-        status_code=exc.status_code,
-        content=error_envelope(error_type_for_status(exc.status_code), _error_message(exc.detail)),
-        headers=exc.headers,
+        status_code=error.status,
+        content=openai_error_body(error),
+        headers=retry_headers(error),
     )
+
+
+@app.exception_handler(GatewayError)
+async def gateway_error_handler(_request: Request, exc: GatewayError) -> JSONResponse:
+    return gateway_error_response(exc)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """Framework errors (404 route, 405 method) get a coded envelope too."""
+    message = exc.detail if isinstance(exc.detail, str) and exc.detail else "invalid request"
+    error = GatewayError(message, code=code_for_status(exc.status_code))
+    response = gateway_error_response(error)
+    response.status_code = exc.status_code
+    for name, value in (exc.headers or {}).items():
+        response.headers[name] = value
+    return response
 
 
 async def _read_json_object(request: Request) -> dict[str, Any]:
     """Read a JSON object. Auth has already run, matching the bridge order."""
     raw = await request.body()
     if not raw:
-        raise HTTPException(status_code=400, detail="missing or empty field: model")
+        raise InvalidJsonError("empty request body")
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail="request body must be a JSON object") from exc
+        raise InvalidJsonError("request body must be a JSON object") from exc
     if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="request body must be a JSON object")
+        raise InvalidJsonError("request body must be a JSON object")
     return payload
 
 
@@ -171,7 +195,7 @@ async def metrics() -> Response:
     ``ENABLE_METRICS=false`` returns 404 and the middleware records nothing.
     """
     if not get_settings().enable_metrics:
-        return Response(status_code=404)
+        return gateway_error_response(GatewayError("Not Found", code="not_found"))
     payload, content_type = render_metrics()
     return Response(content=payload, headers={"Content-Type": content_type})
 
@@ -183,40 +207,31 @@ async def chat_completions(
     router: Router = Depends(get_router),
 ) -> Response:
     payload = await _read_json_object(request)
-    try:
-        _validate_request(payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _validate_request(payload)
     try:
         body = ChatCompletionRequest.model_validate(payload)
     except ValidationError as exc:
-        raise HTTPException(status_code=400, detail="invalid request body") from exc
+        raise InvalidRequestError("invalid request body") from exc
 
     if not virtual_key.has_model_access(body.model):
-        raise HTTPException(
-            status_code=403,
-            detail=f"model not allowed for this key: {body.model}",
-        )
+        raise PermissionDeniedError(f"model not allowed for this key: {body.model}")
 
     if not virtual_key.is_within_budget():
-        raise HTTPException(status_code=429, detail="budget exceeded")
+        raise BudgetExceededError("budget exceeded")
 
     # Same estimate and per-key RPM check as the Mojo bridge, and before
-    # provider resolution, so a capped or rate-limited key is 429 rather
-    # than 503 when the upstream key is unset.
+    # provider resolution, so a capped (402) or rate-limited (429) key is
+    # refused rather than 503 when the upstream key is unset.
     route, _resolved_module = resolve_route(body.model)
-    try:
-        _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
-        _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
-    except PermissionError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    _enforce_cost_cap(virtual_key.max_cost_usd, route, body.model_dump())
+    _enforce_rate_limit(virtual_key.key_id, virtual_key.rpm_limit)
 
     try:
         modules = router.resolve_modules(body.model)
     except ProviderNotConfiguredError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise to_gateway_error(exc) from exc
     if modules is None:
-        raise HTTPException(status_code=400, detail=f"Unknown model: {body.model}")
+        raise ModelNotFoundError(f"Unknown model: {body.model}")
 
     primary_module, fallback_module = modules
     request_body = body.model_dump()
@@ -233,7 +248,7 @@ async def chat_completions(
             first_chunk = await _anext_or_none(stream)
         except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
             await stream.aclose()
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise to_gateway_error(exc) from exc
         except (StreamFallbackError, RuntimeError) as exc:
             await stream.aclose()
             logger.warning(
@@ -243,7 +258,7 @@ async def chat_completions(
                 fallback=fallback_module,
                 error=str(exc),
             )
-            raise HTTPException(status_code=502, detail="upstream provider error") from exc
+            raise _upstream_error() from exc
 
         def _log_mid_stream(exc: StreamFallbackError) -> None:
             logger.warning(
@@ -275,7 +290,7 @@ async def chat_completions(
             fallback_module=fallback_module,
         )
     except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise to_gateway_error(exc) from exc
     except RuntimeError as exc:
         logger.warning(
             "upstream_chat_failed",
@@ -284,7 +299,7 @@ async def chat_completions(
             fallback=fallback_module,
             error=str(exc),
         )
-        raise HTTPException(status_code=502, detail="upstream provider error") from exc
+        raise _upstream_error() from exc
 
     if used_module != primary_module:
         logger.info(
@@ -298,6 +313,10 @@ async def chat_completions(
     record_usage_for(virtual_key.key_id, total_tokens)
     observe_tokens(body.model, total_tokens)
     return JSONResponse(content=envelope)
+
+
+def _upstream_error() -> GatewayError:
+    return GatewayError("upstream provider error", code="upstream_error")
 
 
 def cli() -> None:

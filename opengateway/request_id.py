@@ -1,18 +1,30 @@
-"""``X-Request-Id`` for the FastAPI dev server.
+"""Request ID headers for the FastAPI dev server (ADR-005 §5).
 
-flare's ``RequestId`` middleware already does this on the Mojo server:
-echo an inbound id, or generate ``req-`` plus a monotonic counter when
-the header is missing or empty. This module is the FastAPI counterpart.
-It is a raw ASGI wrapper so streaming responses are not buffered.
+Every response, including errors and streams, carries the same id in
+``x-request-id``, ``request-id`` and ``x-og-request-id``. An inbound
+``X-Request-Id`` is echoed unchanged; otherwise the id is ``req-`` plus a
+monotonic counter, matching flare's ``RequestId`` middleware on the Mojo
+server. This is a raw ASGI wrapper so streaming responses are not
+buffered.
+
+It also turns an unhandled exception into a coded ``500 internal_error``
+envelope, so even crashes carry an ``error.code`` and the request id.
 """
 
 from __future__ import annotations
 
+import json
 import time
 
+import structlog
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from opengateway.errors import GatewayError, openai_error_body, retry_headers
+
+logger = structlog.get_logger()
+
 _HEADER = b"x-request-id"
+REQUEST_ID_HEADERS: tuple[bytes, ...] = (b"x-request-id", b"request-id", b"x-og-request-id")
 
 
 def request_id_from_headers(headers: list[tuple[bytes, bytes]]) -> str:
@@ -23,8 +35,16 @@ def request_id_from_headers(headers: list[tuple[bytes, bytes]]) -> str:
     return f"req-{time.perf_counter_ns()}"
 
 
+def with_request_id(
+    headers: list[tuple[bytes, bytes]], request_id: bytes
+) -> list[tuple[bytes, bytes]]:
+    """Replace any request-id headers with the three canonical ones."""
+    kept = [(key, value) for key, value in headers if key.lower() not in REQUEST_ID_HEADERS]
+    return kept + [(name, request_id) for name in REQUEST_ID_HEADERS]
+
+
 class RequestIdMiddleware:
-    """Set ``X-Request-Id`` on every HTTP response."""
+    """Set the request id headers on every HTTP response."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -38,13 +58,29 @@ class RequestIdMiddleware:
         inbound = raw_headers if isinstance(raw_headers, list) else []
         request_id = request_id_from_headers(inbound)
         encoded = request_id.encode("latin-1")
+        started = False
 
         async def send_wrapper(message: Message) -> None:
+            nonlocal started
             if message["type"] == "http.response.start":
-                existing = message.get("headers", [])
-                headers = [(key, value) for key, value in existing if key.lower() != _HEADER]
-                headers.append((_HEADER, encoded))
+                started = True
+                headers = with_request_id(list(message.get("headers", [])), encoded)
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_wrapper)
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            if started:
+                raise
+            logger.exception("unhandled_error", request_id=request_id)
+            await _send_internal_error(send_wrapper)
+
+
+async def _send_internal_error(send: Send) -> None:
+    error = GatewayError("internal error", code="internal_error")
+    body = json.dumps(openai_error_body(error)).encode()
+    headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+    headers += [(k.encode(), v.encode()) for k, v in retry_headers(error).items()]
+    await send({"type": "http.response.start", "status": error.status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})

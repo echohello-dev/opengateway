@@ -22,9 +22,11 @@ flowchart TD
 
 Both servers implement the same endpoint contract, share the same
 provider adapters, and share the same auth and config layers. Both
-set `X-Request-Id` on every HTTP response: the Mojo server through
-flare's `RequestId` middleware, and the FastAPI server by echoing an
-inbound id or generating `req-` plus a monotonic counter. See
+set the same request id in `X-Request-Id`, `Request-Id` and
+`X-OG-Request-Id` on every HTTP response: the Mojo server through
+flare's `RequestId` middleware plus `AppShell`, and the FastAPI server
+by echoing an inbound id or generating `req-` plus a monotonic counter.
+See
 [docs/configuration.md](configuration.md#request-id). A
 deployment chooses one or the other at startup: production ships the
 Mojo static binary as the image entrypoint (`Dockerfile`), while
@@ -161,14 +163,13 @@ and the logic in one place (Python), avoiding drift between the
 two servers.
 
 Chat failures use one envelope on both servers:
-`{"error": {"message": "<text>", "type": "<kind>"}}`.
-The kinds and status codes are listed in
-[docs/configuration.md](configuration.md#error-responses).
-A matched provider with no API key is HTTP 503 `configuration_error`
-on both servers, including when `stream` is true. The message is
-`no API key configured for provider <module>`. A routed model whose
-primary adapter module is not installed is also 503
-`configuration_error` on both servers, including when `stream` is true.
+`{"error": {"message": "<text>", "type": "<kind>", "param": null, "code": "<code>"}}`.
+`opengateway/errors.py` owns the stable code table, the retry headers
+and the dialect-native envelope builders (OpenAI, Anthropic, Gemini).
+The Mojo handler passes the raw body and `Authorization` header to
+`bridge.handle_chat_completions`, which authenticates before it parses
+the body. The codes, statuses and retry rules are listed in
+[docs/errors.md](errors.md).
 
 ## Deployment shapes
 

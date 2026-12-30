@@ -3,6 +3,11 @@
 Serves POST /v1/chat/completions as a chunked text/event-stream with a
 small delay between frames so the client-side streaming behaviour is
 observable end-to-end.
+
+A model whose name contains ``midstream-fail`` streams one frame and
+then drops the connection without the chunked terminator, so tests can
+exercise the gateway's in-stream error event (issue #127). ``DELAY_S``
+can be set to 0 by in-process tests.
 """
 
 from __future__ import annotations
@@ -12,9 +17,8 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9100
-
 TOKENS = ["Hello", ", streaming", " world", "!"]
+DELAY_S = 0.25
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -62,6 +66,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = f"data: {json.dumps(obj)}\n\n".encode()
             return f"{len(payload):x}\r\n".encode() + payload + b"\r\n"
 
+        fail_mid_stream = "midstream-fail" in str(body.get("model", ""))
         for token in TOKENS:
             chunk = {
                 "id": "chatcmpl-mock",
@@ -78,7 +83,11 @@ class Handler(BaseHTTPRequestHandler):
             }
             self.wfile.write(frame(chunk))
             self.wfile.flush()
-            time.sleep(0.25)
+            if fail_mid_stream:
+                # Truncated chunked body: the client sees a protocol error.
+                self.close_connection = True
+                return
+            time.sleep(DELAY_S)
 
         done = b"data: [DONE]\n\n"
         self.wfile.write(f"{len(done):x}\r\n".encode() + done + b"\r\n")
@@ -90,6 +99,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9100
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"mock upstream on 127.0.0.1:{PORT}", flush=True)
     server.serve_forever()
