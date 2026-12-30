@@ -20,7 +20,9 @@ Custom IDs start with `hosted_` and require a base URL. A missing primary key re
 
 ## Default endpoints
 
-Each ID links to provider documentation. Defaults select one service or region, including DashScope international, BytePlus Singapore and OVHcloud AI Routers in GRA. Confirm residency before use. Tests exercise the shared Chat Completions contract offline. Model availability, tools, sampling options and SSE support vary.
+Each ID links to provider documentation. Defaults select one service or region, including DashScope international, BytePlus Singapore, OVHcloud AI Routers in GRA, Volcano Engine Ark in Beijing, Tencent TokenHub in Singapore and QwenCloud in Singapore. Confirm residency and terms of use before use: some providers limit use to research, their own clients or non-resale. Tests exercise the shared Chat Completions contract offline. Model availability, tools, sampling options and SSE support vary.
+
+[Provider verification](provider-verification.md) records auth, request, streaming and limitation notes for the rows checked against official pages. The gateway forwards the request body unchanged but not client headers, so providers that need extra headers are not registered.
 
 | Route ID and reference | API root |
 |---|---|
@@ -127,7 +129,7 @@ Each ID links to provider documentation. Defaults select one service or region, 
 
 Snapshot on 29 December 2026 from [T - TrueFoundry](https://www.truefoundry.com/docs/ai-gateway/supported-providers), [B - Bifrost](https://docs.getbifrost.ai/providers/supported-providers/overview), [V - Vercel AI Gateway](https://vercel.com/ai-gateway/models/providers), [C - Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/), [L - LiteLLM](https://docs.litellm.ai/docs/providers). Only public names were used for discovery. The 230 rows group common spelling and service aliases, including Google AI Studio under Gemini. Some directories also name frameworks, custom endpoints and product variants. A listing indicates discovery only.
 
-Route IDs identify configured integrations. Other entries give a first backlog triage, not a capability assessment. Check chat spec means verify an official endpoint, authentication and response contract before adding a default. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Separate work covers local runtimes and Anthropic.
+Route IDs identify configured integrations. The other labels are gaps, explained in [provider verification](provider-verification.md#outcomes). Custom root, Needs adapter, Not chat completions, Local runtime, No public API and Unverified come from official pages read on 30 December 2026. Native / account covers credentials, tenant routing or API translation. Speech, media and retrieval / agents need separate operations. Separate work covers local runtimes and Anthropic. Those last labels are first backlog triage, not a capability assessment.
 
 | Public name | Catalogues | Route or follow-up |
 |---|---|---|
