@@ -86,12 +86,19 @@ HOSTED_BASE_URLS = {
     "subconscious": "https://api.subconscious.dev/v1",
     "subq": "https://api.subq.ai/v1",
     "synthetic": "https://api.synthetic.new/v1",
+    "tencent": "https://tokenhub-intl.tencentcloudmaas.com/v1",
+    "tensormesh": "https://serverless.tensormesh.ai/v1",
+    "thinking_machines": "https://serving.thinkingmachines.dev/prod/oai/api/v1",
     "together": "https://api.together.ai/v1",
+    "upstage": "https://api.upstage.ai/v1",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
     "wafer": "https://pass.wafer.ai/v1",
+    "wally": "https://inference.runanywhere.ai/v1",
     "xai": "https://api.x.ai/v1",
+    "xiaomi": "https://api.xiaomimimo.com/v1",
     "zai": "https://api.z.ai/api/paas/v4",
+    "zerogpu": "https://api.herogpu.com/v1",
 }
 
 

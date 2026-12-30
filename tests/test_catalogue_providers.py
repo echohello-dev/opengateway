@@ -66,6 +66,13 @@ API_ROOTS = {
     "streamlake": "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
     "subconscious": "https://api.subconscious.dev/v1",
     "subq": "https://api.subq.ai/v1",
+    "tencent": "https://tokenhub-intl.tencentcloudmaas.com/v1",
+    "tensormesh": "https://serverless.tensormesh.ai/v1",
+    "thinking_machines": "https://serving.thinkingmachines.dev/prod/oai/api/v1",
+    "upstage": "https://api.upstage.ai/v1",
+    "wally": "https://inference.runanywhere.ai/v1",
+    "xiaomi": "https://api.xiaomimimo.com/v1",
+    "zerogpu": "https://api.herogpu.com/v1",
 }
 
 PEER = "groq"

@@ -109,12 +109,19 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`subconscious`](https://docs.subconscious.dev/api-reference/chat-completions) | `https://api.subconscious.dev/v1` |
 | [`subq`](https://docs.subq.ai/endpoints/chat-completions-api) | `https://api.subq.ai/v1` |
 | [`synthetic`](https://dev.synthetic.new/docs/api/overview) | `https://api.synthetic.new/v1` |
+| [`tencent`](https://www.tencentcloud.com/document/product/1300/78939) | `https://tokenhub-intl.tencentcloudmaas.com/v1` |
+| [`tensormesh`](https://inference.docs.tensormesh.ai/account-and-api-keys) | `https://serverless.tensormesh.ai/v1` |
+| [`thinking_machines`](https://tinker-docs.thinkingmachines.ai/tinker/serving/quickstart/) | `https://serving.thinkingmachines.dev/prod/oai/api/v1` |
 | [`together`](https://docs.together.ai/docs/inference/sdk-integrations) | `https://api.together.ai/v1` |
+| [`upstage`](https://console.upstage.ai/api/chat) | `https://api.upstage.ai/v1` |
 | [`vercel`](https://vercel.com/docs/ai-gateway) | `https://ai-gateway.vercel.sh/v1` |
 | [`volcengine`](https://docs.volcengine.com/docs/ark/base-url-and-authentication?lang=zh) | `https://ark.cn-beijing.volces.com/api/v3` |
 | [`wafer`](https://docs.wafer.ai/serverless) | `https://pass.wafer.ai/v1` |
+| [`wally`](https://docs.runanywhere.ai/wally-cloud/api) | `https://inference.runanywhere.ai/v1` |
 | [`xai`](https://docs.x.ai/developers/rest-api-reference/inference/chat) | `https://api.x.ai/v1` |
+| [`xiaomi`](https://mimo.mi.com/llms-full.txt) | `https://api.xiaomimimo.com/v1` |
 | [`zai`](https://docs.z.ai/guides/overview/quick-start) | `https://api.z.ai/api/paas/v4` |
+| [`zerogpu`](https://docs.zerogpu.ai/api-reference/models/gpt-oss-20b) | `https://api.herogpu.com/v1` |
 
 ## Public catalogue crosswalk
 
@@ -329,28 +336,28 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Synthetic | L | `synthetic` |
 | Tako | V | Not chat completions |
 | Telnyx | V | Speech |
-| Tencent Cloud | V | Check chat spec |
-| Tencent TokenHub | L | Check chat spec |
-| Tensormesh | L | Check chat spec |
-| Thinking Machines | V | Check chat spec |
+| Tencent Cloud | V | `tencent` |
+| Tencent TokenHub | L | `tencent` |
+| Tensormesh | L | `tensormesh` |
+| Thinking Machines | V | `thinking_machines` |
 | Together AI | T V L | `together` |
 | Topaz Labs | V L | Media |
 | Triton Inference Server | L | Separate work |
-| TypeSafe | T B V | Check chat spec |
-| Upstage | V | Check chat spec |
-| v0 | L | Check chat spec |
+| TypeSafe | T B V | Not chat completions |
+| Upstage | V | `upstage` |
+| v0 | L | No public API |
 | Valkey - Vector Store | L | Retrieval / agents |
 | Vercel AI Gateway | L | `vercel` |
 | vLLM | B L | Separate work |
-| Volcano Engine (Volcengine) | L | Check chat spec |
+| Volcano Engine (Volcengine) | L | `volcengine` |
 | Voyage AI by MongoDB | V L | Retrieval / agents |
 | Wafer | T B V | `wafer` |
-| Wally | L | Check chat spec |
+| Wally | L | `wally` |
 | WatsonX | L | Native / account |
 | xAI | T B V C L | `xai` |
-| Xiaomi | V | Check chat spec |
-| Xiaomi MiMo | L | Check chat spec |
+| Xiaomi | V | `xiaomi` |
+| Xiaomi MiMo | L | `xiaomi` |
 | Xinference [Xorbits Inference] | L | Separate work |
 | Z.AI | V L | `zai` |
-| ZeroGPU | L | Check chat spec |
-| Zoom AI Services | L | Check chat spec |
+| ZeroGPU | L | `zerogpu` |
+| Zoom AI Services | L | Not chat completions |
