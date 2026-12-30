@@ -57,6 +57,15 @@ API_ROOTS = {
     "qwencloud": "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
     "reflection": "https://api.reflection.ai/openai/v1",
     "refuseless": "https://api.refuseless.com/v1",
+    "reka": "https://api.reka.ai/v1",
+    "relace": "https://models.relace.ai/v1",
+    "resetdata": "https://api.resetdata.ai/api/v1",
+    "sail": "https://api.sailresearch.com/v1",
+    "sakana": "https://api.sakana.ai/v1",
+    "scx": "https://api.scx.ai/v1",
+    "streamlake": "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
+    "subconscious": "https://api.subconscious.dev/v1",
+    "subq": "https://api.subq.ai/v1",
 }
 
 PEER = "groq"

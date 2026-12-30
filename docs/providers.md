@@ -94,11 +94,20 @@ Each ID links to provider documentation. Defaults select one service or region, 
 | [`qwencloud`](https://docs.qwencloud.com/api-reference/chat/openai-chat) | `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1` |
 | [`reflection`](https://developers.reflection.ai/openai-compatibility) | `https://api.reflection.ai/openai/v1` |
 | [`refuseless`](https://docs.refuseless.com/introduction) | `https://api.refuseless.com/v1` |
+| [`reka`](https://docs.reka.ai/chat/overview.md) | `https://api.reka.ai/v1` |
+| [`relace`](https://docs.relace.ai/docs/open-models/quickstart) | `https://models.relace.ai/v1` |
+| [`resetdata`](https://docs.resetdata.ai/get-started/authentication/) | `https://api.resetdata.ai/api/v1` |
+| [`sail`](https://docs.sailresearch.com/quickstart) | `https://api.sailresearch.com/v1` |
+| [`sakana`](https://console.sakana.ai/models?model=sakana-namazu) | `https://api.sakana.ai/v1` |
 | [`sambanova`](https://docs.sambanova.ai/docs/api-reference/chat-completions/create-chat-based-completion) | `https://api.sambanova.ai/v1` |
 | [`sarvam`](https://docs.sarvam.ai/api-reference/authentication) | `https://api.sarvam.ai/v1` |
 | [`scaleway`](https://www.scaleway.com/en/docs/generative-apis/api-cli/using-chat-api/) | `https://api.scaleway.ai/v1` |
+| [`scx`](https://platform.scx.ai/docs/guides/endpoints-and-limits) | `https://api.scx.ai/v1` |
 | [`siliconflow`](https://docs.siliconflow.com/en/usercases/how-to-use-sillytavern-with-siliconflow-apis) | `https://api.siliconflow.com/v1` |
 | [`stepfun`](https://platform.stepfun.ai/cookbook/step-5-vision-structured) | `https://api.stepfun.ai/v1` |
+| [`streamlake`](https://www.streamlake.ai/document/DOC/mj9z6fh8lxn87i86jrp) | `https://vanchin.streamlake.ai/api/gateway/v1/endpoints` |
+| [`subconscious`](https://docs.subconscious.dev/api-reference/chat-completions) | `https://api.subconscious.dev/v1` |
+| [`subq`](https://docs.subq.ai/endpoints/chat-completions-api) | `https://api.subq.ai/v1` |
 | [`synthetic`](https://dev.synthetic.new/docs/api/overview) | `https://api.synthetic.new/v1` |
 | [`together`](https://docs.together.ai/docs/inference/sdk-integrations) | `https://api.together.ai/v1` |
 | [`vercel`](https://vercel.com/docs/ai-gateway) | `https://ai-gateway.vercel.sh/v1` |
@@ -287,22 +296,22 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Recursive | V | No public API |
 | Reflection | V | `reflection` |
 | Refuseless | L | `refuseless` |
-| Reka | L | Check chat spec |
-| Relace | V | Check chat spec |
+| Reka | L | `reka` |
+| Relace | V | `relace` |
 | Replicate | B C L | Native / account |
 | Resemble AI | T | Speech |
-| ResetData | L | Check chat spec |
+| ResetData | L | `resetdata` |
 | Ringg.AI | T | Speech |
 | Runware | B V | Media |
 | Runway ML | B L | Media |
-| Sail Research | V | Check chat spec |
-| Sakana AI | V | Check chat spec |
+| Sail Research | V | `sail` |
+| Sakana AI | V | `sakana` |
 | SambaNova | T L | `sambanova` |
 | SAP Generative AI Hub | L | Native / account |
 | Sarvam AI | B L | `sarvam` |
-| ScaleDown | V L | Check chat spec |
+| ScaleDown | V L | Not chat completions |
 | Scaleway | L | `scaleway` |
-| SCX.ai | T V L | Check chat spec |
+| SCX.ai | T V L | `scx` |
 | Self-Hosted | T | Separate work |
 | SGLang | B | Separate work |
 | SiliconFlow | T | `siliconflow` |
@@ -310,15 +319,15 @@ Route IDs identify configured integrations. Other entries give a first backlog t
 | Snowflake Cortex | T L | Native / account |
 | Soniox | B L | Speech |
 | Stability AI | L | Media |
-| Stealth | V | Check chat spec |
+| Stealth | V | Unverified |
 | StepFun | V | `stepfun` |
 | Strands Decider | L | Retrieval / agents |
-| StreamLake | V L | Check chat spec |
-| Subconscious | V | Check chat spec |
-| SubQ | T | Check chat spec |
-| Subquadratic | V | Check chat spec |
+| StreamLake | V L | `streamlake` |
+| Subconscious | V | `subconscious` |
+| SubQ | T | `subq` |
+| Subquadratic | V | `subq` |
 | Synthetic | L | `synthetic` |
-| Tako | V | Check chat spec |
+| Tako | V | Not chat completions |
 | Telnyx | V | Speech |
 | Tencent Cloud | V | Check chat spec |
 | Tencent TokenHub | L | Check chat spec |
