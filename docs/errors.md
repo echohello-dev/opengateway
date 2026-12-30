@@ -63,6 +63,7 @@ dialects.
 | `key_expired` | 403 | no | `permission_error` | *Reserved.* The key has expired. |
 | `price_unavailable` | 403 | no | `permission_error` | *Reserved.* A cost-governed key asked for a model with no known price. |
 | `model_not_found` | 404 | no | `invalid_request_error` | No route or provider serves the model. |
+| `invalid_strategy` | 400 | no | `invalid_request_error` | A routing strategy definition is invalid or unsupported. |
 | `not_found` | 404 | no | `invalid_request_error` | No such endpoint. |
 | `method_not_allowed` | 405 | no | `invalid_request_error` | The endpoint exists but does not accept this HTTP method. |
 | `review_required` | 409 | no | `invalid_request_error` | *Reserved.* An operator has to review the request before it runs. |

@@ -36,6 +36,7 @@ from opengateway.errors import (
     to_gateway_error,
     upstream_stream_error_frame,
 )
+from opengateway.failover import parse_max_attempts_header
 from opengateway.fidelity import (
     FIDELITY_HEADER,
     StructuredOutputRequirement,
@@ -409,6 +410,7 @@ async def chat_completions(
             request.headers.get("x-og-provider"),
             request.headers.get("x-og-provider-order"),
         )
+        max_attempts = parse_max_attempts_header(request.headers.get("x-og-max-attempts"))
         enforce_workspace_active()
         resolved = None
         resolution_error: ModelNotFoundError | None = None
@@ -417,6 +419,8 @@ async def chat_completions(
                 body.model,
                 provider_allow=allow,
                 provider_order=preference,
+                request_body=payload,
+                key_models=virtual_key.models,
             )
         except ModelNotFoundError as exc:
             resolution_error = exc
@@ -447,7 +451,7 @@ async def chat_completions(
         # Fidelity negotiation runs before provider dispatch, so strict
         # refusals (422) and invalid policy headers (400) are plain JSON even
         # for streaming requests.
-        capabilities = capabilities_for(body.model, primary_module)
+        capabilities = capabilities_for(resolved.selected_model or body.model, primary_module)
         negotiation = negotiate_request(requested_body, capabilities, policy)
         request_body = negotiation.body
         response_headers = dict(negotiation.headers())
@@ -474,6 +478,7 @@ async def chat_completions(
                 providers=targets,
                 attempts=trace.attempts,
                 workspace_id=virtual_key.workspace_id,
+                max_attempts=max_attempts,
             )
             try:
                 first_chunk = await _anext_or_none(stream)
@@ -530,6 +535,7 @@ async def chat_completions(
                 providers=targets,
                 attempts=trace.attempts,
                 workspace_id=virtual_key.workspace_id,
+                max_attempts=max_attempts,
             )
         except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
             raise to_gateway_error(exc) from exc
@@ -743,6 +749,183 @@ async def list_workload_identities(
     except Exception as exc:
         raise _management_error(exc) from exc
     return {"principals": principals}
+
+
+async def _read_optional_json_object(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise InvalidJsonError("request body must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise InvalidJsonError("request body must be a JSON object")
+    return payload
+
+
+@app.get("/admin/v1/strategies")
+async def list_routing_strategies(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import list_strategies
+
+    return {"strategies": list_strategies()}
+
+
+@app.post("/admin/v1/strategies")
+async def create_routing_strategy(
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    from opengateway.routers import create_strategy
+
+    payload = await _read_json_object(request)
+    strategy = create_strategy(payload)
+    return JSONResponse(status_code=201, content={"strategy": strategy})
+
+
+@app.get("/admin/v1/strategies/{strategy_id}")
+async def get_routing_strategy(
+    strategy_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import get_strategy
+
+    return {"strategy": get_strategy(strategy_id)}
+
+
+@app.put("/admin/v1/strategies/{strategy_id}")
+async def update_routing_strategy(
+    strategy_id: str,
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import update_strategy
+
+    payload = await _read_json_object(request)
+    return {"strategy": update_strategy(strategy_id, payload)}
+
+
+@app.delete("/admin/v1/strategies/{strategy_id}")
+async def delete_routing_strategy(
+    strategy_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import delete_strategy
+
+    return delete_strategy(strategy_id)
+
+
+@app.get("/admin/v1/routers")
+async def list_routing_routers(
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import list_routers
+
+    return {"routers": list_routers()}
+
+
+@app.post("/admin/v1/routers")
+async def create_routing_router(
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> JSONResponse:
+    from opengateway.routers import create_router
+
+    payload = await _read_json_object(request)
+    router = create_router(payload)
+    return JSONResponse(status_code=201, content={"router": router})
+
+
+@app.post("/admin/v1/routers/{router_id:path}/explain")
+async def explain_routing_router_admin(
+    router_id: str,
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    return await _explain_router_request(router_id, request)
+
+
+@app.get("/admin/v1/routers/{router_id:path}/explain")
+async def explain_routing_router_admin_get(
+    router_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import explain_router
+
+    return explain_router(router_id)
+
+
+@app.post("/v1/routers/{router_id:path}/explain")
+async def explain_routing_router(
+    router_id: str,
+    request: Request,
+    virtual_key: VirtualKey = Depends(get_virtual_key),
+) -> dict[str, Any]:
+    return await _explain_router_request(
+        router_id,
+        request,
+        key_models=virtual_key.models,
+    )
+
+
+async def _explain_router_request(
+    router_id: str,
+    request: Request,
+    *,
+    key_models: list[str] | None = None,
+) -> dict[str, Any]:
+    from opengateway.routers import explain_router
+
+    payload = await _read_optional_json_object(request)
+    raw_request = payload.get("request")
+    request_body = raw_request if isinstance(raw_request, dict) else payload or None
+    allow = payload.get("provider_allow")
+    order = payload.get("provider_order")
+    provider_allow = tuple(str(item) for item in allow) if isinstance(allow, list) else None
+    provider_order = tuple(str(item) for item in order) if isinstance(order, list) else None
+    dialect = payload.get("dialect")
+    return explain_router(
+        router_id,
+        dialect=dialect if isinstance(dialect, str) and dialect else "openai",
+        request_body=request_body,
+        provider_allow=provider_allow,
+        provider_order=provider_order,
+        key_models=key_models,
+    )
+
+
+@app.get("/admin/v1/routers/{router_id:path}")
+async def get_routing_router(
+    router_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import get_router
+
+    return {"router": get_router(router_id)}
+
+
+@app.put("/admin/v1/routers/{router_id:path}")
+async def update_routing_router(
+    router_id: str,
+    request: Request,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import update_router
+
+    payload = await _read_json_object(request)
+    return {"router": update_router(router_id, payload)}
+
+
+@app.delete("/admin/v1/routers/{router_id:path}")
+async def delete_routing_router(
+    router_id: str,
+    _admin: VirtualKey = Depends(get_admin_key),
+) -> dict[str, Any]:
+    from opengateway.routers import delete_router
+
+    return delete_router(router_id)
 
 
 def _upstream_error() -> GatewayError:

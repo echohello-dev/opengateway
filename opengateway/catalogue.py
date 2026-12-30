@@ -172,6 +172,7 @@ class ResolvedModel:
     provider_order: tuple[str, ...]
     provider_order_override: tuple[str, ...] | None
     trust: str
+    selected_model: str | None = None
 
     @property
     def targets(self) -> tuple[ProviderTarget, ...]:
@@ -1048,6 +1049,14 @@ def build_catalogue(settings: Settings | None = None) -> Catalogue:
     for raw in settings.models:
         if not isinstance(raw, dict):
             raise ValueError("MODELS_JSON entries must be objects")
+        if (
+            raw.get("type") == "router"
+            or raw.get("router") is True
+            or ("strategy" in raw and "members" in raw and "routes" not in raw)
+        ):
+            # Router model IDs are loaded by opengateway.routers; they are
+            # synthetic IDs, not concrete model routes.
+            continue
         entry = _parse_model_entry(raw, specs)
         alias_of = raw.get("alias_of")
         if alias_of is not None:
@@ -1258,6 +1267,108 @@ def _resolve_synthetic(
     raise ModelNotFoundError(f"Unknown model: {requested}")
 
 
+def _resolve_router_model(
+    requested: str,
+    *,
+    dialect: str,
+    settings: Settings,
+    catalogue: Catalogue,
+    provider_allow: tuple[str, ...] | None,
+    provider_order: tuple[str, ...] | None,
+    request_body: Mapping[str, Any] | None,
+    key_models: list[str] | None,
+) -> ResolvedModel | None:
+    from opengateway.routers import evaluate_router, lookup_router
+
+    router = lookup_router(requested, settings=settings)
+    if router is None:
+        return None
+    if not router.enabled:
+        raise ModelNotFoundError(f"Router disabled: {requested}")
+    evaluation = evaluate_router(
+        router.id,
+        dialect=dialect,
+        settings=settings,
+        catalogue=catalogue,
+        request_body=request_body,
+        provider_allow=provider_allow,
+        provider_order=provider_order,
+        key_models=key_models,
+    )
+    if not evaluation.ranked:
+        raise ModelNotFoundError(f"No qualifying member for router: {requested}")
+
+    offers: list[ProviderOffer] = []
+    seen: set[tuple[str, str, str]] = set()
+    for member in evaluation.ranked:
+        for offer in member.offers:
+            key = (offer.provider, offer.module, offer.upstream_model)
+            if key in seen:
+                continue
+            seen.add(key)
+            offers.append(offer)
+    if not offers:
+        raise ModelNotFoundError(f"No qualifying member for router: {requested}")
+
+    selected = evaluation.ranked[0]
+    selected_route = selected.entry.routes.get(dialect)
+    first_offer = selected.representative_offer
+    input_price = (
+        selected_route.input_price_per_1k
+        if selected_route is not None and selected_route.input_price_per_1k is not None
+        else first_offer.input_price_per_1k
+    )
+    output_price = (
+        selected_route.output_price_per_1k
+        if selected_route is not None and selected_route.output_price_per_1k is not None
+        else first_offer.output_price_per_1k
+    )
+    route = ModelRoute(
+        dialect=dialect,
+        providers=tuple(offers),
+        context_window=selected_route.context_window if selected_route is not None else None,
+        max_output_tokens=(
+            selected_route.max_output_tokens if selected_route is not None else None
+        ),
+        input_price_per_1k=input_price,
+        output_price_per_1k=output_price,
+    )
+    member_aliases: list[str] = list(router.aliases)
+    for member in evaluation.ranked:
+        for identifier in member.entry.all_ids:
+            if identifier != router.id and identifier not in member_aliases:
+                member_aliases.append(identifier)
+    synthetic_entry = ModelEntry(
+        id=router.id,
+        aliases=tuple(member_aliases),
+        enabled=True,
+        listed=router.listed,
+        trust=(
+            TRUST_UNREVIEWED
+            if any(member.entry.trust == TRUST_UNREVIEWED for member in evaluation.ranked)
+            else TRUST_REVIEWED
+        ),
+        custom=False,
+        routes={},
+        source="router",
+        legacy_rule=None,
+    )
+    provider_order_ids = tuple(offer.provider for offer in offers)
+    return ResolvedModel(
+        requested=requested,
+        canonical_id=router.id,
+        dialect=dialect,
+        entry=synthetic_entry,
+        route=route,
+        offers=tuple(offers),
+        all_offers=tuple(offers),
+        provider_order=provider_order_ids,
+        provider_order_override=None,
+        trust=synthetic_entry.trust,
+        selected_model=selected.entry.id,
+    )
+
+
 def resolve_model(
     requested: str,
     *,
@@ -1268,12 +1379,26 @@ def resolve_model(
     catalogue: Catalogue | None = None,
     settings: Settings | None = None,
     for_request_id: bool = True,
+    request_body: Mapping[str, Any] | None = None,
+    key_models: list[str] | None = None,
 ) -> ResolvedModel:
     """Resolve a caller model ID to ordered provider attempts for a dialect."""
     settings = settings or get_settings()
     catalogue = catalogue or build_catalogue(settings)
     if not isinstance(requested, str) or not requested:
         raise ModelNotFoundError("Unknown model: ")
+    router_resolved = _resolve_router_model(
+        requested,
+        dialect=dialect,
+        settings=settings,
+        catalogue=catalogue,
+        provider_allow=provider_allow,
+        provider_order=provider_order,
+        request_body=request_body,
+        key_models=key_models,
+    )
+    if router_resolved is not None:
+        return router_resolved
     entry = catalogue.find(requested)
     if entry is not None and entry.source == "builtin" and default_module:
         entry = None

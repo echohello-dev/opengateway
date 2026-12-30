@@ -34,6 +34,14 @@ from opengateway.catalogue import (
 )
 from opengateway.config import RouteRule, get_settings
 from opengateway.errors import ProviderNotConfiguredError
+from opengateway.failover import (
+    CONTINUATION_MAX_RETRIES,
+    classify_failure,
+    effective_targets,
+    is_continuation_request,
+    is_fallback_error,
+    validate_max_attempts,
+)
 from opengateway.providers.base import BaseProvider
 
 logger = logging.getLogger("opengateway.mojo_bridge.routing")
@@ -88,6 +96,50 @@ def resolve_route(model: str, default_module: str = "") -> tuple[RouteRule | Non
     """
     settings = get_settings()
     catalogue = build_catalogue(settings)
+    try:
+        from opengateway.routers import evaluate_router, lookup_router
+
+        router = lookup_router(model, settings=settings)
+    except Exception:
+        router = None
+    if router is not None:
+        if not router.enabled:
+            return None, ""
+        try:
+            evaluation = evaluate_router(
+                router.id,
+                dialect="openai",
+                settings=settings,
+                catalogue=catalogue,
+            )
+        except Exception:
+            return None, ""
+        if not evaluation.ranked:
+            return None, ""
+        selected = evaluation.ranked[0]
+        offer = selected.representative_offer
+        route = selected.entry.routes.get("openai")
+        input_price = route.input_price_per_1k if route is not None else None
+        if input_price is None:
+            input_price = offer.input_price_per_1k or 0.0
+        output_price = route.output_price_per_1k if route is not None else None
+        if output_price is None:
+            output_price = offer.output_price_per_1k or 0.0
+        fallback: str | None = None
+        if len(selected.offers) > 1:
+            fallback = selected.offers[1].provider
+        elif len(evaluation.ranked) > 1:
+            fallback = evaluation.ranked[1].representative_offer.provider
+        constructed = RouteRule(
+            model=model,
+            primary=offer.provider,
+            fallback=fallback,
+            input_price_per_1k=input_price,
+            output_price_per_1k=output_price,
+            max_output_tokens=route.max_output_tokens if route is not None else None,
+        )
+        return constructed, offer.module
+
     for rule in settings.routes:
         if rule.model == model:
             provider = provider_id_for(rule.primary)
@@ -265,35 +317,12 @@ def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
 
 
 def is_retryable_error(exc: BaseException) -> bool:
-    """True for failures where a same-request retry against another
-    provider is likely to succeed.
+    """True when ``exc`` is one of the ADR-007 fallback failure classes.
 
-    Covers the canonical transient set: 5xx upstream, 429 too-many-
-    requests, and transport-level connection / timeout errors. 4xx
-    other than 429 (auth, validation, schema) are *not* retryable.
-    The request is broken, not the provider.
-
-    httpx 0.28 ``ConnectTimeout`` subclasses ``TimeoutException`` only,
-    not ``ConnectError``. ``ReadError`` and ``WriteError`` subclass
-    ``NetworkError``, not ``ConnectError``. Listing the bases (plus
-    those two network errors) matches the documented connection /
-    timeout contract. ``CloseError`` stays out: it can fire while
-    releasing a connection after the response was already received.
+    Classification is structured only (exception type, HTTP status,
+    structured upstream error code/type), never message text.
     """
-    if isinstance(exc, httpx.HTTPStatusError):
-        status = exc.response.status_code
-        return status >= 500 or status == 429
-    return isinstance(
-        exc,
-        (
-            httpx.ConnectError,
-            httpx.ReadError,
-            httpx.WriteError,
-            httpx.TimeoutException,
-            httpx.RemoteProtocolError,
-            ConnectionError,
-        ),
-    )
+    return is_fallback_error(exc)
 
 
 # ── Fallback orchestration ────────────────────────────────────────────────
@@ -474,6 +503,7 @@ def _note_attempt(
     outcome: str,
     started: float,
     error: BaseException | None = None,
+    failure_class: str | None = None,
 ) -> None:
     """Append one provider attempt to a trace recorder's list."""
     if attempts is None:
@@ -493,6 +523,8 @@ def _note_attempt(
             else "upstream_error"
         )
         entry["error"] = (f"{type(error).__name__}: {error}")[:300]
+    if failure_class is not None:
+        entry["failure_class"] = failure_class
     attempts.append(entry)
 
 
@@ -550,8 +582,10 @@ async def chat_with_fallback(
     providers: Sequence[ProviderTarget] | None = None,
     workspace_id: str | None = None,
     attempts: list[dict[str, Any]] | None = None,
+    max_attempts: int | None = None,
+    continuation: bool | None = None,
 ) -> tuple[_OpenAIEnvelope, str]:
-    """Run providers in order, falling back once per retryable failure.
+    """Run providers in order with ADR-007 failure classes and attempt caps.
 
     Returns ``(openai_envelope, used_module)``. When ``attempts`` is
     supplied, each provider attempt is appended for the trace store. The
@@ -560,79 +594,111 @@ async def chat_with_fallback(
     """
     import time
 
+    settings = get_settings()
+    cap = validate_max_attempts(
+        max_attempts if max_attempts is not None else settings.max_native_attempts
+    )
     targets = (
         tuple(providers)
         if providers
         else _targets_from_legacy(body, primary_module, fallback_module)
     )
+    if not targets:
+        raise RuntimeError("no provider targets available")
+    targets = tuple(effective_targets(targets, cap))
+    is_cont = is_continuation_request(body) if continuation is None else continuation
     model = body.get("model")
     requested = str(model) if isinstance(model, str) else ""
-    first = targets[0]
-    primary_started = time.perf_counter()
-    try:
-        result = await _provider_chat(
-            first.module, _body_for_target(body, first), workspace_id=workspace_id
-        )
-    except _RetryableError as primary_exc:
-        _note_attempt(
-            attempts,
-            provider=first.module,
-            model=model,
-            outcome="error",
-            started=primary_started,
-            error=primary_exc.original,
-        )
-        if len(targets) == 1:
-            exc = _provider_failure(first.module, primary_exc.original)
-            raise exc from primary_exc.original
-        last_module = first.module
-        last_error: BaseException = primary_exc.original
-        for target in targets[1:]:
-            logger.info(
-                "provider failed; retrying on next provider",
-                extra={"failed": first.module, "next": target.module},
-                exc_info=primary_exc.original,
+
+    attempts_used = 0
+    target_index = 0
+    same_provider_retries = 0
+    primary_error: BaseException | None = None
+    last_module = targets[0].module
+    last_error: BaseException | None = None
+
+    while target_index < len(targets) and attempts_used < cap:
+        target = targets[target_index]
+        started = time.perf_counter()
+        try:
+            result = await _provider_chat(
+                target.module, _body_for_target(body, target), workspace_id=workspace_id
             )
-            fallback_started = time.perf_counter()
-            try:
-                result = await _provider_chat(
-                    target.module, _body_for_target(body, target), workspace_id=workspace_id
-                )
-            except ProviderNotConfiguredError as missing_key:
-                _note_attempt(
-                    attempts,
-                    provider=target.module,
-                    model=model,
-                    outcome="error",
-                    started=fallback_started,
-                    error=missing_key,
-                )
-                # The earlier provider already failed. A later provider with
-                # no key is still an upstream failure, not 503.
-                failure = _provider_failure(target.module, missing_key)
-                raise failure from primary_exc.original
-            except _RetryableError as fallback_exc:
-                _note_attempt(
-                    attempts,
-                    provider=target.module,
-                    model=model,
-                    outcome="error",
-                    started=fallback_started,
-                    error=fallback_exc.original,
-                )
-                last_module = target.module
-                last_error = fallback_exc.original
-                continue
-            except Exception as fallback_exc:
-                _note_attempt(
-                    attempts,
-                    provider=target.module,
-                    model=model,
-                    outcome="error",
-                    started=fallback_started,
-                    error=fallback_exc,
-                )
+        except ProviderNotConfiguredError as missing_key:
+            _note_attempt(
+                attempts,
+                provider=target.module,
+                model=model,
+                outcome="error",
+                started=started,
+                error=missing_key,
+            )
+            attempts_used += 1
+            if target_index == 0 and same_provider_retries == 0 and primary_error is None:
                 raise
+            # A provider after an earlier failure with no key is still an
+            # upstream failure, not 503 configuration_error.
+            failure = _provider_failure(target.module, missing_key)
+            raise failure from (primary_error or missing_key)
+        except _RetryableError as retry_exc:
+            failure_class = classify_failure(retry_exc.original)
+            _note_attempt(
+                attempts,
+                provider=target.module,
+                model=model,
+                outcome="error",
+                started=started,
+                error=retry_exc.original,
+                failure_class=str(failure_class) if failure_class is not None else None,
+            )
+            attempts_used += 1
+            last_module = target.module
+            last_error = retry_exc.original
+            if target_index == 0 and primary_error is None:
+                primary_error = retry_exc.original
+            if (
+                is_cont
+                and failure_class is not None
+                and same_provider_retries < CONTINUATION_MAX_RETRIES
+                and attempts_used < cap
+            ):
+                same_provider_retries += 1
+                logger.info(
+                    "continuation provider failed; retrying same provider",
+                    extra={
+                        "provider": target.module,
+                        "retry": same_provider_retries,
+                        "failure_class": failure_class,
+                    },
+                    exc_info=retry_exc.original,
+                )
+                continue
+            target_index += 1
+            same_provider_retries = 0
+            if target_index < len(targets) and attempts_used < cap:
+                logger.info(
+                    "provider failed; retrying on next provider",
+                    extra={
+                        "failed": target.module,
+                        "next": targets[target_index].module,
+                        "failure_class": failure_class,
+                    },
+                    exc_info=retry_exc.original,
+                )
+                continue
+            break
+        except Exception as exc:
+            _note_attempt(
+                attempts,
+                provider=target.module,
+                model=model,
+                outcome="error",
+                started=started,
+                error=exc,
+            )
+            attempts_used += 1
+            raise
+        else:
             if requested:
                 result["model"] = requested
             _note_attempt(
@@ -640,31 +706,14 @@ async def chat_with_fallback(
                 provider=target.module,
                 model=model,
                 outcome="success",
-                started=fallback_started,
+                started=started,
             )
             return result, target.module
-        failure = _provider_failure(last_module, last_error)
-        raise failure from primary_exc.original
-    except Exception as primary_exc:
-        _note_attempt(
-            attempts,
-            provider=first.module,
-            model=model,
-            outcome="error",
-            started=primary_started,
-            error=primary_exc,
-        )
-        raise
-    if requested:
-        result["model"] = requested
-    _note_attempt(
-        attempts,
-        provider=first.module,
-        model=model,
-        outcome="success",
-        started=primary_started,
+
+    failure = _provider_failure(
+        last_module, last_error or RuntimeError("provider attempts exhausted")
     )
-    return result, first.module
+    raise failure from (primary_error or last_error)
 
 
 def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
@@ -697,11 +746,14 @@ async def chat_stream_with_fallback(
     providers: Sequence[ProviderTarget] | None = None,
     workspace_id: str | None = None,
     attempts: list[dict[str, Any]] | None = None,
+    max_attempts: int | None = None,
+    continuation: bool | None = None,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE frames from providers in order before the first frame only.
 
-    Mid-stream errors are not retried. Key-pool entry health is reported on
-    every attempt and provider attempts are appended to ``attempts``.
+    Mid-stream errors are never retried. Fallback follows the ADR-007
+    failure classes, honours the native attempt cap and retries the same
+    provider up to three times for continuation requests before moving on.
     """
     import time
 
@@ -709,16 +761,29 @@ async def chat_stream_with_fallback(
     from opengateway.mojo_bridge.chat import _to_chat_request
 
     service = get_credential_service()
+    settings = get_settings()
+    cap = validate_max_attempts(
+        max_attempts if max_attempts is not None else settings.max_native_attempts
+    )
     targets = (
         tuple(providers)
         if providers
         else _targets_from_legacy(body, primary_module, fallback_module)
     )
+    if not targets:
+        raise StreamFallbackError(RuntimeError("no provider targets available"), on_fallback=False)
+    targets = tuple(effective_targets(targets, cap))
+    is_cont = is_continuation_request(body) if continuation is None else continuation
     model = body.get("model")
     requested = str(model) if isinstance(model, str) else ""
     last_primary_error: BaseException | None = None
-    for index, target in enumerate(targets):
-        on_fallback = index > 0
+    attempts_used = 0
+    target_index = 0
+    same_provider_retries = 0
+
+    while target_index < len(targets) and attempts_used < cap:
+        target = targets[target_index]
+        on_fallback = target_index > 0
         started_at = time.perf_counter()
         attempt_noted = False
         try:
@@ -728,8 +793,7 @@ async def chat_stream_with_fallback(
                 workspace_id=workspace_id,
             )
         except Exception as exc:
-            if index == 0:
-                raise
+            attempts_used += 1
             _note_attempt(
                 attempts,
                 provider=target.module,
@@ -738,7 +802,18 @@ async def chat_stream_with_fallback(
                 started=started_at,
                 error=exc,
             )
-            raise StreamFallbackError(exc, on_fallback=True) from (last_primary_error or exc)
+            if target_index == 0 and same_provider_retries == 0 and last_primary_error is None:
+                raise
+            failure_class = classify_failure(exc)
+            if (
+                is_cont
+                and failure_class is not None
+                and same_provider_retries < CONTINUATION_MAX_RETRIES
+                and attempts_used < cap
+            ):
+                same_provider_retries += 1
+                continue
+            raise StreamFallbackError(exc, on_fallback=on_fallback) from (last_primary_error or exc)
 
         provider_iter: AsyncGenerator[str, None] | None = None
         started = False
@@ -749,6 +824,7 @@ async def chat_stream_with_fallback(
             if dispatch.pool_provider and dispatch.pool_entry_id:
                 service.report_pool_success(dispatch.pool_provider, dispatch.pool_entry_id)
             if first is None:
+                attempts_used += 1
                 _note_attempt(
                     attempts,
                     provider=target.module,
@@ -795,12 +871,14 @@ async def chat_stream_with_fallback(
                 attempt_noted = True
             return
         except Exception as exc:
+            attempts_used += 1
             if dispatch.pool_provider and dispatch.pool_entry_id:
                 service.report_pool_failure(
                     dispatch.pool_provider,
                     dispatch.pool_entry_id,
                     retryable=is_credential_failure(exc),
                 )
+            failure_class = classify_failure(exc)
             if not attempt_noted:
                 _note_attempt(
                     attempts,
@@ -809,18 +887,44 @@ async def chat_stream_with_fallback(
                     outcome="error",
                     started=started_at,
                     error=exc,
+                    failure_class=str(failure_class) if failure_class is not None else None,
                 )
                 attempt_noted = True
-            if started or not is_retryable_error(exc):
+            if started or not is_fallback_error(exc):
                 raise StreamFallbackError(exc, on_fallback=on_fallback) from (
-                    exc if index == 0 else (last_primary_error or exc)
+                    exc
+                    if target_index == 0 and same_provider_retries == 0
+                    else (last_primary_error or exc)
                 )
-            if index == 0:
+            if target_index == 0 and last_primary_error is None:
                 last_primary_error = exc
-            if index + 1 < len(targets):
+            if (
+                is_cont
+                and failure_class is not None
+                and same_provider_retries < CONTINUATION_MAX_RETRIES
+                and attempts_used < cap
+            ):
+                same_provider_retries += 1
+                logger.info(
+                    "streaming continuation failed before first frame; retrying same provider",
+                    extra={
+                        "provider": target.module,
+                        "retry": same_provider_retries,
+                        "failure_class": failure_class,
+                    },
+                    exc_info=exc,
+                )
+                continue
+            target_index += 1
+            same_provider_retries = 0
+            if target_index < len(targets) and attempts_used < cap:
                 logger.info(
                     "streaming provider failed before first frame",
-                    extra={"provider": target.module, "next": targets[index + 1].module},
+                    extra={
+                        "provider": target.module,
+                        "next": targets[target_index].module,
+                        "failure_class": failure_class,
+                    },
                     exc_info=exc,
                 )
                 continue

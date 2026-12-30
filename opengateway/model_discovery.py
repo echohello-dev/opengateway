@@ -105,6 +105,137 @@ def _entry_row(
     }
 
 
+def _router_row(
+    router: Any,
+    *,
+    dialect: str,
+    key_models: list[str] | None,
+    settings: Settings,
+    catalogue: Catalogue,
+) -> dict[str, Any]:
+    from opengateway.routers import evaluate_router
+
+    evaluation = evaluate_router(
+        router.id,
+        dialect=dialect,
+        settings=settings,
+        catalogue=catalogue,
+        key_models=key_models,
+    )
+    router_allowed = (
+        key_models is None
+        or router.id in key_models
+        or any(alias in key_models for alias in router.aliases)
+    )
+    any_ranked = bool(evaluation.ranked)
+    restricted = (
+        not any_ranked
+        and router.enabled
+        and not router_allowed
+        and any(
+            reason.get("code") == "key_not_allowed"
+            for member in evaluation.excluded
+            for reason in member.reasons
+        )
+    )
+
+    if settings.workspace_paused:
+        availability = "workspace_paused"
+    elif restricted:
+        availability = "restricted"
+    elif not router.listed:
+        availability = "not_listed"
+    elif not router.enabled:
+        availability = "provider_off"
+    elif any_ranked:
+        availability = "available"
+    else:
+        reason_codes = {
+            reason.get("code") for member in evaluation.excluded for reason in member.reasons
+        }
+        availability = (
+            "needs_provider_key"
+            if reason_codes and reason_codes <= {"needs_provider_key", "provider_off"}
+            else "provider_off"
+        )
+
+    providers: list[dict[str, Any]] = []
+    order = 0
+    provider_order: list[str] = []
+    for member in evaluation.ranked:
+        for offer in member.offers:
+            order += 1
+            if offer.provider not in provider_order:
+                provider_order.append(offer.provider)
+            providers.append(
+                {
+                    "id": offer.provider,
+                    "provider": offer.provider,
+                    "module": offer.module,
+                    "model": offer.upstream_model,
+                    "router_model": member.entry.id,
+                    "order": order,
+                    "eligible": True,
+                    "availability": "available",
+                    "first_party": offer.first_party,
+                    "retiring_at": offer.retiring_at.isoformat() if offer.retiring_at else None,
+                    "retiring_soon": is_retiring_soon(offer),
+                    "pricing": _pricing_dict(offer.input_price_per_1k, offer.output_price_per_1k),
+                }
+            )
+
+    selected = evaluation.ranked[0] if evaluation.ranked else None
+    selected_offer = selected.representative_offer if selected is not None else None
+    selected_route = selected.entry.routes.get(dialect) if selected is not None else None
+    pricing = (
+        _pricing_dict(selected_offer.input_price_per_1k, selected_offer.output_price_per_1k)
+        if selected_offer is not None
+        else None
+    )
+    if pricing is None and selected_route is not None:
+        pricing = _pricing_dict(
+            selected_route.input_price_per_1k,
+            selected_route.output_price_per_1k,
+        )
+    return {
+        "id": router.id,
+        "object": "model",
+        "owned_by": router.id.split("/", 1)[0],
+        "dialect": dialect,
+        "model_id": router.id,
+        "enabled": router.enabled,
+        "listed": router.listed,
+        "trust": (
+            "unreviewed"
+            if any(member.entry.trust == "unreviewed" for member in evaluation.ranked)
+            else "reviewed"
+        ),
+        "custom": False,
+        "router": True,
+        "availability": availability,
+        "aliases": list(router.aliases),
+        "context_window": selected_route.context_window if selected_route is not None else None,
+        "max_output_tokens": (
+            selected_route.max_output_tokens if selected_route is not None else None
+        ),
+        "pricing": pricing,
+        "providers": providers,
+        "provider_order": provider_order,
+        "provider_order_override": None,
+        "strategy": {
+            "id": router.strategy.id,
+            "type": router.strategy.kind,
+            "schema": router.strategy.schema_version,
+            "digest": router.strategy.digest,
+            "metric_versions": dict(router.strategy.metric_versions),
+        },
+        "strategy_digest": router.strategy.digest,
+        "evidence_digest": evaluation.evidence_digest,
+        "members": [member.entry.id for member in evaluation.ranked],
+        "excluded": [member.to_dict() for member in evaluation.excluded],
+    }
+
+
 def _synthetic_row(
     resolved: ResolvedModel,
     *,
@@ -172,6 +303,19 @@ def list_model_rows(
             )
             if include_unavailable or row["availability"] == "available":
                 rows.append(row)
+    from opengateway.routers import load_router_definitions
+
+    for router in load_router_definitions(settings).values():
+        for dialect_name in dialects:
+            row = _router_row(
+                router,
+                dialect=dialect_name,
+                key_models=key_models,
+                settings=settings,
+                catalogue=catalogue,
+            )
+            if include_unavailable or row["availability"] == "available":
+                rows.append(row)
     rows.sort(key=lambda row: (str(row["id"]), str(row["dialect"])))
     return rows
 
@@ -187,6 +331,22 @@ def get_model_row(
     """Single-model lookup with route and provider metadata."""
     settings = settings or get_settings()
     catalogue = catalogue or build_catalogue(settings)
+    from opengateway.routers import lookup_router
+
+    router = lookup_router(model, settings=settings)
+    if router is not None:
+        row = _router_row(
+            router,
+            dialect=dialect,
+            key_models=key_models,
+            settings=settings,
+            catalogue=catalogue,
+        )
+        if router.enabled and not row["members"] and row["availability"] != "workspace_paused":
+            raise ModelNotFoundError(f"No qualifying member for router: {model}")
+        if model != row["id"]:
+            row["requested_id"] = model
+        return row
     entry = catalogue.find(model)
     if entry is not None:
         route = entry.routes.get(dialect)

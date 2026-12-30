@@ -126,6 +126,15 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "A cost-governed key requested a model with no known price. Reserved.",
         ),
         _spec(
+            "invalid_strategy",
+            400,
+            False,
+            "invalid_request_error",
+            "invalid_request_error",
+            "INVALID_ARGUMENT",
+            "A routing strategy definition is invalid or unsupported.",
+        ),
+        _spec(
             "model_not_found",
             404,
             False,
@@ -399,6 +408,10 @@ class InvalidJsonError(GatewayError, ValueError):
 
 class ModelNotFoundError(GatewayError, ValueError):
     code = "model_not_found"
+
+
+class InvalidStrategyError(GatewayError, ValueError):
+    code = "invalid_strategy"
 
 
 class ProviderNotServedError(GatewayError, ValueError):

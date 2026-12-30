@@ -12,6 +12,11 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
 | `MODELS_JSON` (`CATALOGUE_JSON`) | _(unset)_ | Model catalogue definitions: per-dialect routes, ordered providers, flags, pricing, aliases and custom models. See [docs/models.md](models.md). |
 | `PROVIDERS_JSON` | _(unset)_ | Provider metadata overrides: enabled state, module, key requirement, first-party flag and retirement date. See [docs/models.md](models.md). |
+| `STRATEGIES_JSON` | _(unset)_ | Declarative routing strategy definitions, including `strategy-tree.v1` pipelines. See [docs/routing.md](routing.md). |
+| `ROUTERS_JSON` | _(unset)_ | Synthetic router model IDs with members and a strategy; built-in `og/` routers can be hidden or disabled here. See [docs/routing.md](routing.md). |
+| `BENCHMARKS_JSON` | _(unset)_ | Benchmark facts (`intelligence`, `time_per_task`, optional `cost_per_task`), provider/dialect/reasoning-effort variants, metric versions and source metadata. See [docs/routing.md](routing.md). |
+| `MAX_NATIVE_ATTEMPTS` | `8` | Maximum native provider attempts per request, `1`–`16`. `1` disables fallback; per-request override is `x-og-max-attempts`. |
+| `ROUTING_COST_CONSTRAINT` | `0.01` | Per-task cost ceiling used by built-in `og/` cost-constrained routers. |
 | `WORKSPACE_PAUSED` | `false` | Pause model availability for the workspace (`workspace_paused` state; full workspaces land in #138). |
 | `DATABASE_URL` | `postgresql://...` | Tenants, keys, audit logs. |
 | `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
@@ -150,9 +155,11 @@ After a successful chat completion, both servers add `usage.total_tokens` to tha
 
 `rpm_limit` on a virtual key is a requests-per-minute cap. The bridge checks it after the token budget and the USD cost cap, and before any provider call. A denial is HTTP 429 `rate_limited`, with `retry-after` / `retry-after-ms` set to the time left in the current one-minute window. The check is a no-op when the key has no `rpm_limit`, or when `REDIS_URL` is unset. If Redis errors, the limiter fails open and admits the request. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `rpm_limit`.
 
-## Provider fallback
+## Provider fallback and failure classes
 
-When the primary provider returns a retryable failure (`5xx`, `429`, connection / timeout), the bridge retries the request against `fallback` once. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider.
+Fallback is scoped to structured failure classes: `rate-limited`, `timeout`, `provider-unavailable`, `transport-error` and `context-length-exceeded` (including structured provider 404 route/model errors and `context_length_exceeded`). Message text never decides fallback; unstructured 404s and private/permission/resource errors never fall back.
+
+`MAX_NATIVE_ATTEMPTS` (or `x-og-max-attempts`) caps native provider attempts per request at `1`–`16` (`1` disables fallback). Continuation requests retry the same provider up to 3 times for prompt-cache affinity before moving on. Self-contained text requests pre-filter router members by context window. See [docs/routing.md](routing.md) for the failure-class table, attempt rules and examples.
 
 Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
 

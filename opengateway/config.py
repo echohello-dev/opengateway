@@ -108,6 +108,37 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("PROVIDERS_JSON", "providers"),
     )
 
+    # Declarative routing strategies and synthetic router model IDs (ADR-007 /
+    # issue #134). Routers may also be declared as ``type: "router"`` entries
+    # in MODELS_JSON. ``BENCHMARKS_JSON`` supplies benchmark-backed facts
+    # (intelligence, time-per-task and optional overrides) keyed by model,
+    # provider, dialect and optional reasoning effort.
+    strategies: list[dict[str, object]] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("STRATEGIES_JSON", "strategies"),
+    )
+    routers: list[dict[str, object]] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("ROUTERS_JSON", "routers"),
+    )
+    benchmarks: list[dict[str, object]] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("BENCHMARKS_JSON", "benchmarks"),
+    )
+    max_native_attempts: int = Field(
+        default=8,
+        ge=1,
+        le=16,
+        validation_alias=AliasChoices("MAX_NATIVE_ATTEMPTS", "max_native_attempts"),
+    )
+    routing_cost_constraint: float = Field(
+        default=0.01,
+        validation_alias=AliasChoices(
+            "ROUTING_COST_CONSTRAINT",
+            "routing_cost_constraint",
+        ),
+    )
+
     # Workspace-level pause (ADR-006 availability state ``workspace_paused``).
     # Full workspace management lands in #138; this flag lets deployments and
     # tests exercise the state now.
@@ -166,6 +197,24 @@ class Settings(BaseSettings):
     def _parse_providers(cls, value: object) -> object:
         """Accept ``PROVIDERS_JSON`` as a JSON string or an already-parsed list."""
         return _parse_json_array(value, "PROVIDERS_JSON")
+
+    @field_validator("strategies", mode="before")
+    @classmethod
+    def _parse_strategies(cls, value: object) -> object:
+        """Accept ``STRATEGIES_JSON`` as a JSON string or an already-parsed list."""
+        return _parse_json_array(value, "STRATEGIES_JSON")
+
+    @field_validator("routers", mode="before")
+    @classmethod
+    def _parse_routers(cls, value: object) -> object:
+        """Accept ``ROUTERS_JSON`` as a JSON string or an already-parsed list."""
+        return _parse_json_array(value, "ROUTERS_JSON")
+
+    @field_validator("benchmarks", mode="before")
+    @classmethod
+    def _parse_benchmarks(cls, value: object) -> object:
+        """Accept ``BENCHMARKS_JSON`` as a JSON string or an already-parsed list."""
+        return _parse_json_array(value, "BENCHMARKS_JSON")
 
     @field_validator("provider_key_pools", mode="before")
     @classmethod

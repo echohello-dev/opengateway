@@ -32,12 +32,18 @@ from opengateway.catalogue import (
     resolve_model,
     trust_headers_for_model,
 )
+from opengateway.config import get_settings
 from opengateway.errors import (
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderNotConfiguredError,
     stream_error_frame,
     upstream_stream_error_frame,
+)
+from opengateway.failover import (
+    effective_targets,
+    parse_max_attempts_header,
+    validate_max_attempts,
 )
 from opengateway.fidelity import (
     check_structured_output,
@@ -119,6 +125,7 @@ class StreamHandle:
         trace: TraceContext | None = None,
         route: Any = None,
         providers: Sequence[ProviderTarget] | None = None,
+        max_attempts: int | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
@@ -127,6 +134,7 @@ class StreamHandle:
         self._key_id = key_id
         self._trace = trace
         self._route = route
+        self._max_attempts = max_attempts
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
 
@@ -193,6 +201,7 @@ class StreamHandle:
                 cancel=self._cancel,
                 providers=self._providers,
                 attempts=attempts,
+                max_attempts=self._max_attempts,
             ):
                 total_tokens = _extract_total_tokens(chunk) or total_tokens
                 if self._trace is not None:
@@ -315,6 +324,7 @@ def start_streaming_chat(
     provider_order_header: str | None = None,
     *,
     _trace: TraceContext | None = None,
+    max_attempts_header: str | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the pump thread.
 
@@ -341,6 +351,7 @@ def start_streaming_chat(
         _validate_request(body)
         policy = parse_fidelity_policy(fidelity_header)
         allow, preference = parse_provider_controls(provider_header, provider_order_header)
+        max_attempts = parse_max_attempts_header(max_attempts_header)
         enforce_workspace_active()
         resolved = None
         resolution_error: ModelNotFoundError | None = None
@@ -350,6 +361,8 @@ def start_streaming_chat(
                 provider_allow=allow,
                 provider_order=preference,
                 default_module=provider_module,
+                request_body=body,
+                key_models=auth.models,
             )
         except ModelNotFoundError as exc:
             resolution_error = exc
@@ -367,13 +380,19 @@ def start_streaming_chat(
         _enforce_rate_limit(auth.key_id, auth.rpm_limit)
 
         targets = resolved.targets
+        attempt_cap = validate_max_attempts(
+            max_attempts if max_attempts is not None else get_settings().max_native_attempts
+        )
+        targets = effective_targets(targets, attempt_cap)
         primary_module = targets[0].module
         fallback_module = targets[1].module if len(targets) > 1 else None
 
         # Fidelity negotiation runs synchronously before the pump thread (and
         # before any SSE headers are written), so strict refusals are plain
         # JSON errors on the Mojo server too.
-        capabilities = capabilities_for(str(body["model"]), primary_module)
+        capabilities = capabilities_for(
+            resolved.selected_model or str(body["model"]), primary_module
+        )
         negotiation = negotiate_request(body, capabilities, policy)
         effective_body = negotiation.body
 
@@ -404,6 +423,7 @@ def start_streaming_chat(
             trace=trace,
             route=route,
             providers=targets,
+            max_attempts=max_attempts,
         )
         handle.start()
         response_headers = dict(negotiation.headers())
