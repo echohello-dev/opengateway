@@ -14,6 +14,7 @@ envelope, so even crashes carry an ``error.code`` and the request id.
 from __future__ import annotations
 
 import json
+import re
 import time
 
 import structlog
@@ -24,14 +25,24 @@ from opengateway.errors import GatewayError, openai_error_body, retry_headers
 logger = structlog.get_logger()
 
 _HEADER = b"x-request-id"
+_MAX_REQUEST_ID_LENGTH = 128
+_SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:+/=-]{1,128}$")
 REQUEST_ID_HEADERS: tuple[bytes, ...] = (b"x-request-id", b"request-id", b"x-og-request-id")
 
 
 def request_id_from_headers(headers: list[tuple[bytes, bytes]]) -> str:
-    """Return the inbound id, or a generated ``req-<counter>`` when absent."""
+    """Return a validated inbound id, or a generated ``req-<counter>``.
+
+    Client-supplied ids are for correlation/echo only and never used as a
+    trace storage key. Overlong or unsafe values are replaced rather than
+    echoed into logs or response headers.
+    """
     for key, value in headers:
         if key.lower() == _HEADER and value:
-            return value.decode("latin-1")
+            candidate = value.decode("latin-1").strip()
+            if candidate and _SAFE_REQUEST_ID.fullmatch(candidate):
+                return candidate
+            break
     return f"req-{time.perf_counter_ns()}"
 
 

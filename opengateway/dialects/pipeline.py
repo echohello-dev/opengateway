@@ -25,7 +25,7 @@ from opengateway.budgets import (
     now_iso,
     record_spend,
 )
-from opengateway.capabilities import capabilities_for
+from opengateway.capabilities import capabilities_for_targets
 from opengateway.catalogue import (
     ResolvedModel,
     enforce_workspace_active,
@@ -227,7 +227,7 @@ def prepare_dialect_request(
         }
 
     selected_model = getattr(resolved, "selected_model", None) or request.model
-    capabilities = capabilities_for(selected_model, primary_module, dialect=request.dialect)
+    capabilities = capabilities_for_targets(selected_model, targets, dialect=request.dialect)
     negotiation = negotiate_request(
         request.chat_body,
         capabilities,
@@ -371,18 +371,18 @@ async def open_dialect_stream(prepared: PreparedDialect, trace: TraceContext) ->
     stream = _create_stream(prepared, trace, cancel)
     try:
         first_chunk = await _anext_or_none(stream)
-    except (ProviderAdapterMissingError, ProviderNotConfiguredError) as exc:
-        await stream.aclose()
-        _release_prepared_lease(prepared)
-        raise to_gateway_error(exc) from exc
-    except StreamFallbackError as exc:
-        await stream.aclose()
-        _release_prepared_lease(prepared)
-        raise _upstream_error() from exc
-    except RuntimeError as exc:
-        await stream.aclose()
-        _release_prepared_lease(prepared)
-        raise _upstream_error() from exc
+    except BaseException as exc:
+        # Clean up on every failure path (including unexpected exceptions
+        # and cancellation) so the stream and concurrency lease never leak.
+        try:
+            await stream.aclose()
+        finally:
+            _release_prepared_lease(prepared)
+        if isinstance(exc, (ProviderAdapterMissingError, ProviderNotConfiguredError)):
+            raise to_gateway_error(exc) from exc
+        if isinstance(exc, (StreamFallbackError, RuntimeError)):
+            raise _upstream_error() from exc
+        raise
     return OpenStream(stream=stream, first_chunk=first_chunk, cancel=cancel)
 
 
@@ -544,7 +544,10 @@ def save_responses_history(prepared: PreparedDialect, assistant_message: Any) ->
         from opengateway.config import get_settings
 
         ttl = float(get_settings().response_store_ttl_seconds)
-        get_response_store().save(
+        from opengateway.response_store import purge_expired_responses
+
+        store = get_response_store()
+        store.save(
             response_id,
             str(prepared.auth.key_id),
             {
@@ -554,6 +557,7 @@ def save_responses_history(prepared: PreparedDialect, assistant_message: Any) ->
             },
             ttl,
         )
+        purge_expired_responses(store=store)
     except Exception:
         # Storing response state must not fail an already successful call.
         import logging

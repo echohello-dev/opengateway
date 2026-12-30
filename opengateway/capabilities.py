@@ -179,6 +179,48 @@ def _apply_route_overrides(base: ModelCapabilities, overrides: dict[str, Any]) -
     return capabilities
 
 
+def capabilities_for_targets(
+    model: str,
+    targets: Any,
+    *,
+    dialect: str | None = None,
+) -> ModelCapabilities:
+    """Return the strictest capability intersection across all fallback targets.
+
+    A request negotiated only against the primary provider can forward
+    fields a fallback provider cannot honour. Intersecting the targets
+    (requiring capability on every target and taking the tightest numeric
+    limits) keeps failover requests valid for whichever target serves them.
+    """
+    capabilities = [
+        capabilities_for(model, getattr(target, "module", None), dialect=dialect)
+        for target in targets
+    ]
+    if not capabilities:
+        return capabilities_for(model, dialect=dialect)
+    if len(capabilities) == 1:
+        return capabilities[0]
+    booleans = (
+        "tools",
+        "structured_output",
+        "reasoning",
+        "images",
+        "files",
+        "web_search",
+        "streaming",
+    )
+    values: dict[str, Any] = {
+        field: all(getattr(cap, field) for cap in capabilities) for field in booleans
+    }
+    context_values = [cap.context_window for cap in capabilities if cap.context_window is not None]
+    max_output_values = [
+        cap.max_output_tokens for cap in capabilities if cap.max_output_tokens is not None
+    ]
+    values["context_window"] = min(context_values) if context_values else None
+    values["max_output_tokens"] = min(max_output_values) if max_output_values else None
+    return ModelCapabilities(**values)
+
+
 def capabilities_for(
     model: str,
     provider_module: str | None = None,

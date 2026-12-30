@@ -397,3 +397,76 @@ def test_responses_against_mock_upstream_both_servers(
     text = drain_handle(bridge_stream["handle"])
     assert "response.completed" in text
     assert "[DONE]" not in text
+
+
+def test_responses_streaming_tool_call_emits_added_once_with_contiguous_sequence() -> None:
+    from opengateway.dialects import responses as responses_dialect
+
+    parsed = responses_dialect.parse_responses_request(
+        {"model": "resp-tools", "input": "weather?", "stream": True}
+    )
+    translator = responses_dialect.ResponsesStreamTranslator(parsed)
+    frames: list[tuple[str, dict]] = []
+    chunks = [
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 2,
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {"name": "lookup", "arguments": "{"},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 2,
+                                    "function": {"arguments": '"city":"Melbourne"}'},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+    ]
+    for chunk in chunks:
+        for frame in translator.feed(chunk):
+            name = frame.split("\n", 1)[0].removeprefix("event: ")
+            payload = json.loads(frame.split("data: ", 1)[1])
+            frames.append((name, payload))
+    for frame in translator.finish():
+        name = frame.split("\n", 1)[0].removeprefix("event: ")
+        payload = json.loads(frame.split("data: ", 1)[1])
+        frames.append((name, payload))
+
+    names = [name for name, _ in frames]
+    assert names.count("response.output_item.added") == 1
+    assert names.count("response.output_item.done") == 1
+    assert names.count("response.function_call_arguments.done") == 1
+    added = next(payload for name, payload in frames if name == "response.output_item.added")
+    done = next(payload for name, payload in frames if name == "response.output_item.done")
+    arguments_done = next(
+        payload for name, payload in frames if name == "response.function_call_arguments.done"
+    )
+    assert added["output_index"] == done["output_index"] == arguments_done["output_index"]
+    assert added["item"]["id"] == done["item"]["id"] == arguments_done["item_id"]
+    sequences = [payload["sequence_number"] for _, payload in frames]
+    assert sequences == list(range(len(sequences)))

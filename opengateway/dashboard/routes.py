@@ -18,7 +18,6 @@ from opengateway.control_plane.errors import (
 from opengateway.control_plane.service import get_control_plane_service
 from opengateway.errors import (
     GatewayError,
-    InvalidJsonError,
     InvalidRequestError,
     to_gateway_error,
 )
@@ -102,16 +101,9 @@ def _map_error(exc: Exception) -> GatewayError:
 
 
 async def _read_object(request: Request) -> dict[str, Any]:
-    raw = await request.body()
-    if not raw:
-        raise InvalidJsonError("empty request body")
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise InvalidJsonError("request body must be a JSON object") from exc
-    if not isinstance(payload, dict):
-        raise InvalidJsonError("request body must be a JSON object")
-    return payload
+    from opengateway.request_validation import read_json_object
+
+    return await read_json_object(request)
 
 
 @router.post("/dashboard/api/invites/accept")

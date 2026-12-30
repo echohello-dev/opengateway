@@ -433,6 +433,72 @@ def _config_router_specs(
     return specs, builtin_overrides
 
 
+_ROUTER_FIELDS = frozenset(
+    {
+        "id",
+        "type",
+        "strategy",
+        "strategy_id",
+        "members",
+        "aliases",
+        "description",
+        "enabled",
+        "listed",
+    }
+)
+
+
+def _model_identifiers(settings: Settings) -> set[str]:
+    identifiers: set[str] = set()
+    for raw in settings.models:
+        if not isinstance(raw, Mapping):
+            continue
+        model_id = raw.get("id")
+        if isinstance(model_id, str) and model_id:
+            identifiers.add(model_id)
+        aliases = raw.get("aliases")
+        if isinstance(aliases, list):
+            identifiers.update(str(alias) for alias in aliases if isinstance(alias, str) and alias)
+    for rule in settings.routes:
+        identifiers.add(rule.model)
+    return identifiers
+
+
+def _validate_router_alias_collisions(
+    definitions: Mapping[str, RouterDefinition],
+    settings: Settings,
+) -> None:
+    model_ids = _model_identifiers(settings)
+    builtin_aliases = {
+        alias
+        for definition in definitions.values()
+        if definition.builtin
+        for alias in definition.aliases
+    }
+    seen_user_aliases: set[str] = set()
+    for definition in definitions.values():
+        for alias in definition.aliases:
+            if definition.builtin:
+                continue
+            if alias.startswith(RESERVED_ROUTER_PREFIX):
+                raise InvalidRequestError(
+                    f"router {definition.id} alias {alias!r} uses reserved prefix"
+                )
+            if alias in definitions:
+                raise InvalidRequestError(
+                    f"router {definition.id} alias {alias!r} collides with a router id"
+                )
+            if alias in model_ids:
+                raise InvalidRequestError(
+                    f"router {definition.id} alias {alias!r} collides with a model id"
+                )
+            if alias in builtin_aliases or alias in seen_user_aliases:
+                raise InvalidRequestError(
+                    f"router {definition.id} alias {alias!r} collides with another alias"
+                )
+            seen_user_aliases.add(alias)
+
+
 def _parse_router_spec(
     raw: Mapping[str, Any],
     *,
@@ -441,6 +507,9 @@ def _parse_router_spec(
     all_router_ids: set[str],
     source: str,
 ) -> RouterDefinition:
+    unknown_fields = sorted(set(raw) - _ROUTER_FIELDS)
+    if unknown_fields:
+        raise InvalidRequestError(f"unsupported router field: {unknown_fields[0]!r}")
     router_id = raw.get("id")
     if not isinstance(router_id, str) or not router_id:
         raise InvalidRequestError("router entry needs a non-empty id")
@@ -470,7 +539,16 @@ def _parse_router_spec(
         not isinstance(alias, str) or not alias for alias in aliases_raw
     ):
         raise InvalidRequestError(f"router {router_id} aliases must be a list of strings")
-    aliases = tuple(alias for alias in aliases_raw if alias != router_id)
+    if len(set(aliases_raw)) != len(aliases_raw):
+        raise InvalidRequestError(f"router {router_id} aliases must be unique")
+    for alias in aliases_raw:
+        if alias == router_id:
+            raise InvalidRequestError(f"router {router_id} alias cannot equal its id")
+        if alias in all_router_ids:
+            raise InvalidRequestError(
+                f"router {router_id} alias {alias!r} collides with another router"
+            )
+    aliases = tuple(aliases_raw)
     description = raw.get("description")
     return RouterDefinition(
         id=router_id,
@@ -530,6 +608,7 @@ def load_router_definitions(settings: Settings) -> dict[str, RouterDefinition]:
             source="runtime",
         )
         definitions[definition.id] = definition
+    _validate_router_alias_collisions(definitions, settings)
     return definitions
 
 
@@ -1459,6 +1538,9 @@ def delete_strategy(strategy_id: str, *, settings: Settings | None = None) -> di
     definitions = load_strategy_definitions(settings)
     if strategy_id not in definitions:
         raise InvalidStrategyError(f"unknown strategy: {strategy_id}")
+    for router in load_router_definitions(settings).values():
+        if router.strategy.id == strategy_id:
+            raise InvalidRequestError(f"strategy {strategy_id} is in use by router {router.id}")
     _RUNTIME_STRATEGY_SPECS.pop(strategy_id, None)
     _DELETED_STRATEGIES.add(strategy_id)
     return {"id": strategy_id, "deleted": True}
@@ -1514,6 +1596,8 @@ def create_router(spec: Mapping[str, Any], *, settings: Settings | None = None) 
         all_router_ids=all_ids,
         source="runtime",
     )
+    combined = {**definitions, definition.id: definition}
+    _validate_router_alias_collisions(combined, settings)
     if definition.members is not None:
         _validate_members_exist(definition.members, settings)
     _DELETED_ROUTERS.discard(router_id)
@@ -1572,6 +1656,8 @@ def update_router(
         all_router_ids=all_ids,
         source="runtime",
     )
+    combined = {**definitions, definition.id: definition}
+    _validate_router_alias_collisions(combined, settings)
     if definition.members is not None:
         _validate_members_exist(definition.members, settings)
     _RUNTIME_ROUTER_SPECS[existing.id] = merged

@@ -1,8 +1,10 @@
 """Control-plane service: workspaces, users, roles, keys and review flow.
 
-ADR-009 / issues #138 and #139. All mutations run under a process-wide lock,
-load the persisted JSON state, validate and optionally gate on a deterministic
-review digest, then save atomically and append an audit event.
+ADR-009 / issues #138 and #139. Mutations run under a process-wide lock and
+are committed by the store inside a transaction (row lock in Postgres,
+``BEGIN IMMEDIATE`` in SQLite) so concurrent replicas cannot lose updates.
+Each mutation loads the latest state, validates and optionally gates on a
+deterministic review digest, then saves atomically and appends an audit event.
 """
 
 from __future__ import annotations
@@ -286,10 +288,10 @@ class ControlPlaneService:
         mutate: Any,
     ) -> dict[str, Any]:
         with _STATE_LOCK:
-            state = self._load()
-            result = mutate(state)
-            self.store.save(state)
-            return cast(dict[str, Any], result)
+            # The store applies the mutation inside a transaction so other
+            # replicas serialise against the latest committed state instead
+            # of overwriting each other with stale whole-document snapshots.
+            return cast(dict[str, Any], self.store.update(mutate))
 
     def _now_iso(self) -> str:
         return _iso(_now())
@@ -307,17 +309,41 @@ class ControlPlaneService:
         *,
         details: dict[str, Any] | None = None,
         review_digest: str | None = None,
+        workspace_id: str | None = None,
     ) -> None:
+        details_dict = details or {}
+        resolved_workspace = workspace_id or (
+            details_dict.get("workspace_id") if isinstance(details_dict, dict) else None
+        )
+        target_key = str(target_id) if target_id is not None else ""
+        if not resolved_workspace:
+            if target_type == "workspace":
+                resolved_workspace = target_key or None
+            elif target_type == "api_key":
+                resolved_workspace = state.get("keys", {}).get(target_key, {}).get("workspace_id")
+            elif target_type == "admin_key":
+                resolved_workspace = (
+                    state.get("admin_keys", {}).get(target_key, {}).get("workspace_id")
+                )
+            elif target_type == "role_assignment":
+                resolved_workspace = (
+                    state.get("role_assignments", {}).get(target_key, {}).get("workspace_id")
+                )
+            elif target_type == "invite":
+                resolved_workspace = (
+                    state.get("invites", {}).get(target_key, {}).get("workspace_id")
+                )
         entry = {
             "id": _new_id("aud"),
             "timestamp": self._now_iso(),
             "action": action,
             "target_type": target_type,
-            "target_id": str(target_id) if target_id is not None else None,
+            "target_id": target_key or None,
+            "workspace_id": resolved_workspace or None,
             "actor": actor.to_actor()
             if actor is not None
             else {"kind": "system", "id": "system", "label": "system", "session": False},
-            "details": details or {},
+            "details": details_dict,
             "review_digest": review_digest,
         }
         audit = state.setdefault("audit", [])
@@ -465,6 +491,14 @@ class ControlPlaneService:
 
     def authorize_workspace(self, principal: AdminPrincipal, workspace_id: str, scope: str) -> None:
         self.authorize_scope(principal, scope, workspace_id=workspace_id)
+
+    def current_org_id(self) -> str | None:
+        """Return the configured organisation id."""
+        with _STATE_LOCK:
+            state = self._load()
+        org = state.get("org") or {}
+        org_id = org.get("id")
+        return str(org_id) if org_id else None
 
     def accessible_workspace_ids(self, principal: AdminPrincipal) -> set[str] | None:
         """Workspace ids the principal may reach; ``None`` means org-wide."""
@@ -2398,11 +2432,21 @@ class ControlPlaneService:
         page, next_cursor = _paginate(items, cursor=cursor, limit=limit)
         return {"admin_keys": page, "next_cursor": next_cursor}
 
-    def get_admin_key_public(self, admin_key_id: str) -> dict[str, Any]:
+    def get_admin_key_public(
+        self,
+        admin_key_id: str,
+        *,
+        allowed_workspace_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         with _STATE_LOCK:
             state = self._load()
             record = state["admin_keys"].get(admin_key_id)
         if record is None:
+            raise ControlPlaneNotFoundError("admin key not found")
+        if (
+            allowed_workspace_ids is not None
+            and record.get("workspace_id") not in allowed_workspace_ids
+        ):
             raise ControlPlaneNotFoundError("admin key not found")
         return _public_admin_key(record, _now())
 
@@ -4290,11 +4334,20 @@ class ControlPlaneService:
         actor_id: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        allowed_workspace_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         with _STATE_LOCK:
             state = self._load()
             items = []
             for event in state.get("audit", []):
+                if allowed_workspace_ids is not None:
+                    event_workspace = event.get("workspace_id")
+                    if event_workspace is None:
+                        details = event.get("details")
+                        if isinstance(details, dict):
+                            event_workspace = details.get("workspace_id")
+                    if event_workspace not in allowed_workspace_ids:
+                        continue
                 if action is not None and event.get("action") != action:
                     continue
                 if target_type is not None and event.get("target_type") != target_type:
