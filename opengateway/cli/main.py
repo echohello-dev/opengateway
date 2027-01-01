@@ -162,7 +162,8 @@ def _emit(envelope: dict[str, Any], *, out: TextIO, compact: bool) -> None:
     else:
         payload = json.dumps(envelope, sort_keys=True, indent=2)
     # The CLI output contract intentionally prints the (masked) envelope.
-    out.write(payload + "\n")  # codeql[py/clear-text-logging-sensitive-data]
+    # codeql[py/clear-text-logging-sensitive-data]
+    out.write(payload + "\n")
     out.flush()
 
 
