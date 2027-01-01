@@ -251,9 +251,7 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
         with GILAcquired(Python()):
             return self._next_locked(cancel)
 
-    def _next_locked(
-        mut self, cancel: Cancel
-    ) raises -> Optional[List[UInt8]]:
+    def _next_locked(mut self, cancel: Cancel) raises -> Optional[List[UInt8]]:
         while True:
             var code = 0
             var frame = String("")

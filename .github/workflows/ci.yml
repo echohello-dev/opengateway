@@ -134,6 +134,13 @@ jobs:
           pixi run -e mojo mojo build -I . opengateway/mojo/main.mojo \
             -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo
 
+      # Runs the binary the Build step produced against the mock upstream.
+      - name: Smoke test (running binary)
+        run: |
+          libpython=$(ls "$PWD"/.pixi/envs/mojo/lib/libpython3.*.so | head -1)
+          MOJO_PYTHON_LIBRARY="$libpython" PYTHONPATH="$PWD" \
+            pixi run -e mojo bash tests/mojo_smoke.sh dist-mojo/opengateway-mojo
+
   helm:
     name: Helm chart and ops scripts
     runs-on: ubuntu-latest
@@ -201,13 +208,6 @@ jobs:
         run: |
           cd sdk/rust
           cargo test
-
-      # Runs the binary the Build step produced against the mock upstream.
-      - name: Smoke test (running binary)
-        run: |
-          libpython=$(ls "$PWD"/.pixi/envs/mojo/lib/libpython3.*.so | head -1)
-          MOJO_PYTHON_LIBRARY="$libpython" PYTHONPATH="$PWD" \
-            pixi run -e mojo bash tests/mojo_smoke.sh opengateway/mojo/main
 
   # Convergence job — the single required status check on the main
   # branch. Waits for the full Python matrix, workspace, Mojo build/tests,
