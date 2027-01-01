@@ -173,6 +173,10 @@ the validated IP and Host header. Local tests and private collectors/IdPs must
 set `OUTBOUND_ALLOW_PRIVATE_NETWORKS=1` (or the alert-specific
 `ALERT_ALLOW_PRIVATE_WEBHOOKS=1` + `ALERT_WEBHOOK_ALLOWED_HOSTS`).
 
+This includes a private `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL`, such as a
+mock or a proxy on loopback. [`LOCAL_SERVERS`](local-models.md) entries are the
+exception: they are meant to be private and do not need the opt-in.
+
 ## Response usage headers
 
 Non-streaming successful responses include:

@@ -116,7 +116,12 @@ invalid_api_key`. The only accepted version header is:
 anthropic-version: 2023-06-01
 ```
 
-Missing or other versions return `400 invalid_request`. `anthropic-beta` is
+Missing or other versions return `400 invalid_request`. Current Anthropic SDK
+releases can send a newer version by default, so pin the header when you
+configure the client, for example
+`Anthropic(base_url=..., api_key=..., default_headers={"anthropic-version": "2023-06-01"})`.
+
+`anthropic-beta` is
 validated as a comma-separated list of beta tokens and forwarded to the
 selected provider. Malformed tokens return `400 invalid_request`.
 

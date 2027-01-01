@@ -166,6 +166,7 @@ Bumping flare to v0.9.0 and rebuilding the binary against the existing `opengate
 
 - **Single binary in production.** `opengateway:mojo` is a two-stage image built once, scanned once, deployed once. One CVE stream instead of `fastapi + pydantic + httpx + asyncpg + redis + structlog + uvicorn + starlette + anyio + ...`.
 - **~30 MB image, ~50 ms cold start, no `pip install` in the container.** These were the original ADR-002 framing for the Mojo path; making it default means every deployment gets them, not just the edge case.
+  - *Correction (#151):* the shipped image is based on `python:3.12-slim`, not distroless, so the ~30 MB size above does not describe it. Neither the image size nor the cold start is a measured guarantee.
 - **flare's middleware stack is now in production from day one.** `CatchPanic` sanitises handler raises to 500; `RequestId` injects / propagates `X-Request-Id`; `Router` carries typed extractors. The previous default (FastAPI with no middleware at all) was operationally thinner.
 - **Mature HTTP semantics.** flare 0.9 includes HTTP/1.1 + HTTP/2 + HTTP/3 over QUIC, fuzzed through 62 harnesses over 9M+ runs, with a typed streaming-proxy surface that's the designed-for shape for an LLM gateway.
 - **"Easy to customise" is preserved.** Anyone who wants to add a provider, change auth, or add a route can still `uv pip install -e ".[dev]"`, run the FastAPI dev server with a debugger attached, edit `opengateway/providers/<name>.py`, and the same Python code is what the bridge calls in production.
