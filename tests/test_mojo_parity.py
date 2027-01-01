@@ -418,6 +418,12 @@ def test_all_fastapi_routes_and_methods_match_mojo_dispatch() -> None:
         ),
         (
             "POST",
+            "/v1/messages/count_tokens",
+            {"authorization": f"Bearer {ROOT_KEY}", "anthropic-version": "2026-10-21"},
+            b'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}',
+        ),
+        (
+            "POST",
             "/v1/responses",
             {"authorization": f"Bearer {ROOT_KEY}"},
             b"{}",

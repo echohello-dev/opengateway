@@ -235,6 +235,22 @@ def test_anthropic_version_and_beta_validation(
     )
 
 
+@pytest.mark.parametrize("version", ["2023-06-01", "2026-10-21"])
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_supported_anthropic_versions_are_accepted(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str, version: str
+) -> None:
+    module = "opengateway.providers.fake_anthropic_supported_version"
+    install_fake_provider(monkeypatch, module)
+    configure_route(monkeypatch, model="claude-versions", module_name=module)
+    response = client.post(
+        path,
+        json=_messages_body(model="claude-versions"),
+        headers={**ANTHROPIC_HEADERS, "anthropic-version": version},
+    )
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize(
     "payload",
     [

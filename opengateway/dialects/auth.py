@@ -31,7 +31,9 @@ def _authenticate_token(token: str | None) -> AuthResult:
     return authenticate_token(token)
 
 
-ANTHROPIC_VERSION = "2023-06-01"
+# 2026-10-21 is what current Anthropic SDKs send. It only narrows what a request
+# may contain, so both versions share one request and response shape here.
+ANTHROPIC_VERSIONS = ("2023-06-01", "2026-10-21")
 ANTHROPIC_VERSION_HEADER = "anthropic-version"
 ANTHROPIC_BETA_HEADER = "anthropic-beta"
 _BETA_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
@@ -95,17 +97,18 @@ def authenticate_gemini(headers: Mapping[str, str] | None) -> AuthResult:
 
 
 def validate_anthropic_version(headers: Mapping[str, str] | None) -> str:
-    """Accept only ``anthropic-version: 2023-06-01``."""
+    """Accept only the ``anthropic-version`` values in ``ANTHROPIC_VERSIONS``."""
+    expected = " or ".join(ANTHROPIC_VERSIONS)
     value = header_value(headers, ANTHROPIC_VERSION_HEADER)
     if value is None or not value.strip():
         raise InvalidRequestError(
-            f"missing {ANTHROPIC_VERSION_HEADER} header; expected {ANTHROPIC_VERSION}",
+            f"missing {ANTHROPIC_VERSION_HEADER} header; expected {expected}",
             param=ANTHROPIC_VERSION_HEADER,
         )
     version = value.strip()
-    if version != ANTHROPIC_VERSION:
+    if version not in ANTHROPIC_VERSIONS:
         raise InvalidRequestError(
-            f"unsupported {ANTHROPIC_VERSION_HEADER}: {version!r}; expected {ANTHROPIC_VERSION}",
+            f"unsupported {ANTHROPIC_VERSION_HEADER}: {version!r}; expected {expected}",
             param=ANTHROPIC_VERSION_HEADER,
         )
     return version
