@@ -550,7 +550,7 @@ _SCHEMA_STATEMENTS = [
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
         target TEXT NOT NULL,
-        window TEXT NOT NULL,
+        "window" TEXT NOT NULL,
         limit_usd REAL NOT NULL,
         on_limit TEXT NOT NULL DEFAULT 'refuse',
         unknown_price TEXT NOT NULL DEFAULT 'deny',
@@ -604,7 +604,7 @@ _SCHEMA_STATEMENTS = [
         budget_id TEXT NOT NULL,
         scope TEXT NOT NULL,
         target TEXT,
-        window TEXT NOT NULL,
+        "window" TEXT NOT NULL,
         period_key TEXT NOT NULL,
         window_start TEXT,
         window_end TEXT,
@@ -1132,13 +1132,13 @@ class _SQLGovernanceStore:
         self._execute(
             """
             INSERT INTO governance_budgets (
-                id, scope, target, window, limit_usd, on_limit, unknown_price,
+                id, scope, target, "window", limit_usd, on_limit, unknown_price,
                 thresholds, workspace_id, org_id, legacy, created_at, updated_at, metadata
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 scope = excluded.scope,
                 target = excluded.target,
-                window = excluded.window,
+                "window" = excluded."window",
                 limit_usd = excluded.limit_usd,
                 on_limit = excluded.on_limit,
                 unknown_price = excluded.unknown_price,
@@ -1300,7 +1300,7 @@ class _SQLGovernanceStore:
         inserted = self._execute(
             """
             INSERT INTO governance_alerts (
-                id, budget_id, scope, target, window, period_key, window_start,
+                id, budget_id, scope, target, "window", period_key, window_start,
                 window_end, resets_at, thresholds, threshold_percent, limit_usd,
                 spent_usd, message, key_id, person_id, model, workspace_id,
                 org_id, groups, created_at
