@@ -100,7 +100,7 @@ State meanings:
 
 - `ok`: recording enabled and the store is healthy.
 - `degraded`: recording enabled, but a store write/read/sweep/init failed.
-  `last_error` carries the last failure summary.
+  `last_error` carries the last failure's exception class; the message is in the server log.
 - `disabled`: recording is off (`TRACE_ENABLED=false` or runtime toggle off).
 
 The status body from #142 also carries `export` (configured collector and

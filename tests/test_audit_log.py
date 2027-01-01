@@ -224,7 +224,7 @@ def test_audit_can_be_disabled_and_store_failure_is_non_fatal(
     assert record_audit_event("root", "test", "t") is False
     status = audit_status()
     assert status["state"] == "degraded"
-    assert "disk full" in (status["last_error"] or "")
+    assert status["last_error"] == "RuntimeError"
 
 
 def test_observability_status_includes_export_ingest_and_audit(

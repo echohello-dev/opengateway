@@ -147,7 +147,9 @@ def _mark_degraded(exc: BaseException) -> None:
     global _degraded, _last_error
     with _state_lock:
         _degraded = True
-        _last_error = f"{type(exc).__name__}: {exc}"
+        _last_error = type(exc).__name__
+    # The message may name hosts or paths, so it stays in the server log.
+    logger.warning("trace_store_degraded", exc_info=exc)
 
 
 def _mark_ok() -> None:
