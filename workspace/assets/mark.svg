@@ -1,0 +1,7 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<style>@media (prefers-color-scheme: dark) { #Arch { stroke: #edece6; } #Dot { fill: #ff5a1f; } }</style>
+<g id="OpenGateway mark">
+<path id="Arch" d="M5.07675 19.7407V11.1825C5.07675 9.34634 5.80616 7.58538 7.10452 6.28702C8.40288 4.98866 10.1638 4.25925 12 4.25925C13.8362 4.25925 15.5971 4.98866 16.8955 6.28702C18.1938 7.58538 18.9233 9.34634 18.9233 11.1825V12.4313" stroke-width="3.2685" stroke-linecap="round" stroke-linejoin="round" stroke="#151517"/>
+<path id="Dot" d="M18.9233 21.375C20.3838 21.375 21.5677 20.191 21.5677 18.7305C21.5677 17.27 20.3838 16.086 18.9233 16.086C17.4627 16.086 16.2787 17.27 16.2787 18.7305C16.2787 20.191 17.4627 21.375 18.9233 21.375Z" fill="#CC3A06"/>
+</g>
+</svg>

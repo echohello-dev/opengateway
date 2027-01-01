@@ -33,7 +33,7 @@ def install_fake_provider(
     }
 
     class FakeProvider(BaseProvider):
-        def __init__(self, api_key: str, base_url: str | None = None) -> None:
+        def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
             super().__init__(api_key, base_url)
 
         async def chat(self, request: ChatRequest) -> ChatResponse:

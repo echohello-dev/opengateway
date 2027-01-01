@@ -16,6 +16,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import httpx
+
 Dialect = Literal["openai", "anthropic", "gemini", "responses"]
 
 
@@ -270,6 +272,60 @@ ERROR_CODES: dict[str, ErrorSpec] = {
             "Upstream provider (and fallback, if any) failed.",
         ),
         _spec(
+            "upstream_auth_failed",
+            502,
+            False,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Provider rejected the gateway's credential.",
+        ),
+        _spec(
+            "upstream_rate_limited",
+            502,
+            True,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Provider rate limited the gateway.",
+        ),
+        _spec(
+            "upstream_rejected",
+            502,
+            False,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Provider rejected the request.",
+        ),
+        _spec(
+            "upstream_unavailable",
+            502,
+            True,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Provider was unreachable or returned a server error.",
+        ),
+        _spec(
+            "upstream_timeout",
+            502,
+            True,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Provider did not answer in time.",
+        ),
+        _spec(
+            "upstream_invalid_response",
+            502,
+            True,
+            "upstream_error",
+            "api_error",
+            "UNAVAILABLE",
+            "Provider returned a response the gateway could not read.",
+        ),
+        _spec(
             "invalid_upstream_response",
             502,
             True,
@@ -373,6 +429,50 @@ _CODE_FOR_STATUS: dict[int, str] = {
     503: "provider_unavailable",
     504: "provider_timeout",
 }
+
+
+UPSTREAM_MESSAGE = "upstream provider error"
+
+
+def error_envelope(kind: str, message: str, code: str | None = None) -> dict[str, dict[str, str]]:
+    """Return the object both servers send for a failed chat request."""
+    error = {"message": message, "type": kind}
+    if code:
+        error["code"] = code
+    return {"error": error}
+
+
+def upstream_envelope(code: str) -> dict[str, dict[str, str]]:
+    """Envelope for a provider failure. Upstream detail never reaches the client."""
+    return error_envelope("upstream_error", UPSTREAM_MESSAGE, code)
+
+
+class UpstreamError(RuntimeError):
+    """A provider call failed. ``code`` is the stable client-facing cause."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def upstream_error_code(exc: BaseException) -> str:
+    """Classify a provider failure into its ``error.code``."""
+    if isinstance(exc, UpstreamError):
+        return exc.code
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (401, 403):
+            return "upstream_auth_failed"
+        if status == 429:
+            return "upstream_rate_limited"
+        return "upstream_unavailable" if status >= 500 else "upstream_rejected"
+    if isinstance(exc, httpx.TimeoutException | TimeoutError):
+        return "upstream_timeout"
+    if isinstance(exc, httpx.TransportError | ConnectionError):
+        return "upstream_unavailable"
+    if isinstance(exc, json.JSONDecodeError):
+        return "upstream_invalid_response"
+    return "upstream_error"
 
 
 def error_spec(code: str) -> ErrorSpec:
@@ -618,6 +718,8 @@ def to_gateway_error(exc: BaseException) -> GatewayError:
         if "model" in lower:
             return PermissionDeniedError(msg)
         return InvalidApiKeyError(msg)
+    if isinstance(exc, UpstreamError | httpx.HTTPStatusError | httpx.TransportError):
+        return GatewayError(UPSTREAM_MESSAGE, code=upstream_error_code(exc))
     if isinstance(exc, ValueError):
         return InvalidRequestError(str(exc))
     if isinstance(exc, RuntimeError):
@@ -760,10 +862,3 @@ def stream_error_frame(error: GatewayError, dialect: Dialect = "openai") -> str:
     if dialect == "gemini":
         return f"data: {json.dumps(gemini_error_body(error))}\n\n"
     return f"data: {json.dumps(openai_error_body(error))}\n\ndata: [DONE]\n\n"
-
-
-def upstream_stream_error_frame(dialect: Dialect = "openai") -> str:
-    """The in-stream event for an upstream failure after headers were sent."""
-    return stream_error_frame(
-        GatewayError("upstream provider error", code="upstream_error"), dialect
-    )

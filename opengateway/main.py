@@ -5,6 +5,7 @@ import contextlib
 import hmac
 import json
 import threading
+import time
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal
 
@@ -83,6 +84,7 @@ from opengateway.dialects.pipeline import (
     save_responses_history,
 )
 from opengateway.errors import (
+    UPSTREAM_MESSAGE,
     BudgetExceededError,
     GatewayError,
     GuardrailBlockedError,
@@ -97,7 +99,7 @@ from opengateway.errors import (
     retry_headers,
     stream_error_frame,
     to_gateway_error,
-    upstream_stream_error_frame,
+    upstream_error_code,
 )
 from opengateway.failover import MAX_ATTEMPTS_HEADER, parse_max_attempts_header
 from opengateway.fidelity import (
@@ -118,6 +120,7 @@ from opengateway.guardrails import (
 )
 from opengateway.guardrails_routes import router as guardrails_router
 from opengateway.ingest import ingest_otlp_payload
+from opengateway.log_setup import configure_logging, uvicorn_log_level
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_rate_limit,
@@ -139,8 +142,9 @@ from opengateway.mojo_bridge.routing import (
     preflight_provider_credential,
     resolve_route,
 )
-from opengateway.mojo_bridge.stream import _extract_total_tokens
+from opengateway.mojo_bridge.stream import _extract_usage
 from opengateway.request_id import RequestIdMiddleware
+from opengateway.request_log import log_chat_outcome
 from opengateway.request_validation import (
     json_content_types,
     parse_json_bytes,
@@ -374,6 +378,7 @@ async def _relay_chat_stream(
     lease: ConcurrencyLease | None = None,
     reservation_id: str | None = None,
     request_body: dict[str, Any] | None = None,
+    started: float | None = None,
 ) -> AsyncGenerator[str, None]:
     """Forward upstream chunks as SSE and always settle consumed usage.
 
@@ -381,6 +386,7 @@ async def _relay_chat_stream(
     trace outcome ``cancelled`` but still records token/dollar accounting:
     the last observed usage if any, otherwise a conservative estimate from
     prompt size and streamed deltas.
+    The JSON chat log records the usage the provider reported.
     """
     from opengateway.usage import extract_completion_delta, settle_stream_usage
 
@@ -395,12 +401,10 @@ async def _relay_chat_stream(
         nonlocal total_tokens, usage
         if not chunk:
             return
-        found = _extract_total_tokens(chunk)
-        if found:
-            total_tokens = found
-        parsed = _extract_stream_usage(chunk)
-        if parsed:
+        parsed = _extract_usage(chunk)
+        if parsed is not None:
             usage = parsed
+            total_tokens = parsed["total_tokens"]
         piece = extract_completion_delta(chunk)
         if piece:
             completion_parts.append(piece)
@@ -452,18 +456,19 @@ async def _relay_chat_stream(
         except StreamFallbackError as exc:
             stream_failed = True
             on_mid_stream_error(exc)
+            code = upstream_error_code(exc.original)
             if trace is not None:
                 trace.finish_error(
                     status_code=200,
-                    error_code="upstream_error",
-                    error_message="upstream provider error",
+                    error_code=code,
+                    error_message=UPSTREAM_MESSAGE,
                     route=route,
                     provider=_stream_provider(trace),
                     primary_provider=provider_name(primary_module),
                 )
             # Headers are already sent: report the failure in-stream, in
             # the Chat Completions shape, after any text already relayed.
-            yield upstream_stream_error_frame()
+            yield stream_error_frame(GatewayError(UPSTREAM_MESSAGE, code=code))
             return
         except (GeneratorExit, asyncio.CancelledError):
             client_gone = True
@@ -526,28 +531,17 @@ async def _relay_chat_stream(
                     stream=True,
                 )
             trace.submit()
+        log_chat_outcome(
+            key_id=key_id,
+            model=model,
+            status=200,
+            started=started if started is not None else time.perf_counter(),
+            stream=True,
+            usage=usage or None,
+            route=route,
+        )
         cancel.set()
         await stream.aclose()
-
-
-def _extract_stream_usage(chunk: str) -> dict[str, int]:
-    if '"usage"' not in chunk:
-        return {}
-    try:
-        payload = json.loads(chunk)
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    usage = payload.get("usage")
-    if not isinstance(usage, dict):
-        return {}
-    result: dict[str, int] = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        value = usage.get(key)
-        if isinstance(value, (int, float)):
-            result[key] = int(value)
-    return result
 
 
 def _stream_provider(trace: TraceContext) -> str | None:
@@ -610,6 +604,8 @@ async def _response_purge_loop() -> None:
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     global _alert_worker_task, _response_purge_task, _retention_task
+    # Apply ``LOG_LEVEL`` before the first request, including under uvicorn.
+    configure_logging()
     settings = get_settings()
     validate_startup_security(settings)
     with contextlib.suppress(Exception):
@@ -807,13 +803,19 @@ async def chat_completions(
     request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
 ) -> Response:
+    started = time.perf_counter()
     trace = _trace_for_request(request, virtual_key)
     route: Any = None
     primary_module: str | None = None
     lease: ConcurrencyLease | None = None
     reservation_id: str | None = None
+    # Feeds the JSON chat log line for requests rejected before a response.
+    log_model = ""
+    log_stream = False
     try:
         payload = await _read_json_object(request)
+        log_model = payload["model"] if isinstance(payload.get("model"), str) else ""
+        log_stream = payload.get("stream") is True
         trace.take_request(payload)
         _validate_request(payload)
         payload = run_input_guardrails(
@@ -881,7 +883,7 @@ async def chat_completions(
             virtual_key.key_id,
             virtual_key.tpm_limit,
             requested_body,
-            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+            route=route,
         )
 
         targets = resolved.targets
@@ -935,7 +937,8 @@ async def chat_completions(
                     fallback=fallback_module,
                     error=str(exc),
                 )
-                raise _upstream_error() from exc
+                original = exc.original if isinstance(exc, StreamFallbackError) else exc
+                raise _upstream_error(original) from exc
 
             def _log_mid_stream(exc: StreamFallbackError) -> None:
                 logger.warning(
@@ -969,6 +972,7 @@ async def chat_completions(
                     lease=relay_lease,
                     reservation_id=relay_reservation,
                     request_body=request_body,
+                    started=started,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -998,7 +1002,7 @@ async def chat_completions(
                 fallback=fallback_module,
                 error=str(exc),
             )
-            raise _upstream_error() from exc
+            raise _upstream_error(exc) from exc
 
         if used_module != primary_module:
             logger.info(
@@ -1042,8 +1046,26 @@ async def chat_completions(
             usage=usage if isinstance(usage, dict) else None,
         )
         trace.submit()
+        log_chat_outcome(
+            key_id=virtual_key.key_id,
+            model=body.model,
+            status=200,
+            started=started,
+            stream=False,
+            usage=usage if isinstance(usage, dict) and usage else None,
+            route=route,
+        )
         return JSONResponse(content=envelope, headers=response_headers)
     except Exception as exc:
+        log_chat_outcome(
+            key_id=virtual_key.key_id,
+            model=log_model,
+            status=to_gateway_error(exc).status,
+            started=started,
+            stream=log_stream,
+            usage=None,
+            route=route,
+        )
         trace.finish_error(exc, route=route, primary_provider=provider_name(primary_module))
         trace.submit()
         raise
@@ -2153,9 +2175,8 @@ async def admin_create_alert_channel(
         if workspace_id and workspace_id != scoped_ws:
             raise PermissionDeniedError("admin credential is scoped to another workspace")
         workspace_id = str(scoped_ws)
-    elif allowed is not None:
-        if workspace_id is None or workspace_id not in allowed:
-            raise PermissionDeniedError("alert channel is outside this principal's workspace scope")
+    elif allowed is not None and (workspace_id is None or workspace_id not in allowed):
+        raise PermissionDeniedError("alert channel is outside this principal's workspace scope")
     summary = create_channel(
         name=body.name,
         kind=body.kind,
@@ -2534,8 +2555,8 @@ async def delete_routing_router(
     return delete_router(router_id)
 
 
-def _upstream_error() -> GatewayError:
-    return GatewayError("upstream provider error", code="upstream_error")
+def _upstream_error(exc: BaseException) -> GatewayError:
+    return GatewayError(UPSTREAM_MESSAGE, code=upstream_error_code(exc))
 
 
 def cli() -> None:
@@ -2543,10 +2564,12 @@ def cli() -> None:
     import uvicorn
 
     settings = get_settings()
+    configure_logging(settings.log_level)
     uvicorn.run(
         "opengateway.main:app",
         host=settings.host,
         port=settings.port,
         workers=settings.workers,
         reload=settings.debug,
+        log_level=uvicorn_log_level(settings.log_level),
     )

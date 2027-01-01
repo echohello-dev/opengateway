@@ -33,8 +33,7 @@ class OpenAIProvider(BaseProvider):
         response = await self._client.post(
             f"{self.base_url}/chat/completions",
             headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
+                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
                 **request.headers,
             },
             json=payload,
@@ -89,8 +88,7 @@ class OpenAIProvider(BaseProvider):
             "POST",
             f"{self.base_url}/chat/completions",
             headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
+                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
                 **request.headers,
             },
             json=payload,

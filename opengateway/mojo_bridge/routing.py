@@ -6,8 +6,9 @@ between the streaming and non-streaming paths:
 1. ``resolve_route``: look up the ``RouteRule`` for a model. Returns
    ``None`` when the model has no explicit rule; the bridge then falls
    back to the legacy prefix-based provider selection.
-2. ``estimate_request_cost_usd``: best-effort upper bound on what this
-   request will cost upstream. Drives the per-key ``max_cost_usd`` cap.
+2. ``estimate_request_cost_usd`` and ``estimate_request_tokens``:
+   best-effort upper bounds on upstream cost and token use. They drive
+   the per-key ``max_cost_usd`` cap and ``tpm_limit``.
 3. ``chat_with_fallback``: try the primary provider, and on a retryable
    failure (5xx / 429 / connection or timeout error) try a configured
    fallback provider exactly once. Streaming variant falls back only
@@ -17,6 +18,7 @@ between the streaming and non-streaming paths:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -33,8 +35,8 @@ from opengateway.catalogue import (
     prefix_to_module,
     provider_id_for,
 )
-from opengateway.config import RouteRule, get_settings
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.config import RouteRule, get_settings, output_token_limit
+from opengateway.errors import ProviderNotConfiguredError, UpstreamError, upstream_error_code
 from opengateway.failover import (
     CONTINUATION_MAX_RETRIES,
     attempt_failure_class,
@@ -70,9 +72,7 @@ _OpenAIEnvelope = dict[str, Any]
 _CHARS_PER_TOKEN = 4
 
 
-# Provider module name → settings field name. Keep this table small:
-# adding a provider means adding both a key here and a row to the
-# default ``_PREFIX_ROUTE`` fallback.
+# Adapters with standalone settings fields.
 _PROVIDER_MODULE_TO_SETTINGS_API_KEY = {
     "opengateway.providers.openai": "openai_api_key",
     "opengateway.providers.anthropic": "anthropic_api_key",
@@ -260,6 +260,12 @@ def _prefix_to_module(model: str) -> str:
     return prefix_to_module(model)
 
 
+def requires_api_key(provider_module: str) -> bool:
+    return provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY or _provider_requires_credential(
+        provider_module
+    )
+
+
 def resolve_provider_api_key(
     provider_module: str, *, workspace_id: str | None = None
 ) -> str | None:
@@ -351,6 +357,51 @@ def is_credential_failure(exc: BaseException) -> bool:
     return is_retryable_error(exc)
 
 
+def _prompt_tokens(body: dict[str, Any]) -> int:
+    """Upper bound on prompt tokens from the JSON length of ``messages``."""
+    try:
+        prompt_chars = len(json.dumps(body.get("messages", []), default=str))
+    except (TypeError, ValueError):
+        prompt_chars = 0
+    return max(1, prompt_chars // _CHARS_PER_TOKEN)
+
+
+def _completion_ceiling(rule: RouteRule | None, body: dict[str, Any]) -> int:
+    """Worst-case completion tokens for a cap.
+
+    Both ``max_tokens`` and ``max_completion_tokens`` count. When a client
+    sends both, the larger is reserved, since providers differ on which one
+    wins. With neither, the limit is :func:`output_token_limit`.
+    """
+    requested = [
+        limit
+        for key in ("max_tokens", "max_completion_tokens")
+        if (limit := _as_int(body.get(key))) is not None
+    ]
+    if requested:
+        return max(requested)
+    return int(str(output_token_limit(rule)))
+
+
+def _as_int(value: Any) -> int | None:
+    """A client limit as an int. Anything else is left for the provider to reject."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def estimate_request_tokens(rule: RouteRule | None, body: dict[str, Any]) -> int:
+    """Upper-bound token reservation for a per-key TPM check.
+
+    Prompt tokens use the same characters-per-token estimate as the
+    cost cap. Completion tokens use :func:`_completion_ceiling`. The
+    reservation is spent when the request is admitted. Actual usage is
+    not added on top.
+    """
+    return _prompt_tokens(body) + _completion_ceiling(rule, body)
+
+
 def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
     """Upper-bound estimate of the upstream dollar cost for ``body``.
 
@@ -360,23 +411,10 @@ def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
     ``max_output_tokens`` (when set). Worst-case is the right bias for
     a cost cap.
     """
-    try:
-        prompt_chars = len(json.dumps(body.get("messages", []), default=str))
-    except (TypeError, ValueError):
-        prompt_chars = 0
-    prompt_tokens = max(1, prompt_chars // _CHARS_PER_TOKEN)
-
-    max_completion = body.get("max_tokens")
-    if max_completion is None:
-        max_completion = rule.max_output_tokens
-    if max_completion is None:
-        # Last-resort ceiling so a misconfigured rule can't make the
-        # estimate silently zero. 4k is a common default for cheap
-        # models and won't over-estimate by orders of magnitude.
-        max_completion = 4096
-
+    prompt_tokens = _prompt_tokens(body)
+    max_completion = _completion_ceiling(rule, body)
     prompt_cost = (prompt_tokens / 1000.0) * rule.input_price_per_1k
-    output_cost = (int(max_completion) / 1000.0) * rule.output_price_per_1k
+    output_cost = (max_completion / 1000.0) * rule.output_price_per_1k
     return prompt_cost + output_cost
 
 
@@ -470,10 +508,10 @@ def _provider_call_kwargs(
     """Resolve the API key + base URL for ``provider_module``.
 
     Only enforces "API key configured" for modules with a registered
-    key field (``openai``, ``anthropic``) or a configured key pool /
-    workload identity principal. Custom adapters and test stubs that
-    don't need a real key are passed through; their provider class can
-    decide what to do with ``""``.
+    key field (``openai``, ``anthropic``), a hosted registry entry, or a
+    configured key pool / workload identity principal. Custom adapters and
+    test stubs that don't need a real key are passed through; their
+    provider class can decide what to do with ``""``.
     """
     dispatch = _resolve_dispatch(provider_module, workspace_id)
     return dispatch.api_key, dispatch.base_url
@@ -521,7 +559,11 @@ async def _provider_chat(
                 raise _RetryableError(last_exc) from last_exc
             raise
         provider_cls = _load_provider_class(provider_module)
-        provider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+        provider = provider_cls(
+            api_key=dispatch.api_key,
+            base_url=dispatch.base_url,
+            timeout=get_settings().default_timeout,
+        )
         try:
             request = _to_chat_request(body)
             response = await provider.chat(request)
@@ -550,9 +592,12 @@ async def _provider_chat(
                 # the bridge should return 502 upstream_error, not 500
                 # internal_error, since this is the provider failing, not
                 # us.
-                raise RuntimeError(
-                    f"upstream provider {provider_module} returned {exc.response.status_code}"
+                raise UpstreamError(
+                    f"upstream provider {provider_module} returned {exc.response.status_code}",
+                    upstream_error_code(exc),
                 ) from exc
+            if isinstance(exc, json.JSONDecodeError):
+                raise _provider_failure(provider_module, exc) from exc
             raise
         else:
             if dispatch.pool_provider and dispatch.pool_entry_id:
@@ -798,7 +843,11 @@ async def chat_with_fallback(
                 raise
             # A provider after an earlier failure with no key is still an
             # upstream failure, not 503 configuration_error.
-            failure = _provider_failure(target.module, missing_key)
+            # The client sees why the request first failed.
+            failure = UpstreamError(
+                f"upstream provider {target.module} failed: {missing_key!r}",
+                upstream_error_code(primary_error or missing_key),
+            )
             raise failure from (primary_error or missing_key)
         except _RetryableError as retry_exc:
             failure_class = classify_failure(retry_exc.original)
@@ -904,9 +953,11 @@ async def chat_with_fallback(
     raise failure from (primary_error or last_error)
 
 
-def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
-    """Build the ``RuntimeError`` the bridge maps to 502. Caller does the raise."""
-    return RuntimeError(f"upstream provider {provider_module} failed: {exc!r}")
+def _provider_failure(provider_module: str, exc: BaseException) -> UpstreamError:
+    """Build the error both servers map to 502. Caller does the raise."""
+    return UpstreamError(
+        f"upstream provider {provider_module} failed: {exc!r}", upstream_error_code(exc)
+    )
 
 
 # ── Streaming variant (pre-first-frame fallback only) ─────────────────────
@@ -923,6 +974,13 @@ class StreamFallbackError(Exception):
         super().__init__(str(original))
         self.original = original
         self.on_fallback = on_fallback
+
+
+def first_frame_deadline_s() -> float:
+    """Longest wait for a stream's first frame: one provider timeout for the
+    primary, one for the fallback, and some slack.
+    """
+    return 2 * get_settings().default_timeout + 5.0
 
 
 async def chat_stream_with_fallback(
@@ -974,6 +1032,11 @@ async def chat_stream_with_fallback(
     attempts_used = 0
     target_index = 0
     same_provider_retries = 0
+    # One deadline for every attempt, applied only until the first frame. It
+    # cancels the pending read, so a provider that sends nothing but
+    # keep-alives is closed and, being out of time, not retried.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + first_frame_deadline_s()
 
     while target_index < len(targets) and attempts_used < cap:
         target = targets[target_index]
@@ -1044,9 +1107,9 @@ async def chat_stream_with_fallback(
         try:
             request = _to_chat_request(_body_for_target(body, target), stream=True)
             provider_iter = provider.chat_stream(request)
-            first = await _anext_or_none(provider_iter)
-            if first is not None:
-                started = True
+            async with asyncio.timeout_at(deadline):
+                first = await _first_chunk(provider_iter)
+            started = True
             tracker.record_success(health_key)
             if dispatch.pool_provider and dispatch.pool_entry_id:
                 service.report_pool_success(
@@ -1055,19 +1118,6 @@ async def chat_stream_with_fallback(
                     affinity_key=affinity_key,
                     workspace_id=workspace_id,
                 )
-            if first is None:
-                attempts_used += 1
-                _note_attempt(
-                    attempts,
-                    provider=target.module,
-                    model=model,
-                    outcome="success",
-                    started=started_at,
-                    attempt_number=attempts_used,
-                    extra={"health_state": health_reason},
-                )
-                attempt_noted = True
-                return
             yield _rewrite_stream_chunk_model(first, requested)
             if cancel.is_set():
                 if not attempt_noted:
@@ -1142,7 +1192,12 @@ async def chat_stream_with_fallback(
                     extra={"health_state": health_reason},
                 )
                 attempt_noted = True
-            if started or not is_fallback_error(exc):
+            # Nothing has been sent, so an empty stream is as safe to retry as a
+            # dropped connection. Past the deadline there is no time to retry.
+            retryable = is_fallback_error(exc) or isinstance(exc, _EmptyStreamError)
+            if isinstance(exc, TimeoutError) and loop.time() >= deadline:
+                retryable = False
+            if started or not retryable:
                 raise StreamFallbackError(exc, on_fallback=on_fallback) from (
                     exc
                     if target_index == 0 and same_provider_retries == 0
@@ -1204,6 +1259,23 @@ async def chat_stream_with_fallback(
     )
 
 
+class _EmptyStreamError(UpstreamError):
+    """The provider closed a stream before sending any data."""
+
+    def __init__(self) -> None:
+        super().__init__("upstream stream ended with no data", "upstream_invalid_response")
+
+
+async def _first_chunk(iterator: AsyncGenerator[str, None]) -> str:
+    """Pull the first frame. A stream that ends without one is a failure,
+    not an empty success.
+    """
+    first = await _anext_or_none(iterator)
+    if first is None:
+        raise _EmptyStreamError
+    return first
+
+
 def _instantiate_provider_with_dispatch(
     provider_module: str,
     body: dict[str, Any],
@@ -1215,7 +1287,11 @@ def _instantiate_provider_with_dispatch(
 
     dispatch = _resolve_dispatch(provider_module, workspace_id, affinity_key)
     provider_cls = _load_provider_class(provider_module)
-    instance: BaseProvider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+    instance: BaseProvider = provider_cls(
+        api_key=dispatch.api_key,
+        base_url=dispatch.base_url,
+        timeout=get_settings().default_timeout,
+    )
     return instance, dispatch
 
 

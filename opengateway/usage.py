@@ -42,11 +42,6 @@ def requested_max_output_tokens(body: dict[str, Any], default: int | None = None
     return max(0, int(default)) if default is not None else 4096
 
 
-def estimate_request_tokens(body: dict[str, Any], max_output_tokens: int | None = None) -> int:
-    """Conservative admission token estimate for TPM enforcement."""
-    return estimate_prompt_tokens(body) + requested_max_output_tokens(body, max_output_tokens)
-
-
 def _collect_text(value: Any) -> str:
     if isinstance(value, str):
         return value

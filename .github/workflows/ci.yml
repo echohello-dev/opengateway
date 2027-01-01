@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 
@@ -46,6 +45,27 @@ jobs:
 
       - name: Test
         run: uv run pytest -v --tb=short
+
+  workspace:
+    name: Workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Lint workspace
+        run: npm run lint:workspace
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps --only-shell chromium
+
+      - name: Test workspace
+        run: npm run test:workspace
 
   mojo:
     name: Mojo (Ubuntu)
@@ -182,13 +202,20 @@ jobs:
           cd sdk/rust
           cargo test
 
+      # Runs the binary the Build step produced against the mock upstream.
+      - name: Smoke test (running binary)
+        run: |
+          libpython=$(ls "$PWD"/.pixi/envs/mojo/lib/libpython3.*.so | head -1)
+          MOJO_PYTHON_LIBRARY="$libpython" PYTHONPATH="$PWD" \
+            pixi run -e mojo bash tests/mojo_smoke.sh opengateway/mojo/main
+
   # Convergence job — the single required status check on the main
-  # branch. Waits for the full Python matrix, Mojo build/tests, Helm
-  # and SDK jobs; any failure blocks the check.
+  # branch. Waits for the full Python matrix, workspace, Mojo build/tests,
+  # Helm and SDK jobs; any failure blocks the check.
   ci:
     name: CI
     runs-on: ubuntu-latest
-    needs: [python, mojo, helm, sdks]
+    needs: [python, workspace, mojo, helm, sdks]
     if: always()
     steps:
       - name: Python matrix result
@@ -197,6 +224,15 @@ jobs:
           echo "Python matrix result: $result"
           if [ "$result" != "success" ]; then
             echo "::error::Python matrix did not succeed (result=$result)."
+            exit 1
+          fi
+
+      - name: Workspace result
+        run: |
+          result="${{ needs.workspace.result }}"
+          echo "Workspace result: $result"
+          if [ "$result" != "success" ]; then
+            echo "::error::Workspace lint or tests did not succeed (result=$result)."
             exit 1
           fi
 

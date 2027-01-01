@@ -242,7 +242,7 @@ def prepare_dialect_request(
                 str(auth.key_id),
                 getattr(auth, "tpm_limit", None),
                 request.chat_body,
-                max_output_tokens=(getattr(route, "max_output_tokens", None) if route else None),
+                route=route,
             )
 
         targets = resolved.targets

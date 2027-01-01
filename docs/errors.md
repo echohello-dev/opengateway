@@ -81,6 +81,12 @@ dialects.
 | `rate_limited` | 429 | yes | `rate_limit_error` | Per-key RPM, or the server's admission limiter on the Mojo binary. |
 | `internal_error` | 500 | yes | `internal_error` | An unexpected gateway failure. |
 | `upstream_error` | 502 | yes | `upstream_error` | The upstream provider failed, and so did the fallback if one is set. |
+| `upstream_auth_failed` | 502 | no | `upstream_error` | The provider rejected the gateway's credential (401 or 403). |
+| `upstream_rate_limited` | 502 | yes | `upstream_error` | The provider rate limited the gateway (429). |
+| `upstream_rejected` | 502 | no | `upstream_error` | The provider rejected the request with another 4xx. |
+| `upstream_unavailable` | 502 | yes | `upstream_error` | The provider answered with a 5xx, or the connection failed. |
+| `upstream_timeout` | 502 | yes | `upstream_error` | The provider did not answer in time. |
+| `upstream_invalid_response` | 502 | yes | `upstream_error` | The provider answered with something that was not valid JSON. |
 | `invalid_upstream_response` | 502 | yes | `upstream_error` | *Reserved.* The upstream answered with something the gateway could not translate. |
 | `structured_output_failed` | 502 | no | `upstream_error` | The response for a requested `response_format` (`json_object` / `json_schema`) was not valid JSON or failed schema enforcement. Carries `x-og-structured-output: failed`. |
 | `provider_unavailable` | 503 | yes | `upstream_error` | Every provider for the model is disabled/unavailable. |

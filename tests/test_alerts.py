@@ -576,7 +576,9 @@ def test_slack_test_send_and_failed_delivery_retry(
         reset_delivery_state()
         monkeypatch.setenv("SLACK_WEBHOOK_URL", stub.url)
         get_settings.cache_clear()
-        now = datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
+        # Forced processing uses the wall clock for the retry window, so a
+        # pinned date expires a day later.
+        now = datetime.now(UTC)
         budget = create_budget(
             scope="key",
             target="vk_test",

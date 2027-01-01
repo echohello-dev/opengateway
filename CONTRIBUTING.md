@@ -35,6 +35,19 @@ opengateway
 pixi run -e mojo mojo run opengateway/mojo/main.mojo
 ```
 
+### Workspace checks
+
+Use Node.js 24 and Python 3 to run the workspace lint and browser tests.
+
+```bash
+npm ci
+npm run lint:workspace
+npx playwright install --only-shell chromium
+npm run test:workspace
+```
+
+GitHub runs these checks alongside the Python matrix as part of the required `CI` check on `main`.
+
 ## Code Style
 
 - Python 3.11+ with type hints
@@ -79,7 +92,7 @@ opengateway/
 │   ├── providers/           # Provider adapters (called by the bridge)
 │   │   ├── base.py
 │   │   ├── openai.py
-│   │   └── anthropic.py     # stub, falls back from OpenAI when configured
+│   │   └── anthropic.py     # native Anthropic Messages adapter
 │   ├── mojo/                # Mojo server on flare, default deployment
 │   │   ├── main.mojo        # flare HTTP server + middleware stack
 │   │   ├── routes.mojo      # Route classifier (transport routing)

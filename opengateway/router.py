@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from opengateway.capabilities import ModelCapabilities, capabilities_for
+from opengateway.config import get_settings
 from opengateway.errors import ProviderNotConfiguredError
 from opengateway.providers.base import BaseProvider
 
@@ -78,7 +79,9 @@ class Router:
         if provider_key not in self._providers:
             api_key, base_url = _provider_call_kwargs(provider_key, {})
             provider_cls = _load_provider_class(provider_key)
-            self._providers[provider_key] = provider_cls(api_key=api_key, base_url=base_url)
+            self._providers[provider_key] = provider_cls(
+                api_key=api_key, base_url=base_url, timeout=get_settings().default_timeout
+            )
         return self._providers[provider_key]
 
     def reset(self) -> None:

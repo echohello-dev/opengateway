@@ -5,7 +5,8 @@ Redis. The Mojo-side ``RateLimit`` middleware (ADR-003 follow-up 3) is a
 coarse process-level admission gate; this limiter is the per-key
 counterpart: it enforces ``rpm_limit`` and ``tpm_limit`` on each virtual
 key's ``AuthResult``. TPM admission charges a conservative estimate of
-prompt tokens plus requested maximum output tokens.
+prompt tokens plus requested maximum output tokens. The two caps use
+separate Redis buckets.
 
 Design notes:
 
@@ -59,6 +60,16 @@ return 1
 """.strip()
 
 
+def projected_sliding_window(
+    prev_count: int,
+    curr_count: int,
+    elapsed_fraction: float,
+    incoming: int = 0,
+) -> float:
+    """Weighted window: the previous minute decays as the current one elapses."""
+    return prev_count * (1.0 - elapsed_fraction) + curr_count + incoming
+
+
 class RateLimiter(Protocol):
     """Per-key admission check seam."""
 
@@ -73,15 +84,15 @@ class RateLimiter(Protocol):
 
 def _weighted_window_admits(
     *,
-    previous: float,
-    current: float,
+    previous: int,
+    current: int,
     elapsed_fraction: float,
     limit: int,
     amount: int,
 ) -> bool:
     """Pure admission predicate matching the Lua script semantics."""
-    estimated = previous * (1.0 - elapsed_fraction) + current
-    return estimated + amount <= limit
+    estimated = projected_sliding_window(previous, current, elapsed_fraction, amount)
+    return estimated <= limit
 
 
 class RedisRateLimiter:

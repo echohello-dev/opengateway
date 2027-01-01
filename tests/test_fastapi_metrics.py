@@ -317,6 +317,8 @@ async def test_stream_disconnect_still_counts_tokens() -> None:
         model="local-writer",
         cancel=threading.Event(),
         on_mid_stream_error=lambda exc: None,
+        started=0.0,
+        route=None,
     )
     frame = await relay.__anext__()
     assert frame.startswith("data:")

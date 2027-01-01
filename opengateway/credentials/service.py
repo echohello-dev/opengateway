@@ -69,6 +69,7 @@ from opengateway.hotpath import (
     invalidate_hotpath_caches,
     register_invalidator,
 )
+from opengateway.providers.registry import HOSTED_BASE_URLS, hosted_name
 
 _KEY_POOLS_CACHE_LOCK = threading.Lock()
 _KEY_POOLS_CACHE: dict[tuple[int, int], tuple[Settings, list[KeyPool]]] = {}
@@ -472,6 +473,12 @@ class CredentialService:
         return None
 
     def _base_url_for(self, provider_module: str, provider: str) -> str | None:
+        if name := hosted_name(provider_module):
+            # Without this a hosted key would reach the OpenAI default host.
+            entry = self.settings.hosted_providers.get(name)
+            if entry is not None and entry.base_url:
+                return _validate_base_url(str(entry.base_url).rstrip("/"), self.settings)
+            return HOSTED_BASE_URLS.get(name)
         base_name = None
         if provider_module in {
             "opengateway.providers.openai",

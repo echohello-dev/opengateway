@@ -674,7 +674,7 @@ async def test_pre_stream_unexpected_exception_releases_lease_and_reservation(
     budget = create_budget(scope="key", target="vk_test", limit_usd=10.0, window="month")
 
     class BrokenInitProvider(BaseProvider):
-        def __init__(self, api_key: str, base_url: str | None = None) -> None:
+        def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
             raise ValueError("boom")
 
         async def chat(self, request: Any) -> Any:

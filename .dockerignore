@@ -17,3 +17,8 @@ build
 docs
 helm
 tests
+# Local build output and vendored checkouts.
+.tmp
+node_modules
+flare
+**/__pycache__

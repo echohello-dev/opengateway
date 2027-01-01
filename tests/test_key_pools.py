@@ -309,7 +309,7 @@ def test_dispatch_retries_next_pool_entry_and_cools_failed_key(
     fail_next = [True]
 
     class FakeProvider:
-        def __init__(self, api_key: str, base_url: str | None = None) -> None:
+        def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
             self.api_key = api_key
 
         async def chat(self, request: Any) -> ChatResponse:

@@ -373,7 +373,7 @@ def test_dispatch_uses_stored_key_and_companion_base_url_over_environment(
     seen: list[tuple[str, str | None]] = []
 
     class FakeProvider:
-        def __init__(self, api_key: str, base_url: str | None = None) -> None:
+        def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
             seen.append((api_key, base_url))
 
         async def chat(self, request: Any) -> ChatResponse:

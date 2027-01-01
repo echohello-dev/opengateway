@@ -137,6 +137,30 @@ def test_fastapi_non_object_body_is_invalid_request_error(client: TestClient) ->
     assert error["code"] == "invalid_json"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"model":', id="truncated"),
+        pytest.param(b"\xff\xfe{", id="not-utf8"),
+        pytest.param(
+            b'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"\xff"}]}',
+            id="not-utf8-value",
+        ),
+        pytest.param(b"[" * 200_000, id="too-deep"),
+    ],
+)
+def test_fastapi_malformed_body_is_invalid_request_error(client: TestClient, raw: bytes) -> None:
+    headers = {**ROOT_KEY_HEADER, "Content-Type": "application/json"}
+    response = client.post("/v1/chat/completions", content=raw, headers=headers)
+
+    assert response.status_code == 400
+    assert _error(response) == {
+        "message": "request body must be a JSON object",
+        "type": "invalid_request_error",
+        "code": "invalid_json",
+    }
+
+
 def test_fastapi_unknown_model_is_model_not_found(client: TestClient) -> None:
     """ADR-005: an unknown model is ``404 model_not_found`` (was 400)."""
     response = client.post(

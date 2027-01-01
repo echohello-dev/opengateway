@@ -1,6 +1,8 @@
 # Configuration
 
-Everything is environment variables or `.env`. The README shows the quick paths; this page is the full reference.
+See [Self-host chat models](local-models.md) for `LOCAL_SERVERS`, model IDs and local fallback examples.
+
+Configure the gateway with environment variables or a `.env` file. The default Mojo server listens on `127.0.0.1:8080` with one worker. It reads `HOST` and `PORT` from the process environment, not from `.env`. The container image sets `HOST=0.0.0.0`. The worker count is fixed in [main.mojo](../opengateway/mojo/main.mojo).
 
 ## Environment variables
 
@@ -9,6 +11,8 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `ROOT_KEY` | _(required)_ | Admin key with full access. Startup fails if unset, set to the historical `sk-root-change-me` default, shorter than 12 characters, or trivially repetitive. Generate with `openssl rand -hex 32`. |
 | `OPENAI_API_KEY` | _(unset)_ | Upstream key for `gpt-*` and `openai/*`. |
 | `ANTHROPIC_API_KEY` | _(unset)_ | Upstream key for `claude-*` and `anthropic/*`. |
+| `HOSTED_PROVIDERS` | `{}` | JSON object with [hosted chat keys and endpoints](providers.md). |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Versioned API root for [Anthropic Messages](providers/anthropic.md). |
 | `ROUTES_JSON` | _(unset)_ | Legacy JSON array of `RouteRule` objects, see [Routing table](#routing-table). Bootstrapped into the model catalogue with canonical `<provider>/<model>` IDs and legacy aliases. |
 | `MODELS_JSON` (`CATALOGUE_JSON`) | _(unset)_ | Model catalogue definitions: per-dialect routes, ordered providers, flags, pricing, aliases and custom models. See [docs/models.md](models.md). |
 | `PROVIDERS_JSON` | _(unset)_ | Provider metadata overrides: enabled state, module, key requirement, first-party flag and retirement date. See [docs/models.md](models.md). |
@@ -18,10 +22,11 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `MAX_NATIVE_ATTEMPTS` | `8` | Maximum native provider attempts per request, `1`–`16`. `1` disables fallback; per-request override is `x-og-max-attempts`. |
 | `ROUTING_COST_CONSTRAINT` | `0.01` | Per-task cost ceiling used by built-in `og/` cost-constrained routers. |
 | `WORKSPACE_PAUSED` | `false` | Global pause of model availability (`workspace_paused` state). Per-workspace pause/archive is managed through the control-plane API; see [docs/control-plane.md](control-plane.md). |
-| `DATABASE_URL` | `postgresql://...` | Tenants, keys, traces and control-plane state. |
+| `DATABASE_URL` | _(unset)_ | PostgreSQL connection URL for virtual key lookups, usage recording, traces and control-plane state. |
 | `CONTROL_PLANE_STORE` | `auto` | `auto` uses Postgres when `DATABASE_URL` is set, otherwise embedded SQLite. Override with `sqlite` or `postgres`. |
 | `CONTROL_PLANE_DB_PATH` | `.opengateway/control-plane.sqlite3` | Embedded SQLite control-plane state path (dev/tests). |
-| `REDIS_URL` | `redis://...` | Rate limits and short-lived caches. |
+| `REDIS_URL` | _(unset)_ | Redis connection URL for per-key request and token limits (RPM and TPM). |
+| `DEFAULT_TIMEOUT` | `60` | Upstream request timeout in seconds for every provider adapter, on both servers. |
 | `RATE_LIMIT_FAILURE_MODE` | `fail-open` | Redis limiter outage policy for configured RPM/TPM limits: `fail-open` admits with a warning, `fail-closed` rejects with 429. |
 | `RETRY_BACKOFF_BASE_SECONDS` | `0.25` | Base delay for bounded same-target retries (exponential backoff). |
 | `RETRY_BACKOFF_MAX_SECONDS` | `8` | Maximum backoff delay; jitter is applied within this cap. |
@@ -39,8 +44,8 @@ Everything is environment variables or `.env`. The README shows the quick paths;
 | `PORT` | `8080` | Bind port (both servers). |
 | `WORKERS` | `1` | Worker count (Mojo reactor workers; uvicorn workers on FastAPI). |
 | `DEBUG` | `false` | Reload on file changes. |
-| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
-| `REQUIRE_AUTH` | `true` | Reject requests without a valid `Authorization` header. |
+| `LOG_LEVEL` | `INFO` | Python log level for both servers. See [Log level](#log-level). |
+| `REQUIRE_AUTH` | `true` | When `true`, a chat request with no bearer token is 401. When `false`, a Chat Completions request without one is an anonymous caller; dialect and management endpoints still require a token. A presented token is still checked. See [Optional authentication](#optional-authentication). |
 | `OG_ALLOW_INSECURE_DEV_DEFAULTS` | `false` | Local-development escape hatch that permits the default/weak `ROOT_KEY` at startup. Never enable on a reachable deployment. |
 | `ENABLE_METRICS` | `true` | FastAPI only. Expose `GET /metrics`. `false` returns 404 and records nothing. |
 | `CREDENTIAL_STORE_PATH` | `provider-credentials.json` | Encrypted provider credential store file. |
@@ -182,6 +187,43 @@ Non-streaming successful responses include:
 Streaming responses send headers before terminal usage is known, so usage is
 settled at stream end and is not available as response headers.
 
+## Optional stores
+
+Both servers accept the root key without either store. Without `DATABASE_URL`, the gateway skips
+virtual key lookups. Without `REDIS_URL`, it skips per-key RPM and TPM checks.
+
+Copying [`.env.example`](../.env.example) sets both URLs to local services. If you only
+need the root key for local development, comment out both lines in your copy.
+
+## Log level
+
+`LOG_LEVEL` filters Python logs on both servers. structlog (the FastAPI app and the provider adapters) and the `opengateway` stdlib logger (the Mojo bridge) drop records below the level. The default is `INFO`.
+
+Accepted values are `DEBUG`, `INFO`, `WARNING`, and `ERROR`, compared case-insensitively. Any other value is treated as `INFO`, and a warning is logged once. `uv run opengateway` passes the same level to uvicorn.
+
+The Mojo server's flare `StructuredLogger` line, one JSON object per HTTP response, is not filtered. It is an access log, not a leveled application log.
+
+## Chat completion log
+
+Each `POST /v1/chat/completions` writes one JSON object on the `opengateway.request` logger at INFO. `LOG_LEVEL` filters it on both servers. The line is separate from the Mojo flare access log.
+
+| Field | Meaning |
+|---|---|
+| `event` | Always `chat_completion`. |
+| `key_id` | `root`, `anonymous`, or the virtual key id. Empty when auth failed. |
+| `model` | The request `model`. Empty when that field is missing, or when auth fails before the body is read. |
+| `status` | HTTP status for this attempt. |
+| `latency_ms` | Milliseconds from the start of the attempt. |
+| `prompt_tokens`, `completion_tokens`, `total_tokens` | From `usage`. Zeros when there is no usage object. |
+| `cost_usd` | USD from the matched `ROUTES_JSON` prices and the actual token counts. Null when the rule has no prices, or when there is no usage object. |
+| `stream` | True for the streaming path. |
+
+The bearer token and the message body are not logged. A stream logs when the pump finishes, including when the client disconnects. Tokens are whatever usage object the stream had already carried. A disconnect still records spend: the usage the provider had reported, otherwise an estimate from the prompt and the text already streamed. A failure before SSE headers logs at that moment, with zero tokens.
+
+Both servers check auth before reading the body, so a rejected token logs an empty `model` and `stream` false.
+
+`GET /health` and `GET /metrics` do not write this line.
+
 ## Error responses
 
 Every failure has one JSON object with a stable `error.code`. The body is never a framework `detail` wrapper:
@@ -198,9 +240,9 @@ Every failure has one JSON object with a stable `error.code`. The body is never 
 | 403 | `permission_denied` | The model is outside the key's allow-list. |
 | 403 | `price_unavailable` | A refusing budget applies to a model with no known price (`x-should-retry: false`). |
 | 404 | `model_not_found` | No route or provider serves the model. |
-| 429 | `rate_limited` | Per-key RPM or budget concurrency cap. Carries `retry-after` and `retry-after-ms`; concurrency refusals carry scope metadata. |
+| 429 | `rate_limited` | Per-key RPM, per-key TPM or budget concurrency cap. Carries `retry-after` and `retry-after-ms`; concurrency refusals carry scope metadata. |
 | 422 | `unsupported` | Strict fidelity refused a field the route cannot honour, or a non-degradable field (streaming/images/files/context) was unsupported. `error.param` names the field. |
-| 502 | `upstream_error` | The provider call failed. |
+| 502 | `upstream_error`, `upstream_*` | The provider call failed. `error.code` says why; see [upstream failure codes](#upstream-failure-codes). |
 | 502 | `structured_output_failed` | A requested `response_format` was not valid JSON or failed schema enforcement. Carries `x-og-structured-output: failed`. |
 | 503 | `provider_not_configured`, `provider_adapter_missing` | The route matched, but the provider cannot be called: it has no API key, or its adapter module is not installed. |
 
@@ -252,6 +294,38 @@ Route capability overrides can be set per `ROUTES_JSON` entry:
 }
 ```
 
+### Upstream failure codes
+
+A provider failure is 502 `upstream_error` with the message `upstream provider error` on both servers, streaming or not. The upstream's own message is not forwarded. When a fallback ran, `code` describes the last provider tried.
+
+| `code` | Cause | Same request may succeed later |
+|---|---|---|
+| `upstream_auth_failed` | The provider rejected the gateway's credential (401 or 403). | No |
+| `upstream_rejected` | Another 4xx from the provider, except 429. | No |
+| `upstream_rate_limited` | The provider answered 429. | Yes |
+| `upstream_timeout` | No reply within `DEFAULT_TIMEOUT`. | Yes |
+| `upstream_unavailable` | A 5xx, a refused or dropped connection. | Yes |
+| `upstream_invalid_response` | A reply the gateway could not read, or a stream that closed with no data. | Unknown |
+| `upstream_error` | Any other provider failure. | Unknown |
+
+A stream that fails after its first frame has already answered 200, so it ends with one error event and then `[DONE]`:
+
+```text
+data: {"error": {"message": "upstream provider error", "type": "upstream_error", "code": "upstream_unavailable"}}
+
+data: [DONE]
+```
+
+These codes cover provider failures only. Other rows in the table above carry no `code` yet, and no retry headers are sent; [issue #127](https://github.com/echohello-dev/opengateway/issues/127) tracks the full taxonomy, so these names may change.
+
+## Optional authentication
+
+`REQUIRE_AUTH` defaults to `true` on both servers. A chat request whose `Authorization` header is missing or is not a bearer token is HTTP 401 `authentication_error` with the message `missing or malformed authorization header`. Both servers run that check before reading the body, so a rejected caller gets 401 whatever it sent and cannot tell which models are routed.
+
+Set `REQUIRE_AUTH=false` to accept a missing or malformed header as an anonymous caller. The caller has no model allow-list, no token budget, no USD cost cap, and no RPM limit. Token usage is not written to a virtual key. `opengateway_tokens_total` still counts a successful completion.
+
+A bearer token that is present is checked either way. The root key and a stored virtual key keep their limits. An unknown key stays 401 `authentication_error`. Unary and streaming chat use this check. `GET /health` and `GET /metrics` do not require a key.
+
 ## Routing table (`ROUTES_JSON`)
 
 Pin a model to a primary provider with optional fallback, plus pricing for the cost cap:
@@ -279,16 +353,16 @@ ROUTES_JSON='[
 - `model`: exact match against the request body.
 - `primary` / `fallback`: short provider name (`openai`, `anthropic`) or full module path (`opengateway.providers.openai`).
 - Pricing fields are USD per 1k tokens. They drive the per-key `max_cost_usd` cap (below); if unset, the cap is not enforced.
-- `max_output_tokens`: ceiling used when the request omits `max_tokens`. Caps the worst-case completion cost.
+- `max_output_tokens`: output limit assumed when the request sends neither `max_tokens` nor `max_completion_tokens`. The Anthropic adapter also sends it upstream; other adapters do not.
 
-When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The Anthropic adapter posts that OpenAI-shaped body to `{base}/chat/completions`. `base` is `ANTHROPIC_BASE_URL` when set, otherwise `https://api.anthropic.com/v1`. It does not call the native Messages API. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge before auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
+When `ROUTES_JSON` is unset, or the request model matches no rule, the bridge falls through to the legacy prefix-based routing (`gpt-*` to OpenAI, `claude-*` to Anthropic, `bedrock/*` to Bedrock). The [Anthropic adapter](providers/anthropic.md) translates the request to native Messages at `{base}/messages`. A rule does not need one of those prefixes: `model` is an exact match. The Mojo handler calls `resolve_provider_module` on the bridge after auth, and the FastAPI router calls `resolve_route`, so a name such as `local-writer` is served on both servers when a rule names it. Drift between the Python prefix table and the Mojo prefix mirror is guarded by `tests/test_mojo_bridge.py::test_routing_rules_match_mojo_router`.
 
 ## Per-key USD cost cap
 
 Set `max_cost_usd` on a virtual key (column added to the `virtual_keys` table). The bridge estimates the upstream cost of each request before calling the provider:
 
 ```
-estimate = prompt_chars / 4 × input_price + max_tokens × output_price
+estimate = prompt_chars / 4 × input_price + output_limit × output_price
 ```
 
 When `budget_used + estimate > max_cost_usd`, the request is rejected with `402 budget_exceeded` (`x-should-retry: false`) before any upstream call. Over-estimation is the right bias for a cap. The cap is independent from the token-denominated `max_budget` field (ADR-003 §166), so set both, set either, or set neither. The FastAPI dev server uses the same per-request estimate as the Mojo bridge and returns 402 before it resolves a provider, including when `stream` is true.
@@ -311,7 +385,17 @@ Fallback is scoped to structured failure classes: `rate-limited`, `timeout`, `pr
 
 `MAX_NATIVE_ATTEMPTS` (or `x-og-max-attempts`) caps native provider attempts per request at `1`–`16` (`1` disables fallback). Transient retries use jittered exponential backoff (250 ms base, 8 s cap, 25% jitter) and honour upstream `Retry-After` / `retry-after-ms` within the per-request retry budget; attempt records in traces carry `retry_wait_ms`, `retry_wait_source`, `retry_after_seconds` and skipped-hint reasons. Continuation requests retry the same provider up to 3 times for prompt-cache affinity before moving on. Non-continuation requests only retry the final remaining target, so provider fallback is not amplified. Self-contained text requests pre-filter router members by context window. Provider/deployment health uses a shared process-wide closed/open/half-open circuit breaker that ignores caller-attributable failures and lets an open sole target remain available as a last resort. See [docs/routing.md](routing.md) for the failure-class table, attempt rules and examples.
 
-Streaming falls back only before the first frame is queued. Mid-stream errors log a warning, then emit a `data: {"error": ...}` frame with code `upstream_error`, then `[DONE]`. The client keeps the frames it already received and sees an explicit error, not a silent provider swap mid-flight.
+## Per-key token rate
+
+`tpm_limit` on a virtual key is a tokens-per-minute cap. The bridge checks it after the per-key RPM limit and before any provider call. A denial is HTTP 429 and the message includes `rate limit` and `tpm`. The check is a no-op when the key has no `tpm_limit`, or when `REDIS_URL` is unset. If Redis errors, `RATE_LIMIT_FAILURE_MODE` decides: `fail-open` (default) admits the request and `fail-closed` rejects it.
+
+The reservation is an upper bound, the same bias as the cost cap. Prompt tokens are the JSON length of `messages` divided by 4, and at least 1. Completion tokens are the larger of the request's `max_tokens` and `max_completion_tokens`, otherwise the route's `max_output_tokens`, otherwise 4096. The cost cap counts them the same way. An admission adds that estimate to a weighted sliding window. A denial adds nothing. Actual `usage` is not added on top, so the window can sit above the real spend. The buckets are separate from the RPM buckets. The FastAPI dev server calls the same helper, including when `stream` is true, so a limited key is 429 rather than 503 when the upstream key is unset. The root key has no `tpm_limit`.
+
+## Provider fallback
+
+When the primary provider returns a retryable failure (`5xx`, `429`, connection or timeout), or a stream closes with no data, the gateway moves to the next target. Non-retryable failures (4xx other than 429) surface immediately: the request is broken, not the provider. `MAX_NATIVE_ATTEMPTS` caps attempts per request, `RETRY_SAME_TARGET_ATTEMPTS` adds bounded backoff retries on the final target, and provider health cooldowns skip targets that keep failing.
+
+Streaming falls back only before the first frame is queued. Both servers wait for that frame before answering, so a stream that never starts is a JSON error, not a 200. The wait is capped at twice `DEFAULT_TIMEOUT` plus 5 seconds across all attempts, keep-alive comments included; at the cap the upstream read is cancelled and the client gets `upstream_timeout`. Mid-stream errors are never retried: the client gets an error event and `[DONE]` (see [upstream failure codes](#upstream-failure-codes)).
 
 ## Request traces and OpenTelemetry
 
@@ -343,7 +427,7 @@ The Mojo binary also serves `GET /metrics`, with flare's series (`flare_http_req
 
 ## TLS termination (in-binary)
 
-Set `TLS_CERT_FILE` and `TLS_KEY_FILE` (PEM-encoded) to terminate TLS inside the Mojo binary via flare's reactor-side TLS state machine, no sidecar and no edge LB. When unset, the listener accepts cleartext on the loopback address so an LB can terminate TLS in front. The `TLS_PORT` env var is unused; the listener binds on `PORT`.
+Set `TLS_CERT_FILE` and `TLS_KEY_FILE` (PEM-encoded) to terminate TLS inside the Mojo binary via flare's reactor-side TLS state machine, no sidecar and no edge LB. Mojo serves HTTPS when both paths are set and plain HTTP otherwise. Both use the `HOST` and `PORT` above. `TLS_PORT` is not read.
 
 ```bash
 $ TLS_CERT_FILE=./server.pem TLS_KEY_FILE=./server.key ./og-tls3

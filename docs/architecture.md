@@ -26,7 +26,7 @@ flowchart TD
     client["OpenAI-compatible client<br/>curl, openai-python, SDK, internal app"]
     client -->|"POST /v1/chat/completions<br/>Bearer sk-og-token"| fastapi["FastAPI app<br/>opengateway.main<br/>Python, uvicorn, asyncio"]
     client -->|"POST /v1/chat/completions<br/>Bearer sk-og-token"| flare["flare server<br/>opengateway.mojo.main<br/>Mojo, static binary or pixi run"]
-    fastapi --> providers["opengateway.providers.*<br/>Python adapters, async<br/>openai.py shipped<br/>anthropic.py OpenAI-compatible<br/>bedrock.py planned"]
+    fastapi --> providers["opengateway.providers.*<br/>Python adapters, async<br/>openai.py shipped<br/>anthropic.py native Messages<br/>bedrock.py planned"]
     flare --> providers
     providers --> upstream["Upstream LLM API<br/>OpenAI / Anthropic / Bedrock"]
 ```
@@ -54,28 +54,24 @@ constraints.
 | Language | Python | Mojo |
 | Runtime | asyncio on uvicorn | sync handlers on thread-per-core reactor |
 | Type system | Pydantic runtime validation | Compiled, monomorphised, with typed extractors |
-| Build artifact | Source + interpreter + dependencies (~150 MB container) | Single static binary (~30 MB) |
+| Build artefact | Python source and dependencies | Mojo binary with the Python bridge and its dependencies |
 | Ecosystem | Full Python ecosystem (httpx, asyncpg, redis, structlog) | Mojo stdlib + flare; Python libs reachable via PythonObject bridge |
 | Maturity | Production-proven (700+ contributors) | Young (3 contributors, v0.8.0) |
 | Cold start | ~1.5 s (interpreter startup) | <50 ms (static binary) |
 | Throughput (local bench) | ~12 k req/s | ~240 k req/s (flare_mc_static) |
-| Ideal use | Default server. Use everywhere unless you have a reason not to. | Edge / Lambda / serverless / managed SaaS Phase 3. |
+| Ideal use | Local development and debugging in Python | Default server for local runs and containers |
 
-For an open-source project, **the Mojo server is the default** as of
-ADR-003 (2026-07-31). FastAPI stays in-tree as the Python-only dev path.
-The Mojo server is the default because:
+[ADR-003](../adr/003-mojo-default.md) explains the choice of Mojo as the default.
+The [Dockerfile](../Dockerfile) builds the Mojo binary in a separate stage.
+The runtime stage uses `python:3.12-slim` and installs the bridge dependencies
+with pip. Include those packages and Python when patching the image.
 
-1. **Static binary deployment.** A single ~30 MB distroless image, no
-   `pip install` in the container, sub-50 ms cold start.
-2. **Single CVE stream.** One binary to patch instead of
-   `fastapi + pydantic + httpx + asyncpg + redis + structlog + uvicorn + ...`.
-3. **Mature middleware stack.** `CatchPanic`, `RequestId`, `StructuredLogger`,
-   `Compress`, `Metrics`, `RateLimit`, `CircuitBreaker`, graceful drain —
-   all in-box from flare v0.9, no third-party middleware required.
-4. **Typed extractors + typed streaming-proxy surface.** `PathInt`, `Json[T]`,
-   `HeaderStr`, `StreamHandler`, `UpstreamChunkSource` — compile-time
-   guarantees on request shape and a designed-for shape for an LLM
-   gateway's streaming path.
+Flare supplies the HTTP middleware and streaming support.
+
+1. The middleware stack includes `CatchPanic`, `RequestId`, `StructuredLogger`,
+   `Compress`, `Metrics`, `RateLimit` and `CircuitBreaker`.
+2. Typed extractors such as `PathInt` and `HeaderStr` handle request fields.
+   The gateway uses a `ChunkSource` to stream events from the Python bridge.
 
 The FastAPI server stays as the Python-only dev path (`uv run opengateway`)
 for local iteration on the bridge or a provider adapter. The boundary
@@ -163,7 +159,10 @@ All other status/body/error/header contracts are documented and tested.
 sequenceDiagram
     participant M as Mojo handler
     participant P as Python bridge
-    M->>M: req.text() and headers.get("authorization")
+    M->>P: check_authorization(headers.get("authorization"))
+    Note over P: authenticate_authorization()
+    P-->>M: envelope dict, 401 stops here
+    M->>M: req.text()
     M->>P: handle_chat(payload, auth_header, provider_module)
     Note over P: authenticate_authorization()
     Note over P: _validate_request(body)
@@ -230,7 +229,7 @@ new Mojo handler that touches Python.
 
 ## Adding a provider
 
-To add a new provider (Anthropic, Bedrock, Mistral, etc.):
+To add a new provider (Bedrock, Mistral, etc.):
 
 1. Add the API key to `Settings` in `opengateway/config.py`.
 2. Implement `BaseProvider` in `opengateway/providers/<name>.py`.
@@ -276,10 +275,10 @@ the body. The codes, statuses and retry rules are listed in
 
 | Shape | Command | Notes |
 |---|---|---|
-| **Local dev (Python default)** | `uv run opengateway` | FastAPI app on :8080 |
-| **Edge / serverless** | `pixi run -e mojo mojo build -I . opengateway/mojo/main.mojo -O3 -D ASSERT=none` then `./main` | Static binary, no venv, 15-80 MB |
-| **Docker (default)** | `docker compose up` | Mojo static binary; FastAPI dev path via `uv run opengateway` |
-| **Docker (Mojo variant)** | `docker build -f Dockerfile .` | Multi-stage: pixi builds Mojo binary, python slim runs bridge |
+| Mojo (default) | `pixi run -e mojo mojo run opengateway/mojo/main.mojo` | Run the flare server locally |
+| FastAPI | `uv run opengateway` | Debug the bridge or adapters in Python |
+| Docker image | `docker build --platform linux/amd64 -t opengateway:mojo .` | Build from the root Dockerfile with `opengateway-mojo` as the entrypoint |
+| Docker Compose | `docker compose up --build` | Run the Mojo gateway with Postgres and Redis |
 
 See `docs/release-process.md` for the full release flow and
 `docs/mojo-python-ai-gateway.md` for the design rationale.

@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from opengateway.config import get_settings
 from opengateway.errors import (
     ERROR_CODES,
+    UPSTREAM_MESSAGE,
     BudgetExceededError,
     GatewayError,
     InvalidApiKeyError,
@@ -34,7 +35,6 @@ from opengateway.errors import (
     retry_headers,
     stream_error_frame,
     to_gateway_error,
-    upstream_stream_error_frame,
 )
 from opengateway.main import app
 from opengateway.mojo_bridge import error_response, handle_chat_completions
@@ -420,7 +420,8 @@ def _drain(handle: Any) -> str:
 def _assert_mid_stream_error(text: str) -> None:
     assert text.startswith("data: ")
     assert '"Hello"' in text.split("\n\n", 1)[0]
-    assert text.endswith(upstream_stream_error_frame())
+    failure = GatewayError(UPSTREAM_MESSAGE, code="upstream_unavailable")
+    assert text.endswith(stream_error_frame(failure))
     assert text.count("data: [DONE]") == 1
 
 

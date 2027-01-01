@@ -36,6 +36,7 @@ from opengateway.errors import (
     ProviderNotServedError,
 )
 from opengateway.hotpath import hotpath_generation, invalidate_hotpath_caches
+from opengateway.providers.registry import hosted_name
 
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 RETIRING_SOON_DAYS = 14
@@ -378,6 +379,8 @@ def provider_requires_key(provider_module: str, settings: Settings | None = None
     spec = _spec_for_module(provider_module, specs)
     if spec is not None:
         return spec.requires_key
+    if hosted_name(provider_module):
+        return True
     # Backwards-compatible behaviour for shipped keyed adapters.
     return provider_module in {
         "opengateway.providers.openai",
@@ -397,6 +400,9 @@ def configured_api_key_for_module(
     settings = settings or get_settings()
     specs = _provider_specs(settings)
     spec = _spec_for_module(provider_module, specs)
+    if spec is None and (name := hosted_name(provider_module)):
+        entry = settings.hosted_providers.get(name)
+        return (entry.api_key.get_secret_value().strip() or None) if entry else None
     if spec is not None:
         if spec.api_key_field:
             value = getattr(settings, spec.api_key_field, None)

@@ -34,7 +34,6 @@ or build a static binary for production:
         -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo
 """
 from std.collections import Optional
-from std.ffi import c_int, OwnedDLHandle
 from std.os import getenv
 from std.time import perf_counter_ns
 
@@ -58,7 +57,13 @@ from flare.http import (
 from flare.net import SocketAddr
 
 from std.python import Python, PythonObject
-from std.python._cpython import GILReleased
+from std.python._cpython import GILAcquired, GILReleased
+
+
+# ── GIL ─────────────────────────────────────────────────────────────────────
+#
+# ``serve`` releases the GIL, so every handler path that touches Python has to
+# take it with ``GILAcquired``. Calling CPython without it segfaults.
 
 from opengateway.mojo.routes import (
     ROUTE_CHAT_COMPLETIONS,
@@ -82,74 +87,10 @@ def _import_bridge() raises -> PythonObject:
     return Python.import_module("opengateway.mojo_bridge")
 
 
-# ── Python GIL management ───────────────────────────────────────────────────
-
-
-def _open_python_lib() raises -> OwnedDLHandle:
-    """Open the CPython shared library so worker threads can take the GIL.
-
-    Mojo's ``Python`` interop does not implicitly re-acquire the GIL on
-    reactor worker threads; ``serve`` releases the main thread's GIL so
-    Python pump threads can run, and each bridge call must wrap its
-    PythonObject work in ``PyGILState_Ensure`` / ``PyGILState_Release``.
-    The library is already mapped by the Mojo runtime; ``dlopen`` here is
-    just a refcount bump that yields callable symbols portably.
-    """
-    var candidates = List[String]()
-    var env_lib = getenv("MOJO_PYTHON_LIBRARY")
-    if env_lib.byte_length() > 0:
-        candidates.append(env_lib)
-    var names = List[String]()
-    names.append("libpython3.13.dylib")
-    names.append("libpython3.12.dylib")
-    names.append("libpython3.13.so.1.0")
-    names.append("libpython3.12.so.1.0")
-    names.append("libpython3.13.so")
-    names.append("libpython3.12.so")
-    var prefix = getenv("CONDA_PREFIX")
-    if prefix.byte_length() > 0:
-        for i in range(len(names)):
-            var candidate = String("")
-            candidate += prefix
-            candidate += "/lib/"
-            candidate += names[i]
-            candidates.append(candidate)
-    for i in range(len(names)):
-        candidates.append(names[i])
-    for i in range(len(candidates)):
-        try:
-            return OwnedDLHandle(candidates[i])
-        except Exception:
-            pass
-    raise Error("opengateway: could not locate libpython for GIL management")
-
-
-@always_inline
-def _gil_ensure(read lib: OwnedDLHandle) -> Int:
-    var ensure = lib.get_function[def() thin abi("C") -> c_int](
-        "PyGILState_Ensure"
-    )
-    return Int(ensure())
-
-
-@always_inline
-def _gil_release(read lib: OwnedDLHandle, state: Int):
-    var release = lib.get_function[def(c_int) thin abi("C") -> NoneType](
-        "PyGILState_Release"
-    )
-    release(c_int(state))
-
-
 def _render_bridge_token_metrics() raises -> String:
-    var lib = _open_python_lib()
-    var state = _gil_ensure(lib)
-    try:
+    with GILAcquired(Python()):
         var out = String(py=_import_bridge().render_token_metrics())
-        _gil_release(lib, state)
         return out^
-    except:
-        _gil_release(lib, state)
-        raise Error("token metrics failed")
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -307,9 +248,13 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
         self.handle = handle^
 
     def next(mut self, cancel: Cancel) raises -> Optional[List[UInt8]]:
+        with GILAcquired(Python()):
+            return self._next_locked(cancel)
+
+    def _next_locked(
+        mut self, cancel: Cancel
+    ) raises -> Optional[List[UInt8]]:
         while True:
-            var lib = _open_python_lib()
-            var state = _gil_ensure(lib)
             var code = 0
             var frame = String("")
             var cancelled = False
@@ -327,7 +272,6 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
                         frame = String(py=result[1])
             except:
                 code = 2
-            _gil_release(lib, state)
             if cancelled or code == 2:
                 return Optional[List[UInt8]]()
             if frame.byte_length() == 0:
@@ -405,14 +349,12 @@ struct GatewayRoutes(Copyable, Defaultable, Handler, Movable):
         if route == ROUTE_HEALTH and req.method == "GET":
             # Pure Mojo hot path; no Python call or GIL needed.
             return health(req)
-        var lib = _open_python_lib()
-        var state = _gil_ensure(lib)
+        # ``_dispatch`` is separate so that its Python objects are all
+        # dropped before the GIL is released.
         try:
-            var resp = self._dispatch(req, id)
-            _gil_release(lib, state)
-            return resp^
+            with GILAcquired(Python()):
+                return self._dispatch(req, id)
         except:
-            _gil_release(lib, state)
             return _internal_error_response()
 
     def _dispatch(self, req: Request, id: String) raises -> Response:
@@ -667,7 +609,9 @@ def serve(
             String(num_workers),
             "workers",
         )
-        server.serve_tls(stack^)
+        var tls_py = Python()
+        with GILReleased(tls_py):
+            server.serve_tls(stack^)
         return
 
     server = HttpServer.bind(addr)
@@ -688,6 +632,8 @@ def serve(
 
 
 def main() raises:
+    # Loopback unless ``HOST`` says otherwise, so a local run is not exposed
+    # to the network by default. The container image sets ``HOST=0.0.0.0``.
     var host = getenv("HOST")
     if host.byte_length() == 0:
         host = String("127.0.0.1")
