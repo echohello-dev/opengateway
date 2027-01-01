@@ -2233,9 +2233,8 @@ async def admin_create_alert_channel(
         if workspace_id and workspace_id != scoped_ws:
             raise PermissionDeniedError("admin credential is scoped to another workspace")
         workspace_id = str(scoped_ws)
-    elif allowed is not None:
-        if workspace_id is None or workspace_id not in allowed:
-            raise PermissionDeniedError("alert channel is outside this principal's workspace scope")
+    elif allowed is not None and (workspace_id is None or workspace_id not in allowed):
+        raise PermissionDeniedError("alert channel is outside this principal's workspace scope")
     summary = create_channel(
         name=body.name,
         kind=body.kind,
