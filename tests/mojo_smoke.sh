@@ -42,7 +42,7 @@ printf '{"model":' | check auth-truncated 401 "$bad_key" sk-nope || failed=1
 printf '{"model":"nope","messages":[]}' | check auth-unknown-model 401 "$bad_key" sk-nope || failed=1
 
 # A well-formed request rejected inside the handler.
-printf '{"messages":[]}' | check control 400 'missing field: model' || failed=1
+printf '{"messages":[]}' | check control 400 'missing or empty field: model' || failed=1
 printf '{"model":' | check truncated 400 "$bad" || failed=1
 printf '\377\376{' | check not-utf8 400 "$bad" || failed=1
 printf '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"\377"}]}' |
