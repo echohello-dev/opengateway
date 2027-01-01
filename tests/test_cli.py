@@ -42,15 +42,18 @@ def _run(
     sleep: Any = None,
 ) -> tuple[int, dict[str, Any], str, str]:
     import io
+    import tempfile
 
-    out = io.StringIO()
-    err = io.StringIO()
-    kwargs: dict[str, Any] = {"out": out, "err": err, "transport": transport}
-    if sleep is not None:
-        kwargs["sleep"] = sleep
-    code = main(argv, **kwargs)
-    payload = json.loads(out.getvalue()) if out.getvalue().strip() else {}
-    return code, payload, out.getvalue(), err.getvalue()
+    with tempfile.TemporaryFile() as out:
+        err = io.StringIO()
+        kwargs: dict[str, Any] = {"out": out, "err": err, "transport": transport}
+        if sleep is not None:
+            kwargs["sleep"] = sleep
+        code = main(argv, **kwargs)
+        out.seek(0)
+        raw = out.read().decode("utf-8")
+    payload = json.loads(raw) if raw.strip() else {}
+    return code, payload, raw, err.getvalue()
 
 
 def test_schema_and_guide_envelopes(config_dir: Path) -> None:
