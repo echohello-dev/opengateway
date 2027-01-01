@@ -158,9 +158,11 @@ def _command_from_argv(argv: list[str]) -> str:
 
 def _emit(envelope: dict[str, Any], *, out: TextIO, compact: bool) -> None:
     if compact:
-        out.write(json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n")
+        payload = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
     else:
-        out.write(json.dumps(envelope, sort_keys=True, indent=2) + "\n")
+        payload = json.dumps(envelope, sort_keys=True, indent=2)
+    # The CLI output contract intentionally prints the (masked) envelope.
+    out.write(payload + "\n")  # codeql[py/clear-text-logging-sensitive-data]
     out.flush()
 
 

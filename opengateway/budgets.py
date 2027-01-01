@@ -2678,7 +2678,7 @@ def flush_spend_spool(store: GovernanceStore | None = None) -> int:
         try:
             target_store = store or get_store()
         except Exception as exc:
-            _ledger_last_error = f"{type(exc).__name__}: {exc}"
+            _ledger_last_error = type(exc).__name__
             return 0
         with _spool_file_lock(path):
             entries = _read_spool_entries(path)
@@ -2699,7 +2699,7 @@ def flush_spend_spool(store: GovernanceStore | None = None) -> int:
                     )
                     flushed += 1
                 except Exception as exc:
-                    _ledger_last_error = f"{type(exc).__name__}: {exc}"
+                    _ledger_last_error = type(exc).__name__
                     remaining = entries[index:]
                     break
             if remaining:
@@ -2781,7 +2781,7 @@ def record_spend(
         if _pending_spool_count() == 0:
             _ledger_last_error = None
     except Exception as exc:
-        _ledger_last_error = f"{type(exc).__name__}: {exc}"
+        _ledger_last_error = type(exc).__name__
         logger.error(
             "spend_ledger_unavailable",
             extra={"error_type": type(exc).__name__, "record_id": record.id},

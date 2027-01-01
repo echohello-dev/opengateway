@@ -642,7 +642,8 @@ def test_storage_failure_never_fails_model_request_and_marks_degraded(
     payload = status.json()
     assert payload["state"] == "degraded"
     assert payload["recording"] is True
-    assert "disk full" in (payload["last_error"] or "")
+    assert payload["last_error"] == "RuntimeError"
+    assert "disk full" not in payload["last_error"]
 
 
 def test_trace_store_selection_prefers_postgres_when_database_url_set() -> None:

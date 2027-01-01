@@ -147,7 +147,12 @@ def _mark_degraded(exc: BaseException) -> None:
     global _degraded, _last_error
     with _state_lock:
         _degraded = True
-        _last_error = f"{type(exc).__name__}: {exc}"
+        logger.warning(
+            "trace_store_failed error_type=%s detail=%s",
+            type(exc).__name__,
+            exc,
+        )
+        _last_error = type(exc).__name__
 
 
 def _mark_ok() -> None:
