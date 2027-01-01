@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "opengateway.fullname" . }}-config
+  labels:
+    {{- include "opengateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+data:
+  HOST: {{ .Values.gateway.host | quote }}
+  PORT: {{ .Values.gateway.port | quote }}
+  WORKERS: {{ .Values.gateway.workers | quote }}
+  LOG_LEVEL: {{ .Values.gateway.logLevel | quote }}
+  ENABLE_METRICS: {{ ternary "true" "false" .Values.gateway.enableMetrics | quote }}
+  REQUIRE_AUTH: {{ ternary "true" "false" .Values.gateway.requireAuth | quote }}
+  RATE_LIMIT_RPS: {{ .Values.gateway.rateLimitRps | quote }}
+  RATE_LIMIT_BURST: {{ .Values.gateway.rateLimitBurst | quote }}
+  ROUTES_JSON: {{ .Values.gateway.routes | toJson | quote }}
+  PUBLIC_URL: {{ .Values.gateway.publicUrl | quote }}
+  TRUSTED_PROXIES: {{ join "," .Values.gateway.trustedProxies | quote }}
+  DEPLOYMENT_MODE: {{ .Values.deploymentMode | quote }}
+  PYTHONDONTWRITEBYTECODE: "1"
+  HOME: "/tmp"
+  TMPDIR: "/tmp"
+  {{- if eq .Values.credentialKek.mode "file" }}
+  CREDENTIAL_KEK_FILE: {{ include "opengateway.kekFilePath" . | quote }}
+  {{- else }}
+  CREDENTIAL_KMS_KEY_ID: {{ .Values.credentialKek.kms.keyId | quote }}
+  CREDENTIAL_KMS_REGION: {{ .Values.credentialKek.kms.region | quote }}
+  AWS_REGION: {{ .Values.credentialKek.kms.region | quote }}
+  {{- if .Values.credentialKek.kms.endpoint }}
+  AWS_ENDPOINT_URL_KMS: {{ .Values.credentialKek.kms.endpoint | quote }}
+  {{- end }}
+  {{- end }}

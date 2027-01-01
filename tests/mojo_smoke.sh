@@ -3,9 +3,10 @@
 # Usage: tests/mojo_smoke.sh <path-to-binary>. The binary listens on 127.0.0.1:8080.
 set -uo pipefail
 
-export ROOT_KEY=sk-ci-smoke
+export ROOT_KEY=sk-ci-smoke-key
 export OPENAI_API_KEY=sk-mock-local
 export OPENAI_BASE_URL=http://127.0.0.1:9100/v1
+export OUTBOUND_ALLOW_PRIVATE_NETWORKS=1
 url=http://127.0.0.1:8080
 log=$(mktemp)
 out=$(mktemp)
@@ -41,7 +42,7 @@ printf '{"model":' | check auth-truncated 401 "$bad_key" sk-nope || failed=1
 printf '{"model":"nope","messages":[]}' | check auth-unknown-model 401 "$bad_key" sk-nope || failed=1
 
 # A well-formed request rejected inside the handler.
-printf '{"messages":[]}' | check control 400 'missing field: model' || failed=1
+printf '{"messages":[]}' | check control 400 'missing or empty field: model' || failed=1
 printf '{"model":' | check truncated 400 "$bad" || failed=1
 printf '\377\376{' | check not-utf8 400 "$bad" || failed=1
 printf '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"\377"}]}' |

@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-import hashlib
 import time
 from dataclasses import dataclass
 from typing import Any
 
 import redis.asyncio as redis
 import structlog
-from fastapi import HTTPException, Request
+from fastapi import Request
 
+from opengateway.key_hashes import constant_time_equals, hash_secret
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.request_log import log_chat_outcome
+from opengateway.traces import mask_key
 
 logger = structlog.get_logger()
 
@@ -32,6 +33,10 @@ class VirtualKey:
     tpm_limit: int | None
     rpm_limit: int | None
     metadata: dict[str, Any]
+    workspace_id: str | None = None
+    user_id: str | None = None
+    groups: list[str] | None = None
+    role: str | None = None
 
     def has_model_access(self, model: str) -> bool:
         if self.models is None:
@@ -61,8 +66,8 @@ def _virtual_key_from_result(result: AuthResult, *, key_hash: str) -> VirtualKey
     return VirtualKey(
         key_hash=key_hash,
         key_id=result.key_id,
-        team_id=None,
-        org_id=None,
+        team_id=result.team_id,
+        org_id=result.org_id,
         name=result.name,
         is_admin=result.is_admin,
         models=models,
@@ -72,6 +77,10 @@ def _virtual_key_from_result(result: AuthResult, *, key_hash: str) -> VirtualKey
         tpm_limit=result.tpm_limit,
         rpm_limit=result.rpm_limit,
         metadata={},
+        workspace_id=result.workspace_id,
+        user_id=result.user_id,
+        groups=list(result.groups) if result.groups is not None else None,
+        role=result.role,
     )
 
 
@@ -89,14 +98,55 @@ class AuthService:
 
     @staticmethod
     def _hash_key(key: str) -> str:
-        """Hash a key for storage and lookup comparison."""
-        return hashlib.sha256(key.encode()).hexdigest()[:32]
+        """Hash a key with the versioned peppered HMAC for storage/lookup."""
+        return hash_secret(key)
 
     def _extract_bearer(self, request: Request) -> str | None:
         auth = request.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             return auth[7:].strip()
         return None
+
+    @staticmethod
+    def _path(request: Request) -> str:
+        try:
+            return request.url.path
+        except Exception:  # pragma: no cover - defensive
+            return ""
+
+    @staticmethod
+    def _is_control_plane(path: str) -> bool:
+        return path.startswith("/admin/") or path.startswith("/observability/")
+
+    def _records_auth_success(self, request: Request) -> bool:
+        path = self._path(request)
+        if not self._is_control_plane(path):
+            return False
+        # Reading the audit log itself must not add a new audit entry, so
+        # listing after a mutation shows that mutation newest first.
+        return not path.startswith(("/admin/v1/audit", "/observability/audit"))
+
+    def _audit_auth(
+        self,
+        *,
+        actor: str,
+        action: str,
+        request: Request,
+        outcome: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        from opengateway.audit import record_audit_event
+
+        path = self._path(request)
+        record_id = getattr(getattr(request, "state", None), "request_id", None)
+        record_audit_event(
+            actor,
+            action,
+            path or "/",
+            outcome=outcome,
+            details=details,
+            request_id=str(record_id) if record_id else None,
+        )
 
     async def authenticate(self, request: Request) -> VirtualKey:
         """Authenticate a request and return the virtual key details.
@@ -112,15 +162,30 @@ class AuthService:
             # Shared with the Mojo bridge, including REQUIRE_AUTH=false.
             try:
                 result = authenticate_authorization(request.headers.get("authorization"))
-            except PermissionError as exc:
+            except Exception as exc:
+                code = getattr(exc, "code", "invalid_api_key")
+                self._audit_auth(
+                    actor="anonymous",
+                    action="auth.failure",
+                    request=request,
+                    outcome="denied",
+                    details={"error_code": str(code), "reason": "missing_token"},
+                )
                 _log_auth_failure(started)
-                raise HTTPException(status_code=401, detail=str(exc)) from exc
+                raise
             return _virtual_key_from_result(result, key_hash="anonymous")
 
         key_hash = self._hash_key(token)
-        # Root key stays a local compare so the key this service was
-        # constructed with is the one FastAPI accepts, with no store I/O.
-        if key_hash == self._hash_key(self.root_key):
+        # Root key stays a local constant-time compare so the key this service
+        # was constructed with is the one FastAPI accepts, with no store I/O.
+        if constant_time_equals(token, self.root_key):
+            if self._records_auth_success(request):
+                self._audit_auth(
+                    actor="root",
+                    action="auth.success",
+                    request=request,
+                    outcome="allowed",
+                )
             return VirtualKey(
                 key_hash=key_hash,
                 key_id="root",
@@ -137,10 +202,29 @@ class AuthService:
                 metadata={},
             )
 
+        # Raises InvalidApiKeyError (401 invalid_api_key) on failure.
         try:
             result = authenticate_authorization(request.headers.get("authorization"))
-        except PermissionError as exc:
+        except Exception as exc:
+            code = getattr(exc, "code", "invalid_api_key")
+            self._audit_auth(
+                actor=mask_key(token) or "unknown",
+                action="auth.failure",
+                request=request,
+                outcome="denied",
+                details={
+                    "error_code": str(code),
+                    "reason": type(exc).__name__,
+                },
+            )
             _log_auth_failure(started)
-            raise HTTPException(status_code=401, detail="invalid virtual key") from exc
+            raise
 
+        if self._records_auth_success(request):
+            self._audit_auth(
+                actor=result.key_id,
+                action="auth.success",
+                request=request,
+                outcome="allowed",
+            )
         return _virtual_key_from_result(result, key_hash=key_hash)

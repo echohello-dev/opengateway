@@ -5,7 +5,13 @@ from opengateway.config import get_settings
 from opengateway.main import app
 from opengateway.router import Router
 
-ROOT = {"Authorization": "Bearer sk-root-change-me"}
+ROOT = {"Authorization": "Bearer sk-root-test-secure-key-1234"}
+
+
+@pytest.fixture(autouse=True)
+def _secure_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROOT_KEY", "sk-root-test-secure-key-1234")
+    get_settings.cache_clear()
 
 
 @pytest.fixture
@@ -55,7 +61,8 @@ class TestRoutingErrors:
             },
             headers=ROOT,
         )
-        assert response.status_code == 400
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "model_not_found"
         assert response.json()["error"]["message"] == "Unknown model: totally-unknown-model"
 
     def test_missing_api_key_is_not_unknown_model(self, client):

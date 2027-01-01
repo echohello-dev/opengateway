@@ -87,6 +87,7 @@ def test_unknown_level_warns_once(monkeypatch, capsys) -> None:
 
 def test_fastapi_startup_applies_log_level(monkeypatch) -> None:
     monkeypatch.setenv("LOG_LEVEL", "ERROR")
+    monkeypatch.setenv("ROOT_KEY", "sk-root-strong-test-key")
     get_settings.cache_clear()
     with TestClient(app) as client:
         response = client.get("/health")

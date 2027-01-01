@@ -81,7 +81,7 @@ def _fake_record(**overrides: Any) -> Any:
 def test_cost_cap_rejects_when_estimate_exceeds_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """max_tokens × output_price > max_cost_usd ⇒ 429."""
+    """max_tokens × output_price > max_cost_usd ⇒ 402 budget_exceeded (ADR-005)."""
     _set_routes(monkeypatch)
     monkeypatch.setenv("ROOT_KEY", "sk-root-good")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
@@ -99,7 +99,9 @@ def test_cost_cap_rejects_when_estimate_exceeds_limit(
         authorization="Bearer sk-og-tenant",
         provider_module="opengateway.providers.openai",
     )
-    assert envelope["status"] == 429
+    assert envelope["status"] == 402
+    assert '"code": "budget_exceeded"' in envelope["body"]
+    assert dict(envelope["headers"])["x-should-retry"] == "false"
     assert "cost budget exceeded" in envelope["body"]
     assert "max_cost_usd" in envelope["body"]
 
@@ -223,7 +225,8 @@ def test_cost_cap_enforced_on_streaming_too(
         authorization="Bearer sk-og-tenant",
         provider_module="opengateway.providers.openai",
     )
-    assert envelope["status"] == 429
+    assert envelope["status"] == 402
+    assert "handle" not in envelope
     assert "cost budget exceeded" in envelope["body"]
 
 

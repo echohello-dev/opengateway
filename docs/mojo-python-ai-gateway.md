@@ -130,8 +130,8 @@ lives at:
 - `opengateway/mojo/main.mojo` — flare server (Mojo, opt-in)
 - `opengateway/mojo_bridge/` — synchronous Python entry points
 - `tests/test_mojo_bridge.py` — bridge tests
-- `tests/mojo/test_router.mojo` — Mojo routing tests (relocated to
-  `opengateway/mojo/test_router.mojo` so they can use relative imports)
+- `opengateway/mojo/routes.mojo` — route classifier and
+  `opengateway/mojo/test_routes.mojo` — Mojo-side route tests
 
 For the current layering rationale and how to add a provider or
 route, see [architecture.md](./architecture.md) and

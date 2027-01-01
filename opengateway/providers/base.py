@@ -22,6 +22,7 @@ class ChatRequest:
     top_p: float | None = None
     stream: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

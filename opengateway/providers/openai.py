@@ -32,7 +32,11 @@ class OpenAIProvider(BaseProvider):
 
         response = await self._client.post(
             f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+            headers={
+                "Content-Type": "application/json",
+                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
+                **request.headers,
+            },
             json=payload,
         )
         response.raise_for_status()
@@ -84,7 +88,11 @@ class OpenAIProvider(BaseProvider):
         async with self._client.stream(
             "POST",
             f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+            headers={
+                "Content-Type": "application/json",
+                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
+                **request.headers,
+            },
             json=payload,
         ) as response:
             response.raise_for_status()

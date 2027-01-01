@@ -8,9 +8,8 @@ The bridge is synchronous (one-shot ``asyncio.run`` per request), so
 the store opens a fresh connection per lookup instead of holding a
 pool — a pool cannot outlive the event loop that created it. At LLM
 gateway latencies (upstream calls dominate by orders of magnitude)
-the per-request connect cost is noise, and the auth TTL cache absorbs
-repeat lookups for the same key. A pooled store is a follow-up if the
-connect cost ever shows up in a profile.
+the per-request connect cost is noise; legacy virtual-key auth is
+looked up live so spend counters and revocations are never stale.
 
 Testability seam: ``get_store`` is the single construction point;
 tests monkeypatch it with an in-memory fake.
@@ -32,6 +31,10 @@ CREATE TABLE IF NOT EXISTS virtual_keys (
     name          TEXT NOT NULL DEFAULT '',
     team_id       TEXT,
     org_id        TEXT,
+    workspace_id  TEXT,
+    user_id       TEXT,
+    groups        JSONB,
+    role          TEXT,
     is_admin      BOOLEAN NOT NULL DEFAULT FALSE,
     models        JSONB,
     max_budget    DOUBLE PRECISION,
@@ -49,10 +52,15 @@ CREATE TABLE IF NOT EXISTS virtual_keys (
 # up the new column without an out-of-band migration step.
 _SCHEMA_MIGRATIONS = [
     "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS max_cost_usd DOUBLE PRECISION;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS workspace_id TEXT;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS user_id TEXT;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS groups JSONB;",
+    "ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS role TEXT;",
 ]
 
 _LOOKUP_SQL = """
-SELECT key_id, name, is_admin, models, max_budget, budget_used,
+SELECT key_id, name, team_id, org_id, workspace_id, user_id, groups, role,
+       is_admin, models, max_budget, budget_used,
        max_cost_usd, tpm_limit, rpm_limit
 FROM virtual_keys
 WHERE key_hash = $1 AND revoked_at IS NULL;
@@ -83,6 +91,12 @@ class VirtualKeyRecord:
     max_cost_usd: float | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    team_id: str | None = None
+    org_id: str | None = None
+    workspace_id: str | None = None
+    user_id: str | None = None
+    groups: list[str] | None = None
+    role: str | None = None
 
 
 class VirtualKeyStore(Protocol):
@@ -132,7 +146,38 @@ class PostgresVirtualKeyStore:
             max_cost_usd=row["max_cost_usd"],
             tpm_limit=row["tpm_limit"],
             rpm_limit=row["rpm_limit"],
+            team_id=row["team_id"],
+            org_id=row["org_id"],
+            workspace_id=row["workspace_id"],
+            user_id=row["user_id"],
+            groups=list(row["groups"]) if row["groups"] is not None else None,
+            role=row["role"],
         )
+
+    def update_key_hash(self, key_id: str, old_hash: str, new_hash: str) -> None:
+        """Upgrade a legacy hash row after successful authentication (best-effort)."""
+        try:
+            asyncio.run(self._update_key_hash(key_id, old_hash, new_hash))
+        except Exception:
+            logger.warning("failed to upgrade key hash for %s", key_id, exc_info=True)
+
+    async def _update_key_hash(self, key_id: str, old_hash: str, new_hash: str) -> None:
+        import asyncpg
+
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            await conn.execute(
+                """
+                UPDATE virtual_keys
+                SET key_hash = $3
+                WHERE key_id = $1 AND key_hash = $2;
+                """,
+                key_id,
+                old_hash,
+                new_hash,
+            )
+        finally:
+            await conn.close()
 
     async def ensure_schema(self) -> None:
         import asyncpg
@@ -206,6 +251,10 @@ def record_usage_for(key_id: str, total_tokens: int) -> None:
     """
     if key_id in {"root", "anonymous"} or total_tokens <= 0:
         return
+    from opengateway.control_plane.service import get_control_plane_service
+
+    # Best-effort: a control-plane key may exist outside the legacy table.
+    get_control_plane_service().record_key_usage(key_id, total_tokens)
     store = get_store()
     if store is None:
         return

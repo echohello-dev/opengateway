@@ -46,9 +46,11 @@ def client() -> TestClient:
     return TestClient(app)
 
 
-def _envelope(raw: dict[str, Any]) -> dict[str, str]:
+def _envelope(raw: dict[str, Any]) -> dict[str, Any]:
     body = json.loads(raw["body"])["error"]
-    assert set(body) == {"message", "type"}
+    assert set(body) == {"message", "type", "param", "code"}
+    assert body["code"] == "provider_adapter_missing"
+    assert dict(raw["headers"])["x-should-retry"] == "false"
     return body
 
 
@@ -117,6 +119,8 @@ def test_fastapi_bedrock_is_configuration_error(
     assert response.json()["error"] == {
         "message": "provider adapter not installed: opengateway.providers.bedrock",
         "type": "configuration_error",
+        "param": None,
+        "code": "provider_adapter_missing",
     }
 
 

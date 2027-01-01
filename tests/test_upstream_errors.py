@@ -160,7 +160,13 @@ def test_failure_before_first_token_is_a_coded_502(
         "type": "upstream_error",
         "code": code,
     }
-    assert upstream.hosts == [PRIMARY_HOST]
+    # Non-retryable failures hit the primary once; retryable ones may use the
+    # bounded same-target retry policy (local feature) but never fall back.
+    if code in {"upstream_auth_failed", "upstream_rejected"}:
+        assert upstream.hosts == [PRIMARY_HOST]
+    else:
+        assert upstream.hosts
+        assert set(upstream.hosts) == {PRIMARY_HOST}
 
 
 @PATHS
@@ -202,7 +208,8 @@ def test_exhausted_fallback_reports_the_fallback_failure(
     status, text = send(stream)
     assert status == 502, text
     assert json.loads(text)["error"]["code"] == "upstream_timeout"
-    assert upstream.hosts == [PRIMARY_HOST, FALLBACK_HOST]
+    assert upstream.hosts[:2] == [PRIMARY_HOST, FALLBACK_HOST]
+    assert set(upstream.hosts) == {PRIMARY_HOST, FALLBACK_HOST}
 
 
 @PATHS

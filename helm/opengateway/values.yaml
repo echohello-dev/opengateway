@@ -1,0 +1,340 @@
+# Default values for the OpenGateway production chart.
+#
+# See docs/operations/ for the full production guide:
+#   secrets.md, migrations.md, backup-restore.md, https-reverse-proxy.md,
+#   security-hardening.md, outbound-hosts.md, config-file-mode.md.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# "managed" uses Postgres/Redis (bundled or external) for virtual keys,
+# budgets, rate limits and migrations.
+# "static" is the config-file / batch-job posture: no database, no Redis,
+# no migrations and no admin/budget control plane. See
+# docs/operations/config-file-mode.md for what the current gateway
+# supports in this posture.
+deploymentMode: managed
+
+image:
+  repository: ghcr.io/echohello-dev/opengateway
+  # Defaults to .Chart.AppVersion when tag and digest are both empty.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+replicaCount: 2
+
+serviceAccount:
+  create: true
+  # Defaults to the chart fullname when empty.
+  name: ""
+  # Used for AWS IRSA annotations when credentialKek.mode=kms.
+  annotations: {}
+  # The gateway never calls the Kubernetes API. Keep this false.
+  automountServiceAccountToken: false
+
+# Pod-level and container-level hardening. ADR-012 requires non-root
+# uid/gid 1000, read-only rootfs, all caps dropped, seccomp
+# RuntimeDefault and no service-account token.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+# Writable scratch mounted at /tmp because the root filesystem is read-only.
+tmpVolume:
+  sizeLimit: 64Mi
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+gateway:
+  # Inside a pod the listener must bind all interfaces; local and
+  # non-container defaults stay loopback-only (127.0.0.1).
+  host: "0.0.0.0"
+  port: 8080
+  workers: 1
+  logLevel: INFO
+  enableMetrics: true
+  requireAuth: true
+  rateLimitRps: 0
+  rateLimitBurst: 0
+  # JSON array of RouteRule objects rendered into ROUTES_JSON.
+  routes: []
+  # Public HTTPS URL callers use. Validated by the chart: must be
+  # https:// unless gateway.allowInsecureHttp is explicitly true.
+  publicUrl: "https://gateway.example.com"
+  allowInsecureHttp: false
+  # Comma-separated trusted proxy CIDRs/hosts, rendered into
+  # TRUSTED_PROXIES. Current gateway versions do not parse
+  # X-Forwarded-* yet; keep the ingress controller and service mesh
+  # authoritative and strip untrusted forwarding headers at the edge.
+  trustedProxies: []
+  # Name of the Secret holding the production key set and provider keys.
+  # Used when secrets.create is false (the default).
+  existingSecret: opengateway-secrets
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  extraEnv: []
+  extraVolumeMounts: []
+  extraVolumes: []
+  terminationGracePeriodSeconds: 30
+  readinessProbe:
+    enabled: true
+    path: /health
+    initialDelaySeconds: 2
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+    successThreshold: 1
+  livenessProbe:
+    enabled: true
+    path: /health
+    initialDelaySeconds: 10
+    periodSeconds: 20
+    timeoutSeconds: 3
+    failureThreshold: 3
+  startupProbe:
+    enabled: true
+    path: /health
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 30
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Production key set. When secrets.create=true the chart creates the
+# Secret with these keys. When false, point gateway.existingSecret at
+# a Secret you manage out of band (External Secrets, SOPS, Vault, ...).
+#
+# Secret keys provisioned:
+#   master-key        -> ROOT_KEY (current gateway admin/sign-in key)
+#   fingerprint-key   -> FINGERPRINT_KEY (HMAC key for non-secret key fingerprints)
+#   verifier-root     -> VERIFIER_ROOT (server-side pepper for HMAC-SHA256 key/session hashing)
+#   password-pepper   -> PASSWORD_PEPPER (reserved; password hashing)
+#   openai-api-key    -> OPENAI_API_KEY
+#   anthropic-api-key -> ANTHROPIC_API_KEY
+#
+# The current gateway consumes ROOT_KEY and the provider keys. The
+# other key slots are provisioned now so replicas share one custody
+# contract; see docs/operations/secrets.md.
+secrets:
+  create: false
+  name: ""
+  masterKey: ""
+  fingerprintKey: ""
+  verifierRoot: ""
+  passwordPepper: ""
+  openaiApiKey: ""
+  anthropicApiKey: ""
+
+# Provider credential KEK custody (ADR-012). Two supported paths:
+#   file: mounted from a volume claim (use ReadWriteMany for replicas on
+#         different nodes) or an existing claim.
+#   kms:  AWS KMS key fetched via workload identity / IRSA.
+# Credentials are stored as AES-256-GCM envelopes (v2) using this KEK; legacy
+# v1 envelopes decrypt for migration and are resealed with
+# `python -m opengateway.migrate reseal-credentials` (or the admin reseal endpoint).
+credentialKek:
+  mode: file
+  mountPath: /etc/opengateway/kek
+  fileName: credential-kek
+  file:
+    existingClaim: ""
+    accessModes:
+      - ReadWriteMany
+    size: 1Gi
+    storageClassName: ""
+    readOnly: true
+  kms:
+    keyId: ""
+    region: ""
+    endpoint: ""
+    # Extra annotations merged onto the ServiceAccount (e.g. IRSA role-arn).
+    serviceAccountAnnotations: {}
+
+# Database migration posture. "manual" is recommended for multi-replica:
+# run `python -m opengateway.migrate migrate` (or the rendered Job) before
+# upgrading the Deployment; every gateway pod then runs
+# `python -m opengateway.migrate check` in an initContainer. "hook" runs
+# migrations as a Helm pre-install/pre-upgrade hook Job. Single-replica
+# installs may use "hook"; see docs/operations/migrations.md.
+migrations:
+  mode: manual
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 600
+  resources: {}
+
+postgres:
+  # Bundled Postgres StatefulSet. Set enabled=false and provide
+  # external.url or external.existingSecret to use a managed database.
+  enabled: true
+  image:
+    repository: postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+  auth:
+    username: opengateway
+    database: opengateway
+    # If empty, a random password is generated once and preserved via
+    # Helm lookup on upgrades. Prefer an existingSecret in production.
+    password: ""
+    existingSecret: ""
+  persistence:
+    enabled: true
+    size: 10Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  external:
+    url: ""
+    existingSecret: ""
+    existingSecretKey: url
+
+redis:
+  # Bundled Redis for distributed per-key rate limiting. Set
+  # enabled=false and provide external.url or external.existingSecret
+  # for a managed Redis.
+  enabled: true
+  image:
+    repository: redis
+    tag: "7-alpine"
+    pullPolicy: IfNotPresent
+  persistence:
+    enabled: true
+    size: 2Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    seccompProfile:
+      type: RuntimeDefault
+  external:
+    url: ""
+    existingSecret: ""
+    existingSecretKey: url
+
+networkPolicy:
+  enabled: true
+  # Optional list of NetworkPolicyPeer objects allowed to reach the
+  # gateway Service. Empty means allow ingress on the HTTP port from any
+  # source (restrict at the ingress controller/cloud firewall as needed).
+  ingressFrom: []
+  extraEgress: []
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+  # Host defaults to the hostname from gateway.publicUrl.
+  host: ""
+  path: /
+  pathType: Prefix
+  tls:
+    enabled: true
+    # Defaults to <fullname>-tls when empty.
+    secretName: ""
+
+hpa:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: null
+  behavior: {}
+
+pdb:
+  enabled: true
+  minAvailable: 1
+  maxUnavailable: ""
+
+topologySpreadConstraints:
+  enabled: true
+  maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: ScheduleAnyway
+  extra: []
+
+rollout:
+  maxUnavailable: 0
+  maxSurge: 1
+
+helmTest:
+  enabled: true
+  # Defaults to the gateway image.
+  image: ""
+  timeoutSeconds: 120

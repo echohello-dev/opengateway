@@ -125,3 +125,22 @@ If a release ships broken code:
 
 For **Mojo binary** rollbacks: just cut a new release with the fix;
 don't try to retroactively rebuild the bad tag.
+
+## Client SDK releases
+
+The TypeScript, Python and Rust SDKs under `sdk/` share the gateway's
+package version (currently `0.1.0`). `scripts/check_sdk_versions.py` checks
+that `sdk/python/pyproject.toml` + `__init__.py`, `sdk/typescript/package.json`
++ `src/index.ts`, `sdk/rust/Cargo.toml` + `src/lib.rs` all match the root
+`pyproject.toml` version, and that a release tag matches when supplied.
+
+CI runs the SDK test suites. On GitHub Release published (or manual
+dispatch), `.github/workflows/sdk-publish.yml`:
+
+- verifies SDK manifests match the gateway version (`--tag vX.Y.Z` can additionally enforce a semver tag),
+- builds and publishes the Python SDK to PyPI via trusted publishing,
+- publishes `@opengateway/sdk` to npm using `NPM_TOKEN`,
+- publishes `opengateway-sdk` to crates.io using `CARGO_REGISTRY_TOKEN`.
+
+Configure the SDK trusted publisher / registry tokens before the first SDK
+release. No SDK version bumps happen outside the shared release version.

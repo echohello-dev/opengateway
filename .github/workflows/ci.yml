@@ -70,7 +70,6 @@ jobs:
   mojo:
     name: Mojo (Ubuntu)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
@@ -105,51 +104,118 @@ jobs:
             ${{ runner.os }}-mojo-cache-
 
       - name: Install dependencies
-        run: pixi install
+        run: pixi install -e mojo
 
       - name: Format check (mojo)
-        working-directory: opengateway/mojo
-        continue-on-error: true
         run: |
-          # Best-effort: the Mojo CLI format flags churn between nightly
-          # builds. We try the new --check flag first, then fall back to
-          # in-place format + diff. Either way, we don't block on
-          # this; the mojo test step below is the real check.
+          # Best-effort formatter check: the Mojo CLI format flags churn
+          # between nightly builds, so try --check then fall back to
+          # in-place format + diff. Build and tests below are blocking.
           if pixi run -e mojo mojo format --help 2>&1 | grep -q -- '--check'; then
-            pixi run -e mojo mojo format --check . || true
+            pixi run -e mojo mojo format --check opengateway/mojo/
           else
             SNAP=$(mktemp -d)
-            cp -R . "$SNAP/before"
-            pixi run -e mojo mojo format . >/dev/null 2>&1 || true
-            if ! diff -r "$SNAP/before" . >/dev/null 2>&1; then
-              echo "::warning::Mojo formatting diff (informational only):"
-              diff -r "$SNAP/before" . | head -50 || true
+            cp -R opengateway/mojo "$SNAP/before"
+            pixi run -e mojo mojo format opengateway/mojo/ >/dev/null 2>&1 || true
+            if ! diff -r "$SNAP/before" opengateway/mojo >/dev/null 2>&1; then
+              echo "::error::Mojo formatting diff; run 'pixi run -e mojo mojo format opengateway/mojo/'."
+              diff -r "$SNAP/before" opengateway/mojo | head -50 || true
+              exit 1
             fi
             rm -rf "$SNAP"
           fi
 
-      - name: Build (compile only)
-        working-directory: opengateway/mojo
-        run: pixi run -e mojo mojo build main.mojo 2>&1 | tail -30 || true
+      - name: Test (Mojo route/dispatch unit tests)
+        run: pixi run -e mojo bash scripts/mojo-test.sh
 
-      - name: Test
-        working-directory: opengateway/mojo
-        run: pixi run -e mojo mojo run test_router.mojo 2>&1 | tail -30 || true
+      - name: Build static binary
+        run: |
+          mkdir -p dist-mojo
+          pixi run -e mojo mojo build -I . opengateway/mojo/main.mojo \
+            -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo
 
       # Runs the binary the Build step produced against the mock upstream.
       - name: Smoke test (running binary)
         run: |
           libpython=$(ls "$PWD"/.pixi/envs/mojo/lib/libpython3.*.so | head -1)
           MOJO_PYTHON_LIBRARY="$libpython" PYTHONPATH="$PWD" \
-            pixi run -e mojo bash tests/mojo_smoke.sh opengateway/mojo/main
+            pixi run -e mojo bash tests/mojo_smoke.sh dist-mojo/opengateway-mojo
+
+  helm:
+    name: Helm chart and ops scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          HELM_VERSION=v3.16.4
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tgz
+          tar -xzf /tmp/helm.tgz -C /tmp
+          sudo mv /tmp/linux-amd64/helm /usr/local/bin/helm
+
+      - name: Lint and render chart
+        run: |
+          set -euo pipefail
+          helm lint helm/opengateway
+          helm lint helm/opengateway -f helm/opengateway/values-kind.yaml
+          helm template og helm/opengateway >/dev/null
+          helm template og helm/opengateway -f helm/opengateway/values-kind.yaml >/dev/null
+          helm template og helm/opengateway \
+            --set ingress.enabled=true \
+            --set hpa.enabled=true \
+            --set credentialKek.mode=kms \
+            --set credentialKek.kms.keyId=test-key \
+            --set credentialKek.kms.region=us-east-1 >/dev/null
+          helm template og helm/opengateway \
+            --set deploymentMode=static \
+            --set postgres.enabled=false \
+            --set redis.enabled=false >/dev/null
+
+      - name: Validate backup/restore scripts
+        run: bash -n scripts/backup.sh scripts/restore.sh scripts/verify-restore.sh
+
+  sdks:
+    name: Client SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Verify SDK/gateway version alignment
+        run: python3 scripts/check_sdk_versions.py
+
+      - name: Python SDK (ruff, mypy, pytest)
+        run: |
+          cd sdk/python
+          uv sync --extra dev
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+          uv run mypy src
+          uv run pytest -q
+
+      - name: TypeScript SDK (typecheck, node:test)
+        run: |
+          cd sdk/typescript
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Rust SDK (cargo test)
+        run: |
+          cd sdk/rust
+          cargo test
 
   # Convergence job — the single required status check on the main
-  # branch. Requires the Python matrix and workspace checks to pass.
-  # Mojo remains informational because it uses the nightly toolchain.
+  # branch. Waits for the full Python matrix, workspace, Mojo build/tests,
+  # Helm and SDK jobs; any failure blocks the check.
   ci:
     name: CI
     runs-on: ubuntu-latest
-    needs: [python, workspace, mojo]
+    needs: [python, workspace, mojo, helm, sdks]
     if: always()
     steps:
       - name: Python matrix result
@@ -170,14 +236,29 @@ jobs:
             exit 1
           fi
 
-      - name: Mojo result (informational)
+      - name: Helm chart result
+        run: |
+          result="${{ needs.helm.result }}"
+          echo "Helm chart result: $result"
+          if [ "$result" != "success" ]; then
+            echo "::error::Helm chart validation did not succeed (result=$result)."
+            exit 1
+          fi
+
+      - name: Client SDKs result
+        run: |
+          result="${{ needs.sdks.result }}"
+          echo "Client SDKs result: $result"
+          if [ "$result" != "success" ]; then
+            echo "::error::Client SDK checks did not succeed (result=$result)."
+            exit 1
+          fi
+
+      - name: Mojo result
         run: |
           result="${{ needs.mojo.result }}"
           echo "Mojo job result: $result"
-          # Mojo is nightly-quality: failures are warnings, not
-          # blockers. The status check stays green so the ruleset
-          # passes; reviewers see Mojo's individual job status on the
-          # PR for the real signal.
-          if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
-            echo "::warning::Mojo job did not succeed (result=$result); continuing because Mojo is informational."
+          if [ "$result" != "success" ]; then
+            echo "::error::Mojo build/test did not succeed (result=$result)."
+            exit 1
           fi

@@ -35,6 +35,7 @@ class _RecordingStore:
 
 def _disable_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REQUIRE_AUTH", "false")
+    monkeypatch.setenv("ROOT_KEY", "sk-root-strong-test-key")
     get_settings.cache_clear()
 
 
@@ -213,4 +214,6 @@ def test_fastapi_unknown_bearer_stays_401_when_auth_is_optional(
     assert response.json()["error"] == {
         "message": "invalid virtual key",
         "type": "authentication_error",
+        "param": None,
+        "code": "invalid_api_key",
     }

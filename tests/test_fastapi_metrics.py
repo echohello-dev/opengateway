@@ -132,7 +132,7 @@ def test_disabled_metrics_return_404_and_record_nothing(
     disabled = client.get("/metrics")
 
     assert disabled.status_code == 404
-    assert disabled.content == b""
+    assert disabled.json()["error"]["code"] == "not_found"
     text, _content_type = render_metrics()
     samples = _samples(text.decode())
     assert (
@@ -190,7 +190,7 @@ def test_in_flight_and_server_error() -> None:
     assert in_flight() == 0.0
 
 
-_ROOT_KEY = "sk-root-change-me"
+_ROOT_KEY = "sk-root-test-secure-key-1234"
 _ROOT = {"Authorization": f"Bearer {_ROOT_KEY}"}
 _CHAT = {"model": "local-writer", "messages": [{"role": "user", "content": "hi"}]}
 _USAGE_12 = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
@@ -259,7 +259,7 @@ def test_zero_usage_and_rejected_chat_add_no_tokens(
     assert _token_total(client) == 0.0
 
 
-def test_stream_without_usage_adds_no_tokens(
+def test_stream_without_usage_estimates_tokens(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.test_mojo_bridge import _register_fake_provider
@@ -270,7 +270,7 @@ def test_stream_without_usage_adds_no_tokens(
     response = client.post("/v1/chat/completions", json={**_CHAT, "stream": True}, headers=_ROOT)
 
     assert response.status_code == 200
-    assert _token_total(client) == 0.0
+    assert _token_total(client) > 0.0
 
 
 def test_disabled_metrics_do_not_count_tokens(
@@ -291,7 +291,7 @@ def test_disabled_metrics_do_not_count_tokens(
     assert _value(samples, "opengateway_tokens_total", model="local-writer") == 0.0
 
 
-async def test_stream_disconnect_does_not_count_tokens() -> None:
+async def test_stream_disconnect_still_counts_tokens() -> None:
     import asyncio
     import threading
 
@@ -326,4 +326,6 @@ async def test_stream_disconnect_does_not_count_tokens() -> None:
 
     text, _content_type = render_metrics()
     samples = _samples(text.decode())
-    assert _value(samples, "opengateway_tokens_total", model="local-writer") == 0.0
+    # No catalogue route is configured in this unit test, so the bounded
+    # metrics label collapses the arbitrary model name to "other".
+    assert _value(samples, "opengateway_tokens_total", model="other") == 9.0

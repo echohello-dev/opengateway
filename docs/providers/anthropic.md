@@ -1,8 +1,10 @@
 # Anthropic Messages
 
-Both servers accept OpenAI Chat Completions at `POST /v1/chat/completions`.
-The adapter sends [Messages](https://platform.claude.com/docs/en/api/messages)
-to Anthropic. The gateway exposes no public `/v1/messages` route.
+Both servers accept OpenAI Chat Completions at `POST /v1/chat/completions`
+and also expose a native Anthropic Messages dialect at `POST /v1/messages`
+(plus `/v1/messages/count_tokens`; see [dialects](../dialects.md)). The
+provider adapter translates Chat Completions requests and sends
+[Messages](https://platform.claude.com/docs/en/api/messages) to Anthropic.
 
 ## Configure a request
 
@@ -70,9 +72,10 @@ before parsing JSON. With `stream_options.include_usage` enabled, the final
 chunk has empty choices and cumulative usage. The server adds `[DONE]`.
 
 A missing key gives 503. The [routing table](../configuration.md#routing-table)
-can retry once on 429, 5xx or transient network failures, including a
-stream overload before the first chunk. Other upstream 4xx responses
-do not trigger fallback. The fallback receives the original model name,
+applies bounded retries for structured retryable failures (429, 5xx or
+transient network errors, including a stream overload before the first
+chunk), within `MAX_NATIVE_ATTEMPTS` and the retry budget. Other upstream
+4xx responses do not trigger fallback. The fallback receives the original model name,
 so configure a destination that accepts it. Failed non-streaming upstream
 calls return 502. Once streaming starts, an [error](https://platform.claude.com/docs/en/api/errors)
 or premature disconnect sends one error event and `[DONE]` without switching

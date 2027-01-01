@@ -7,10 +7,17 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from opengateway.config import get_settings
 from opengateway.main import app
 from opengateway.request_id import request_id_from_headers
 
-ROOT = {"Authorization": "Bearer sk-root-change-me"}
+ROOT = {"Authorization": "Bearer sk-root-test-secure-key-1234"}
+
+
+@pytest.fixture(autouse=True)
+def _secure_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROOT_KEY", "sk-root-test-secure-key-1234")
+    get_settings.cache_clear()
 
 
 @pytest.fixture

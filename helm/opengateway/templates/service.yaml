@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "opengateway.fullname" . }}
+  labels:
+    {{- include "opengateway.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "opengateway.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 4 }}

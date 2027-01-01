@@ -3,6 +3,16 @@
 Serves POST /v1/chat/completions as a chunked text/event-stream with a
 small delay between frames so the client-side streaming behaviour is
 observable end-to-end.
+
+A model whose name contains ``midstream-fail`` streams one frame and
+then drops the connection without the chunked terminator, so tests can
+exercise the gateway's in-stream error event (issue #127). ``DELAY_S``
+can be set to 0 by in-process tests.
+
+For SDK tests, unary requests that declare ``tools`` return a deterministic
+tool call until a ``tool`` result message is present (then return
+``tool:<content>``), and requests asking for structured output return a small
+JSON object. Default text and streaming behaviour are unchanged.
 """
 
 from __future__ import annotations
@@ -12,9 +22,8 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9100
-
 TOKENS = ["Hello", ", streaming", " world", "!"]
+DELAY_S = 0.25
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -29,19 +38,68 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if not body.get("stream"):
+            model = body.get("model", "gpt-4")
+            messages = body.get("messages") or []
+            tools = body.get("tools") or []
+            tool_result = next(
+                (
+                    message
+                    for message in messages
+                    if isinstance(message, dict) and message.get("role") == "tool"
+                ),
+                None,
+            )
+            response_format = body.get("response_format")
+            structured = isinstance(response_format, dict) and response_format.get("type") in {
+                "json_object",
+                "json_schema",
+            }
+            message: dict[str, object] = {
+                "role": "assistant",
+                "content": "".join(TOKENS),
+            }
+            finish_reason = "stop"
+            if tools and tool_result is None:
+                first_tool = next(
+                    (tool for tool in tools if isinstance(tool, dict)),
+                    {},
+                )
+                function = first_tool.get("function")
+                fn = function if isinstance(function, dict) else first_tool
+                name = str(fn.get("name") or "tool")
+                parameters = fn.get("parameters")
+                properties = parameters.get("properties") if isinstance(parameters, dict) else None
+                arguments = (
+                    json.dumps({"city": "Sydney"})
+                    if isinstance(properties, dict) and "city" in properties
+                    else "{}"
+                )
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_mock_1",
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ],
+                }
+                finish_reason = "tool_calls"
+            elif tools and tool_result is not None:
+                message["content"] = f"tool:{tool_result.get('content', '')}"
+            elif structured:
+                message["content"] = json.dumps({"name": "Ada", "age": 36})
             payload = {
                 "id": "chatcmpl-mock",
                 "object": "chat.completion",
                 "created": 0,
-                "model": body.get("model", "gpt-4"),
+                "model": model,
                 "choices": [
                     {
                         "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": "".join(TOKENS),
-                        },
-                        "finish_reason": "stop",
+                        "message": message,
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": {
@@ -68,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = f"data: {json.dumps(obj)}\n\n".encode()
             return f"{len(payload):x}\r\n".encode() + payload + b"\r\n"
 
+        fail_mid_stream = "midstream-fail" in str(body.get("model", ""))
         for token in TOKENS:
             chunk = {
                 "id": "chatcmpl-mock",
@@ -84,7 +143,11 @@ class Handler(BaseHTTPRequestHandler):
             }
             self.wfile.write(frame(chunk))
             self.wfile.flush()
-            time.sleep(0.25)
+            if fail_mid_stream:
+                # Truncated chunked body: the client sees a protocol error.
+                self.close_connection = True
+                return
+            time.sleep(DELAY_S)
 
         done = b"data: [DONE]\n\n"
         self.wfile.write(f"{len(done):x}\r\n".encode() + done + b"\r\n")
@@ -96,6 +159,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9100
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"mock upstream on 127.0.0.1:{PORT}", flush=True)
     server.serve_forever()

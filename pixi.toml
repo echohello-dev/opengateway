@@ -18,6 +18,9 @@ redis = ">=5.2,<6.0"
 asyncpg = ">=0.30,<0.31"
 prometheus-client = ">=0.21,<0.22"
 python-dotenv = ">=1.0,<2.0"
+pyyaml = ">=6.0,<7.0"
+brotli = ">=1.1,<2.0"
+cryptography = ">=43,<47"
 pytest = ">=8.3,<9.0"
 pytest-asyncio = ">=0.25,<0.26"
 ruff = ">=0.9,<1.0"
@@ -39,8 +42,8 @@ rust = ">=1.83,<2"
 
 [feature.mojo.tasks]
 format = "mojo format opengateway/mojo/"
-test = "mojo test opengateway/mojo/"
-build = "mojo build opengateway/mojo/main.mojo -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo"
+test = "bash scripts/mojo-test.sh"
+build = "mkdir -p dist-mojo && mojo build -I . opengateway/mojo/main.mojo -O3 -D ASSERT=none -o dist-mojo/opengateway-mojo"
 serve = "mojo run opengateway/mojo/main.mojo"
 # Builds flare's rustls QUIC cdylib (libflare_rustls_quic.so / .dylib)
 # into the pixi env's lib dir. Runs flare's own build_rustls.sh, which

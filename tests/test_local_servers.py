@@ -20,7 +20,7 @@ CHUNK = '{"choices":[{"delta":{"content":"hi"}}]}'
 
 def configure(monkeypatch, primary, fallback=None):
     monkeypatch.setenv("OPENAI_API_KEY", "cloud")
-    monkeypatch.setenv("ROOT_KEY", "private")
+    monkeypatch.setenv("ROOT_KEY", "sk-root-local-test-key")
     monkeypatch.setenv(
         "LOCAL_SERVERS",
         json.dumps(
@@ -148,7 +148,7 @@ def test_gateway_stream(monkeypatch):
     with TestClient(app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": "Bearer private"},
+            headers={"Authorization": "Bearer sk-root-local-test-key"},
             json={**BODY, "stream": True},
         )
     assert response.status_code == 200

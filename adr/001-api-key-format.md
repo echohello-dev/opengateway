@@ -4,6 +4,10 @@
 
 **Date:** 2026-05-11
 
+**Amended:** 2026-12-31 (v2 token encoding: 32 random bytes as 43-char
+URL-safe base64 = 256 bits; legacy 32-char alphanumeric tokens remain valid
+input for issued keys during migration)
+
 **Author:** Johnny Huynh
 
 ---
@@ -28,13 +32,17 @@ sk-og-{token}
 Where:
 - `sk` = secret key (indicates this should not be exposed client-side)
 - `og` = OpenGateway (branded prefix)
-- `token` = 32 characters from `[A-Za-z0-9]` (190 bits of entropy)
+- `token` = 43 characters of unpadded URL-safe base64 from 32 random bytes
+  (256 bits of entropy; alphabet `[A-Za-z0-9_-]`). Legacy keys issued under
+  the original 32-character `[A-Za-z0-9]` encoding remain accepted by
+  validation and authentication while existing deployments migrate; new keys
+  are always generated with 256 bits of entropy.
 
 ### Examples
 
 ```
-sk-og-aBcDeFgHiJkLmNoPqRsTuVwXyZ123456
-sk-og-test-xYzAbCdEfGhIjKlMnOpQrStUvWx
+sk-og-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789AbCdEf
+sk-og-test-xYzAbCdEfGhIjKlMnOpQr
 ```
 
 ### Variants
@@ -52,8 +60,9 @@ sk-og-test-xYzAbCdEfGhIjKlMnOpQrStUvWx
 - **Familiar**: Matches OpenAI (`sk-...`), Stripe (`sk_live_...`), and Anthropic (`sk-ant-...`) conventions
 - **Branded**: `og` makes it clear which service issued the key
 - **Short**: Only 4 chars of prefix — keys stay readable in logs and env vars
-- **URL-safe**: No characters requiring percent-encoding
-- **Sufficient entropy**: 32 chars from 62-symbol alphabet = ~190 bits, far above the 128-bit minimum for cryptographic tokens
+- **URL-safe**: `[A-Za-z0-9_-]` needs no percent-encoding in headers/URLs
+- **Sufficient entropy**: 32 random bytes encoded as 43 URL-safe base64 chars
+  = 256 bits, well above the 128-bit minimum for cryptographic tokens
 
 ### Negative
 

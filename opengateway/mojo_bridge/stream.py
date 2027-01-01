@@ -4,10 +4,7 @@ The Mojo ``/v1/chat/completions`` handler calls ``start_streaming_chat``
 for requests with ``stream: true``. Validation (auth, model access,
 budget, cost cap) runs synchronously on the calling thread so a bad
 request fails before any SSE headers are written; only the upstream
-HTTP call moves to a background thread. The caller then waits for the
-first upstream frame, so a provider that rejects the request or times
-out is still an HTTP error rather than an empty 200 stream. A failure
-after that is sent as one in-stream error event before ``[DONE]``.
+HTTP call moves to a background thread.
 
 The background thread drives the async provider's ``chat_stream``
 generator and pushes OpenAI-shaped SSE frames (``data: {...}\\n\\n``)
@@ -20,28 +17,61 @@ memory without bound.
 
 from __future__ import annotations
 
-import json
 import logging
 import queue
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 
-from opengateway.config import RouteRule
+from opengateway.budgets import (
+    ConcurrencyLease,
+    LimitContext,
+    acquire_concurrency,
+    evaluate_request,
+    now_iso,
+    record_spend,
+    release_reservation,
+)
+from opengateway.capabilities import capabilities_for
+from opengateway.catalogue import (
+    ProviderTarget,
+    enforce_workspace_active,
+    parse_provider_controls,
+    resolve_model,
+    trust_headers_for_model,
+)
+from opengateway.config import get_settings
 from opengateway.errors import (
     UPSTREAM_MESSAGE,
+    ModelNotFoundError,
+    PermissionDeniedError,
     ProviderNotConfiguredError,
     UpstreamError,
+    stream_error_frame,
     upstream_envelope,
     upstream_error_code,
 )
+from opengateway.failover import (
+    effective_targets,
+    parse_max_attempts_header,
+    validate_max_attempts,
+)
+from opengateway.fidelity import (
+    check_structured_output,
+    extract_stream_delta_content,
+    negotiate_request,
+    parse_fidelity_policy,
+    structured_output_error,
+    structured_output_requirement,
+)
+from opengateway.guardrails import apply_stream_output_guardrails, run_input_guardrails
 from opengateway.mojo_bridge.auth import authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _enforce_budget,
-    _enforce_cost_cap,
     _enforce_model_access,
     _enforce_rate_limit,
-    _enforce_tpm,
+    _enforce_tpm_limit,
     _load_provider_class,
     _validate_request,
 )
@@ -55,6 +85,7 @@ from opengateway.mojo_bridge.routing import (
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
 from opengateway.request_log import log_chat_outcome
 from opengateway.sse import format_data_event
+from opengateway.traces import TraceContext, provider_name
 
 logger = logging.getLogger("opengateway.mojo_bridge.stream")
 
@@ -71,6 +102,16 @@ _DONE_FRAME = "data: [DONE]\n\n"
 _PUMP_GRACE_S = 5.0
 
 
+def _extract_total_tokens(chunk: str) -> int:
+    """Pull ``usage.total_tokens`` out of a raw SSE chunk payload.
+
+    Returns 0 when the chunk carries no usage object. Kept for callers
+    that only need the scalar total.
+    """
+    usage = _extract_usage(chunk)
+    return int(usage.get("total_tokens", 0)) if usage else 0
+
+
 def _extract_usage(chunk: str) -> dict[str, int] | None:
     """Pull token counts out of a raw SSE chunk payload.
 
@@ -81,10 +122,15 @@ def _extract_usage(chunk: str) -> dict[str, int] | None:
     """
     if '"usage"' not in chunk:
         return None
+    import json
+
     try:
-        raw = json.loads(chunk).get("usage")
+        payload = json.loads(chunk)
     except json.JSONDecodeError:
         return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("usage")
     if not isinstance(raw, dict) or not raw:
         return None
     prompt = _usage_count(raw.get("prompt_tokens"))
@@ -126,18 +172,35 @@ class StreamHandle:
         primary_module: str,
         fallback_module: str | None,
         key_id: str = "",
-        *,
+        trace: TraceContext | None = None,
+        route: Any = None,
+        providers: Sequence[ProviderTarget] | None = None,
+        max_attempts: int | None = None,
+        budget_ctx: LimitContext | None = None,
+        accepted_at: str | None = None,
+        resolved: Any = None,
+        lease: ConcurrencyLease | None = None,
+        workspace_id: str | None = None,
+        reservation_id: str | None = None,
         started: float | None = None,
-        route: RouteRule | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
         self._fallback_module = fallback_module
+        self._providers = tuple(providers) if providers else None
         self._key_id = key_id
+        self._trace = trace
+        self._route = route
+        self._max_attempts = max_attempts
+        self._budget_ctx = budget_ctx
+        self._accepted_at = accepted_at
+        self._resolved = resolved
+        self._lease = lease
+        self._workspace_id = workspace_id
+        self._reservation_id = reservation_id
         model = body.get("model")
         self._model = model if isinstance(model, str) else ""
         self._started = time.perf_counter() if started is None else started
-        self._route = route
         self._usage: dict[str, int] | None = None
         self._logged = False
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
@@ -198,13 +261,17 @@ class StreamHandle:
             import asyncio
 
             asyncio.run(self._run())
-        except Exception:
+        except Exception as exc:
             logger.exception("streaming pump crashed before event loop start")
-            self._emit_log()
+            if not self._ready.is_set():
+                self._failure = UpstreamError(UPSTREAM_MESSAGE, upstream_error_code(exc))
+            if self._failure is None:
+                self._emit_log()
         finally:
+            self._ready.set()
             self._offer(None)
 
-    def _emit_log(self) -> None:
+    def _emit_log(self, usage: dict[str, int] | None = None) -> None:
         """One JSON line for this stream. Safe to call twice."""
         if self._logged:
             return
@@ -215,25 +282,94 @@ class StreamHandle:
             status=200,
             started=self._started,
             stream=True,
-            usage=self._usage,
+            usage=usage if usage is not None else self._usage,
             route=self._route,
         )
 
     async def _run(self) -> None:
+        from opengateway.usage import (
+            extract_completion_delta,
+            has_observed_usage,
+            settle_stream_usage,
+        )
+
+        total_tokens = 0
+        usage: dict[str, int] = {}
+        stream_failed = False
+        content_parts: list[str] = []
+        completion_parts: list[str] = []
+        settled_usage: dict[str, int] = {"total_tokens": 0}
+        requirement = structured_output_requirement(self._body)
+        attempts = self._trace.attempts if self._trace is not None else None
         try:
+            guardrail_blocked = False
             async for chunk in chat_stream_with_fallback(
                 self._body,
                 primary_module=self._primary_module,
                 fallback_module=self._fallback_module,
                 cancel=self._cancel,
+                providers=self._providers,
+                workspace_id=self._workspace_id,
+                attempts=attempts,
+                max_attempts=self._max_attempts,
             ):
-                found = _extract_usage(chunk)
-                if found is not None:
-                    self._usage = found
+                model_name = self._body.get("model")
+                chunk, blocked = apply_stream_output_guardrails(
+                    chunk,
+                    model=str(model_name) if model_name is not None else None,
+                    workspace=self._workspace_id,
+                    trace=self._trace,
+                    key_id=self._key_id,
+                    request_id=(self._trace.request_id if self._trace is not None else None),
+                )
+                if blocked is not None:
+                    guardrail_blocked = True
+                    stream_failed = True
+                    if self._trace is not None:
+                        self._trace.finish_error(
+                            blocked,
+                            status_code=200,
+                            route=self._route,
+                            provider=self._provider_from_attempts(),
+                            primary_provider=provider_name(self._primary_module),
+                        )
+                    if not self._cancel.is_set():
+                        self._offer(stream_error_frame(blocked))
+                    break
+                parsed_usage = _extract_usage(chunk)
+                if parsed_usage:
+                    usage = parsed_usage
+                    self._usage = parsed_usage
+                    total_tokens = int(parsed_usage.get("total_tokens", 0))
+                completion_piece = extract_completion_delta(chunk)
+                if completion_piece:
+                    completion_parts.append(completion_piece)
+                if self._trace is not None:
+                    self._trace.capture_stream_chunk(chunk)
+                piece = extract_stream_delta_content(chunk)
+                if piece:
+                    content_parts.append(piece)
                 self._offer(format_data_event(chunk))
                 self._ready.set()
-            self._offer(_DONE_FRAME)
+            failure: str | None = None
+            if not guardrail_blocked:
+                failure = check_structured_output(requirement, "".join(content_parts))
+            if failure is not None:
+                stream_failed = True
+                if self._trace is not None:
+                    self._trace.finish_error(
+                        status_code=200,
+                        error_code="structured_output_failed",
+                        error_message=failure,
+                        route=self._route,
+                        provider=self._provider_from_attempts(),
+                        primary_provider=provider_name(self._primary_module),
+                    )
+                self._offer(stream_error_frame(structured_output_error(failure)))
+            elif not guardrail_blocked:
+                self._offer(_DONE_FRAME)
         except StreamFallbackError as exc:
+            stream_failed = True
             logger.warning(
                 "upstream streaming failure",
                 extra={
@@ -243,33 +379,115 @@ class StreamHandle:
                 },
                 exc_info=exc.original,
             )
+            if self._trace is not None:
+                self._trace.finish_error(
+                    status_code=200,
+                    error_code="upstream_error",
+                    error_message="upstream provider error",
+                    route=self._route,
+                    provider=self._provider_from_attempts(),
+                    primary_provider=provider_name(self._primary_module),
+                )
+            # We've already committed to a 200 stream, so the failure
+            # goes out as the dialect-native in-stream error event
+            # (``data: {"error": ...}`` then ``[DONE]``), after any text
+            # already sent (ADR-005 §6).
             code = upstream_error_code(exc.original)
-            self._fail(UpstreamError(UPSTREAM_MESSAGE, code), code)
+            if not self._ready.is_set():
+                self._failure = UpstreamError(UPSTREAM_MESSAGE, code)
+            elif not self._cancel.is_set():
+                self._offer_upstream_error(code)
         except Exception as exc:
+            stream_failed = True
             logger.exception("upstream streaming failure")
-            self._fail(exc, upstream_error_code(exc))
+            if self._trace is not None:
+                self._trace.finish_error(
+                    status_code=200,
+                    error_code="upstream_error",
+                    error_message="upstream provider error",
+                    route=self._route,
+                    provider=self._provider_from_attempts(),
+                    primary_provider=provider_name(self._primary_module),
+                )
+            code = upstream_error_code(exc)
+            if not self._ready.is_set():
+                self._failure = UpstreamError(UPSTREAM_MESSAGE, code)
+            elif not self._cancel.is_set():
+                self._offer_upstream_error(code)
         finally:
-            self._ready.set()
-            # Nothing was sent, so the caller answers with an error status
-            # and logs it. There is no usage to record.
+            observed = dict(usage)
+            if total_tokens and not observed:
+                observed["total_tokens"] = total_tokens
+            completion_text = "".join(completion_parts)
+            cancelled = self._cancel.is_set()
+            failed_only = stream_failed and not cancelled
+            skip_empty_failure = (
+                failed_only and not completion_text and not has_observed_usage(observed)
+            )
+            if not skip_empty_failure:
+                settled_usage, metadata = settle_stream_usage(
+                    self._body,
+                    completion_text,
+                    observed,
+                    cancelled=cancelled,
+                    failed=failed_only,
+                )
+                total_tokens = int(settled_usage.get("total_tokens") or 0)
+                record_usage_for(self._key_id, total_tokens)
+                model = self._body.get("model")
+                if isinstance(model, str):
+                    observe_bridge_tokens(model, total_tokens)
+                    if self._budget_ctx is not None and total_tokens > 0:
+                        record_spend(
+                            self._budget_ctx,
+                            model,
+                            settled_usage,
+                            route=self._route,
+                            resolved=self._resolved,
+                            accepted_at=self._accepted_at,
+                            metadata=metadata,
+                            reservation_id=self._reservation_id,
+                        )
+                        self._reservation_id = None
+            if self._reservation_id:
+                release_reservation(self._reservation_id)
+                self._reservation_id = None
+            if self._lease is not None:
+                self._lease.release()
+                self._lease = None
+            if self._trace is not None:
+                if cancelled:
+                    self._trace.finish_cancelled(usage=settled_usage)
+                elif not stream_failed:
+                    self._trace.finish_success(
+                        route=self._route,
+                        provider=self._provider_from_attempts(),
+                        primary_provider=provider_name(self._primary_module),
+                        usage=settled_usage,
+                        stream=True,
+                    )
+                self._trace.submit()
             if self._failure is None:
-                self._finish()
+                self._emit_log(settled_usage or self._usage)
+            self._ready.set()
 
-    def _fail(self, failure: BaseException, code: str) -> None:
-        if not self._ready.is_set():
-            self._failure = failure
-        elif not self._cancel.is_set():
-            # The 200 is already sent: report the failure inside the stream.
-            self._offer(format_data_event(json.dumps(upstream_envelope(code))))
-            self._offer(_DONE_FRAME)
+    def _offer_upstream_error(self, code: str) -> None:
+        import json
 
-    def _finish(self) -> None:
-        total_tokens = self._usage["total_tokens"] if self._usage else 0
-        if not self._cancel.is_set():
-            record_usage_for(self._key_id, total_tokens)
-            if self._model:
-                observe_bridge_tokens(self._model, total_tokens)
-        self._emit_log()
+        self._offer(format_data_event(json.dumps(upstream_envelope(code))))
+        self._offer(_DONE_FRAME)
+
+    def _provider_from_attempts(self) -> str | None:
+        if self._trace is None:
+            return None
+        for attempt in reversed(self._trace.attempts):
+            if attempt.get("outcome") == "success":
+                value = attempt.get("provider")
+                return str(value) if value else None
+        if self._trace.attempts:
+            value = self._trace.attempts[-1].get("provider")
+            return str(value) if value else None
+        return None
 
     def _offer(self, item: str | None, deadline_s: float = 2.0) -> None:
         """Put ``item`` on the queue with backpressure, respecting cancel.
@@ -294,7 +512,12 @@ def start_streaming_chat(
     body: dict[str, Any],
     authorization: str | None,
     provider_module: str,
+    fidelity_header: str | None = None,
+    provider_header: str | None = None,
+    provider_order_header: str | None = None,
     *,
+    _trace: TraceContext | None = None,
+    max_attempts_header: str | None = None,
     started: float | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the pump thread.
@@ -306,59 +529,154 @@ def start_streaming_chat(
     """
     if started is None:
         started = time.perf_counter()
-    auth = authenticate_authorization(authorization)
-    _validate_request(body)
-    _enforce_model_access(auth, body["model"])
-    route, resolved_primary = resolve_route(body["model"], default_module=provider_module)
-    _enforce_budget(auth)
-    _enforce_cost_cap(auth.max_cost_usd, route, body)
-    _enforce_rate_limit(auth.key_id, auth.rpm_limit)
-    _enforce_tpm(auth.key_id, auth.tpm_limit, route, body)
+    trace = _trace
+    route: Any = None
+    primary_module = ""
+    lease: ConcurrencyLease | None = None
+    reservation_id: str | None = None
+    try:
+        auth = authenticate_authorization(authorization)
+        if trace is None:
+            from opengateway.traces import new_trace
 
-    # Pre-flight the primary provider's API key. Without this, the
-    # pump thread would fail after we've already returned
-    # ``{"status": 200, "handle": ...}``, leaving the Mojo layer
-    # committed to a 200 stream with no way to surface the missing-
-    # key error. The bridge maps ``ProviderNotConfiguredError`` to 503.
-    #
-    # Only enforced for modules with a registered API key field
-    # or hosted registry entry; custom adapters and test stubs are
-    # allowed to operate without one. Their own ``chat_stream``
-    # implementations can decide how to handle a missing key.
-    from opengateway.mojo_bridge.routing import (
-        requires_api_key,
-        resolve_provider_api_key,
-    )
+            trace = new_trace(
+                request_id=f"req-{time.perf_counter_ns()}",
+                headers={},
+                key_id=auth.key_id,
+                authorization=authorization,
+                workspace=auth.workspace_id,
+            )
+        trace.take_request(body)
+        _validate_request(body)
+        body = run_input_guardrails(
+            body,
+            model=str(body.get("model")),
+            workspace=auth.workspace_id,
+            trace=trace,
+            key_id=auth.key_id,
+            request_id=(trace.request_id if trace is not None else None),
+        )
+        policy = parse_fidelity_policy(fidelity_header)
+        allow, preference = parse_provider_controls(provider_header, provider_order_header)
+        max_attempts = parse_max_attempts_header(max_attempts_header)
+        enforce_workspace_active(workspace_id=auth.workspace_id)
+        resolved = None
+        resolution_error: ModelNotFoundError | None = None
+        try:
+            resolved = resolve_model(
+                body["model"],
+                provider_allow=allow,
+                provider_order=preference,
+                default_module=provider_module,
+                request_body=body,
+                key_models=auth.models,
+                workspace_id=auth.workspace_id,
+            )
+        except ModelNotFoundError as exc:
+            resolution_error = exc
+        if resolved is not None:
+            _enforce_model_access(auth, body["model"], resolved)
+        elif auth.models is not None and body["model"] not in auth.models:
+            raise PermissionDeniedError(f"model not allowed for this key: {body['model']}")
+        _enforce_budget(auth)
+        if resolution_error is not None:
+            raise resolution_error
+        assert resolved is not None
 
-    if requires_api_key(resolved_primary) and not resolve_provider_api_key(resolved_primary):
-        raise ProviderNotConfiguredError(resolved_primary)
+        route, _resolved_primary = resolve_route(body["model"], default_module=provider_module)
+        model_name = str(body["model"])
+        budget_ctx = LimitContext.from_auth(auth, model_name)
+        accepted_at = now_iso()
+        evaluation = evaluate_request(
+            budget_ctx,
+            model_name,
+            body,
+            route=route,
+            resolved=resolved,
+        )
+        reservation_id = evaluation.reservation_id
+        lease = acquire_concurrency(budget_ctx, evaluation.applicable_budgets)
+        _enforce_rate_limit(auth.key_id, auth.rpm_limit)
+        _enforce_tpm_limit(
+            auth.key_id,
+            auth.tpm_limit,
+            body,
+            route=route,
+        )
 
-    fallback_module = (
-        _routing_module_name(route.fallback) if route is not None and route.fallback else None
-    )
-    if (
-        fallback_module is not None
-        and requires_api_key(fallback_module)
-        and not resolve_provider_api_key(fallback_module)
-    ):
-        raise RuntimeError(f"no API key configured for fallback provider {fallback_module}")
+        targets = resolved.targets
+        attempt_cap = validate_max_attempts(
+            max_attempts if max_attempts is not None else get_settings().max_native_attempts
+        )
+        targets = effective_targets(targets, attempt_cap)
+        primary_module = targets[0].module
+        fallback_module = targets[1].module if len(targets) > 1 else None
 
-    # Import the primary adapter before the pump starts. A missing module
-    # raises ProviderAdapterMissingError here, so handle_chat_stream can
-    # return 503 before the Mojo handler commits to an SSE response.
-    _load_provider_class(resolved_primary)
+        # Fidelity negotiation runs synchronously before the pump thread (and
+        # before any SSE headers are written), so strict refusals are plain
+        # JSON errors on the Mojo server too.
+        capabilities = capabilities_for(resolved.selected_model or model_name, primary_module)
+        negotiation = negotiate_request(body, capabilities, policy)
+        effective_body = negotiation.body
 
-    handle = StreamHandle(
-        body,
-        primary_module=resolved_primary,
-        fallback_module=fallback_module,
-        key_id=auth.key_id,
-        started=started,
-        route=route,
-    )
-    handle.start()
-    handle.wait_until_started(first_frame_deadline_s() + _PUMP_GRACE_S)
-    return {"status": 200, "handle": handle}
+        # Pre-flight provider credentials before committing to a 200 stream.
+        from opengateway.mojo_bridge.routing import (
+            _provider_requires_credential,
+            preflight_provider_credential,
+        )
+
+        if _provider_requires_credential(primary_module) and not preflight_provider_credential(
+            primary_module, workspace_id=auth.workspace_id
+        ):
+            raise ProviderNotConfiguredError(primary_module)
+
+        # Import the primary adapter before the pump starts. A missing module
+        # raises ProviderAdapterMissingError here, so handle_chat_stream can
+        # return 503 before the Mojo handler commits to an SSE response.
+        _load_provider_class(primary_module)
+
+        handle = StreamHandle(
+            effective_body,
+            primary_module=primary_module,
+            fallback_module=fallback_module,
+            key_id=auth.key_id,
+            trace=trace,
+            route=route,
+            providers=targets,
+            max_attempts=max_attempts,
+            budget_ctx=budget_ctx,
+            accepted_at=accepted_at,
+            resolved=resolved,
+            lease=lease,
+            workspace_id=auth.workspace_id,
+            reservation_id=reservation_id,
+            started=started,
+        )
+        handle.start()
+        lease = None
+        reservation_id = None
+        handle.wait_until_started(first_frame_deadline_s() + _PUMP_GRACE_S)
+        response_headers = dict(evaluation.headers)
+        response_headers.update(negotiation.headers())
+        response_headers.update(trust_headers_for_model(model_name))
+        headers = [[name, value] for name, value in response_headers.items()]
+        return {"status": 200, "handle": handle, "headers": headers}
+    except Exception as exc:
+        if reservation_id:
+            release_reservation(reservation_id)
+            reservation_id = None
+        if lease is not None:
+            lease.release()
+            lease = None
+        if trace is not None:
+            trace.finish_error(
+                exc,
+                route=route,
+                provider=None,
+                primary_provider=provider_name(primary_module),
+            )
+            trace.submit()
+        raise
 
 
 def _routing_module_name(provider: str) -> str:

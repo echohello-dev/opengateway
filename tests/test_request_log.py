@@ -14,9 +14,18 @@ from opengateway.mojo_bridge import handle_chat, handle_chat_stream
 from opengateway.request_log import usage_cost_usd
 from tests.test_mojo_bridge import _drain_stream, _register_fake_provider
 
-ROOT = {"Authorization": "Bearer sk-root-change-me"}
+ROOT_KEY_VALUE = "sk-root-request-log-test-key"
+ROOT = {"Authorization": f"Bearer {ROOT_KEY_VALUE}"}
 SECRET = "sk-secret-token-value"
 _USAGE = {"prompt_tokens": 1000, "completion_tokens": 1000, "total_tokens": 2000}
+
+
+@pytest.fixture(autouse=True)
+def _strong_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROOT_KEY", ROOT_KEY_VALUE)
+    get_settings.cache_clear()
+
+
 _PRICED_ROUTE = {
     "model": "local-writer",
     "primary": "opengateway.providers.fake",
@@ -190,7 +199,7 @@ def test_fastapi_logs_priced_usage(
     assert logs[0]["stream"] is False
     assert logs[0]["cost_usd"] == 9.0
     assert logs[0]["total_tokens"] == 2000
-    assert "sk-root-change-me" not in json.dumps(logs[0])
+    assert ROOT_KEY_VALUE not in json.dumps(logs[0])
 
 
 def test_fastapi_stream_logs_when_the_body_is_consumed(
@@ -260,15 +269,15 @@ def test_fastapi_unknown_model_logs_the_model(
             headers=ROOT,
         )
 
-    assert response.status_code == 400
+    assert response.status_code == 404
     logs = _chat_logs(capsys)
     assert len(logs) == 1
-    assert logs[0]["status"] == 400
+    assert logs[0]["status"] == 404
     assert logs[0]["model"] == "totally-unknown-model"
     assert logs[0]["key_id"] == "root"
     assert logs[0]["cost_usd"] is None
     assert logs[0]["total_tokens"] == 0
-    assert "sk-root-change-me" not in json.dumps(logs[0])
+    assert ROOT_KEY_VALUE not in json.dumps(logs[0])
 
 
 def test_health_and_metrics_are_not_chat_logs(capsys: pytest.CaptureFixture[str]) -> None:

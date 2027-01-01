@@ -52,6 +52,39 @@ This ADR proposes flipping the default: the Mojo binary becomes the production d
    frames + `data: [DONE]`, correct SSE headers, per-frame latency
    matching the upstream's token cadence.
 
+## Implementation update: routing and parity contract (2026-12-31)
+
+The Mojo server is no longer allowed to be a thin wrapper that drifts from
+FastAPI. Its concrete role is transport and routing:
+
+- `opengateway/mojo/routes.mojo` is the route classifier (health, metrics,
+  chat, limits, dialects/discovery/files, FastAPI-managed long tail,
+  fallback). `GatewayRoutes` in `main.mojo` owns request-id generation and
+  dispatch for every request inside the middleware stack
+  (`Metrics → RateLimit → StructuredLogger → Compress → GatewayRoutes`), so
+  bridge routes no longer bypass observability or admission control.
+- Hot paths (`/health`, `/metrics`, `/v1/chat/completions`, `/v1/limits`)
+  stay native/dedicated; dialect requests use the streaming-capable
+  bridge with byte-preserving body transport (binary uploads and UTF-8
+  JSON are lossless); control plane, dashboard, observability, SCIM,
+  `/v1/alerts*`, `/v1/routers/*/explain`, docs and 404/405 fallback use an
+  in-process FastAPI ASGI bridge with public Host/scheme and relevant
+  headers forwarded. `ENABLE_METRICS=false` is honoured on both servers.
+- The parity contract is enforced by `tests/test_mojo_parity.py` (Python
+  mirror of the classifier checked against every FastAPI route/method,
+  authenticated dialect/hot-path and error/header parity, binary/UTF-8
+  body tests, workspace credential threading), by
+  `opengateway/mojo/test_routes.mojo`, and by CI making the Mojo test and
+  build steps blocking. Mojo 1.0.0b2 has no `mojo test` subcommand; the
+  `scripts/mojo-test.sh` task runs each `opengateway/mojo/test_*.mojo` file
+  with `mojo -I . run`. Worker-thread bridge calls explicitly take/release
+  the CPython GIL via `PyGILState_Ensure` / `PyGILState_Release`, so the
+  built binary works with the main reactor GIL released; startup runs the
+  shared root-key security guard before binding.
+- The Python bridge remains the source of truth for business logic
+  (auth, validation, routing tables, providers, control plane, budgets/
+  alerts, observability). Mojo does not duplicate business rules.
+
 ## What this changes about ADR-002
 
 ADR-002's framing is updated but the layering it documented is unchanged:
@@ -77,9 +110,9 @@ opengateway/
 │   ├── base.py
 │   └── openai.py
 ├── mojo/                     # Mojo server on flare — default deployment
-│   ├── main.mojo             # flare HTTP server + CatchPanic → StructuredLogger → Compress → RequestId → Router stack
-│   ├── router.mojo           # Model → provider module routing
-│   ├── test_router.mojo
+│   ├── main.mojo             # flare HTTP server + CatchPanic → Metrics → RateLimit → StructuredLogger → Compress → GatewayRoutes stack
+│   ├── routes.mojo           # Route classifier (transport routing)
+│   ├── test_routes.mojo      # Mojo-side classifier tests
 │   └── __init__.mojo
 └── mojo_bridge/              # Python side of the bridge (unchanged)
     ├── __init__.py
@@ -139,7 +172,7 @@ Bumping flare to v0.9.0 and rebuilding the binary against the existing `opengate
 
 ### Negative
 
-- **Two servers to maintain.** Routing, middleware, error mapping all exist in both `opengateway/main.py` and `opengateway/mojo/main.mojo`. Drift is a real risk; the `test_routing_rules_match_mojo_router` test in `tests/test_mojo_bridge.py` is the first explicit guard, and the Mojo router logic now lives inline in `main.mojo` (the standalone `router.mojo` was the prior separate-file shape). The drift guard covers model-name routing only; full request-shape parity is a follow-up.
+- **Two servers to maintain.** Routing, middleware, error mapping all exist in both `opengateway/main.py` and `opengateway/mojo/main.mojo`. Full route/method/header/error parity is now guarded by `tests/test_mojo_parity.py` and blocking Mojo build/test CI (see "Implementation update" above); Mojo delegates long-tail management routes to the in-process FastAPI ASGI bridge to keep one implementation for RBAC/SCIM/control-plane semantics.
 - ~~**Streaming SSE frames carry the normalised `ChatResponse` shape**~~ — resolved: frames now pass the raw upstream `chat.completion.chunk` envelope through verbatim (both servers), so the official OpenAI SDK parses them without modification.
 - **The streaming pull loop blocks the flare worker between frames.** `PythonQueueSource.next` calls `handle.next_chunk(0.5)` — a blocking `queue.get` — so a flare worker is occupied by one streaming request at a time, the same blocking profile as the non-streaming path (`asyncio.run` inside the bridge). `num_workers` must be sized for concurrent streaming load. The flare-native fix (an `AsyncChunkSource` over a real fd, per the `serve_streaming` surface) needs a Mojo async runtime or a UDS hop and is a follow-up.
 - **Maturity risk on flare.** flare is 4 months old, 4 contributors, single maintainer, ~40 stars. The Mojo runtime is in `1.0.0b2` (beta). Both are young, both have shipped their first backwards-compatible releases, both are usable in production today. The hedge against immaturity is the FastAPI dev path: if either breaks, contributors have a stable Python surface to develop against.
