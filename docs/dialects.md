@@ -110,11 +110,18 @@ curl -s http://localhost:8080/v1/responses \
 
 Send either `x-api-key: <key>` or `Authorization: Bearer <key>`. If both are
 present they must be identical or the request fails with `401
-invalid_api_key`. The only accepted version header is:
+invalid_api_key`. The accepted version headers are:
 
 ```http
 anthropic-version: 2023-06-01
+anthropic-version: 2026-10-21
 ```
+
+Current Anthropic SDKs send `2026-10-21`. The gateway treats both versions the
+same way, so it does not apply the extra rejections Anthropic added in
+`2026-10-21` (sampling parameters, `document` blocks in assistant messages and
+`citations` in user text blocks). Requests forwarded to Anthropic are sent as
+`2023-06-01`.
 
 Missing or other versions return `400 invalid_request`. `anthropic-beta` is
 validated as a comma-separated list of beta tokens and forwarded to the
