@@ -1,6 +1,6 @@
 # Capability matrix
 
-Last reviewed: 2026-12-31 (against the OSS tree in this repository).
+Last reviewed: 2027-01-02 (against the OSS tree in this repository).
 
 This table distinguishes what is **implemented and tested** here from what is
 planned, routed-but-unimplemented, or explicitly out of scope. If a feature is
@@ -17,9 +17,11 @@ a flag.
 | Gemini GenerateContent (`:generateContent`, `:streamGenerateContent`, `:countTokens`) | Implemented | Plus limited Gemini Files endpoints |
 | Model discovery (`/v1/models`, `/v1/models/{id}`) | Implemented | Key/workspace scoped |
 | OpenAI provider adapter | Implemented | OpenAI-compatible chat completions |
-| Anthropic provider adapter | Implemented | Through Anthropic's OpenAI-compatible `/chat/completions`; native Messages upstream adapter is not implemented |
+| Anthropic provider adapter | Implemented | Native Messages translation to `{base}/messages`; both servers also expose the `/v1/messages` dialect |
 | AWS Bedrock | **Not implemented** | Routed prefix exists, adapter module is absent (`provider_adapter_missing`) |
-| Azure OpenAI, Google Vertex, vLLM/local | **Not implemented** | Planned only |
+| Hosted OpenAI-compatible providers | Implemented | `HOSTED_PROVIDERS` registry with verified defaults and custom `hosted_*` endpoints |
+| Self-hosted local servers (LM Studio, vLLM, llama.cpp, LocalAI, SGLang) | Implemented | `LOCAL_SERVERS` with model mapping and optional bearer key |
+| Azure OpenAI, Google Vertex | **Not implemented** | Planned only |
 | Additional endpoint families (embeddings, images, audio, files, batches, rerank) | **Not implemented** | Only dialect/files routes above |
 
 ## Routing, reliability and cost
@@ -31,12 +33,12 @@ a flag.
 | Fallbacks by structured failure class and attempt caps | Implemented | `MAX_NATIVE_ATTEMPTS` / `x-og-max-attempts` |
 | Streaming fallback before first frame | Implemented | Mid-stream becomes an in-stream dialect error |
 | Multi-scope USD budgets and UTC windows | Implemented | Key, person, model, workspace, organisation, group |
-| RPM/TPM rate limits via Redis | Implemented | Per-key sliding windows; fail-open on Redis errors |
+| RPM/TPM rate limits via Redis | Implemented | Per-key atomic weighted sliding windows; configurable fail-open/fail-closed |
 | Concurrency caps | Implemented | Process-local key/scope counters |
 | Budget alerts, inbox and Slack/SMTP delivery | Implemented | Webhook SSRF validation with explicit allowlist/private override |
 | Response cache (exact/semantic) | **Not implemented** | No gateway response cache |
 | Idempotency keys / replay protection | **Not implemented** | Responses state is not an idempotency mechanism |
-| Live latency/health/circuit-breaker-aware routing | **Not implemented** | Routing uses static catalogue/benchmark facts |
+| Provider/deployment health and circuit breaker | Implemented | Process-wide failure-rate/consecutive breaker with cooldown; no live latency-based model selection |
 
 ## Identity, governance and control plane
 
@@ -85,7 +87,8 @@ a flag.
 - OpenGateway's SSO is **OIDC**, not SAML.
 - OpenGateway's guardrails are **deterministic local rules**, not the hosted
   safety-model ecosystem some commercial gateways offer.
-- Only OpenAI and Anthropic adapters are shipped; Bedrock is routed without an
+- OpenAI, native Anthropic Messages, hosted OpenAI-compatible providers and
+  the five local server adapters are shipped; Bedrock is routed without an
   adapter.
 - Audit logs cover control-plane/authentication/governance events, not raw
   model prompts or responses.

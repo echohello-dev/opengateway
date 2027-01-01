@@ -6,7 +6,7 @@
 
 OpenAI-compatible with native Responses, Anthropic Messages and Gemini GenerateContent dialects ([docs](docs/dialects.md)). MIT, forever. See the implemented/not-implemented [capability matrix](docs/capabilities.md) for exactly what ships today.
 
-[Docs](docs/architecture.md) · [Dashboard](docs/dashboard.md) · [Quick Start](#quick-start) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
+[Docs](docs/architecture.md) · [Dashboard](docs/dashboard.md) · [Quick Start](#quick-start) · [Workspace Preview](#workspace-preview) · [Drop-in Replacement](#drop-in-replacement) · [Providers](#providers) · [Configuration](docs/configuration.md) · [ADRs](adr/)
 
 |         |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -50,15 +50,17 @@ And unlike every other Python AI gateway, OpenGateway ships a **second server on
 $ curl -fsSL https://pixi.sh/install.sh | sh     # one-time
 $ pixi install -e mojo
 $ pixi run -e mojo mojo run opengateway/mojo/main.mojo
-opengateway (mojo): listening on 0.0.0.0:8080 with 4 workers
+opengateway (mojo): listening on 127.0.0.1:8080 with 1 workers
 ```
 
-Or build a ~30 MB distroless container image:
+The [Dockerfile](Dockerfile) packages the Mojo binary with Python 3.12 and the dependencies the bridge needs at runtime.
 
 ```bash
-$ docker build -t opengateway:mojo .
-$ docker run --rm -p 8080:8080 --env-file .env opengateway:mojo
+$ docker build --platform linux/amd64 -t opengateway:mojo .
+$ docker run --rm --platform linux/amd64 -p 8080:8080 --env-file .env opengateway:mojo
 ```
+
+The image is `linux/amd64` only. The server listens on `0.0.0.0:8080` inside the container, so set a real `ROOT_KEY` before publishing the port beyond your machine.
 
 ### Python (FastAPI, opt-in for local dev)
 
@@ -89,11 +91,25 @@ $ curl -s -X POST http://localhost:8080/v1/chat/completions \
 
 No API key? Run the bundled mock upstream and exercise the full path offline ([docs/configuration.md](docs/configuration.md)).
 
+## Workspace preview
+
+Explore gateway metrics, routing rules and provider health in a browser using bundled sample data.
+
+![OpenGateway workspace tour from Overview through Routing, Providers, API keys and Settings](docs/assets/workspace/navigation.gif)
+
+Run this command from the repository root with Python 3.
+
+```bash
+python3 -m http.server 4173 --bind 127.0.0.1 --directory workspace
+```
+
+Open [the local workspace](http://127.0.0.1:4173/#overview). The preview runs without a gateway process, API key or JavaScript build step. [Explore the workspace and watch a request fall back between providers](workspace/README.md).
+
 ---
 
 ## Drop-in Replacement
 
-Point any OpenAI-compatible client at OpenGateway with one line. Same API, same SDK, no code changes.
+For Chat Completions, set your OpenAI client's base URL to the gateway's `/v1` endpoint and use a gateway key.
 
 ```diff
 # Python (openai SDK)
@@ -109,7 +125,7 @@ Point any OpenAI-compatible client at OpenGateway with one line. Same API, same 
 + curl http://localhost:8080/v1/chat/completions ...
 ```
 
-Every OpenAI SDK works without modification. Anthropic, Google GenAI, LiteLLM, and LangChain SDKs work the same way through the provider router.
+Use `POST /v1/chat/completions` for both OpenAI and Anthropic. By default, a `gpt-*` model selects OpenAI and a `claude-*` model selects Anthropic. The gateway does not expose the native Anthropic Messages or Google GenAI APIs.
 
 ---
 
@@ -140,8 +156,8 @@ print(router.chat(Request.from_prompt("Say hi")).text)
 
 - **OpenAI-compatible endpoint.** Same request shape, same response shape, same error format.
 - **Multi-dialect endpoints.** Native OpenAI Responses, Anthropic Messages and Gemini GenerateContent routes alongside Chat Completions.
-- **Shipped provider adapters.** OpenAI and Anthropic (Anthropic through its OpenAI-compatible chat completions endpoint). AWS Bedrock is routed but has no adapter yet; Azure OpenAI, Google Vertex and vLLM/local are planned, not shipped.
-- **Configurable fallbacks and routing.** Declarative routes, strategies and synthetic router model IDs; fallback follows structured failure classes and attempt caps.
+- **Shipped provider adapters.** OpenAI, Anthropic (native Messages translation), hosted OpenAI-compatible providers via `HOSTED_PROVIDERS`, and self-hosted LM Studio/vLLM/llama.cpp/LocalAI/SGLang servers. AWS Bedrock is routed but has no adapter yet; Azure OpenAI and Google Vertex are planned, not shipped.
+- **Configurable fallbacks and routing.** Declarative routes, strategies and synthetic router model IDs; fallback follows structured failure classes, attempt caps and bounded same-target retries, and streaming falls back only before the first frame.
 - **Streaming (SSE).** Server-sent events out of the box, same wire format as OpenAI.
 
 ### Governance, Safety and Security
@@ -169,11 +185,12 @@ print(router.chat(Request.from_prompt("Say hi")).text)
 | Provider | Status | Routing prefixes | Key env var |
 |---|---|---|---|
 | **OpenAI** | shipped | `gpt-*`, `openai/*` | `OPENAI_API_KEY` |
-| **Anthropic** | shipped (OpenAI-compatible chat completions) | `claude-*`, `anthropic/*` | `ANTHROPIC_API_KEY` |
+| **Anthropic** | shipped ([native Messages](docs/providers/anthropic.md)) | `claude-*`, `anthropic/*` | `ANTHROPIC_API_KEY` |
 | **AWS Bedrock** | routed, adapter pending | `bedrock/*`, `amazon.*` | _(AWS credentials)_ |
 | **Azure OpenAI** | planned | `azure/*` | `AZURE_OPENAI_API_KEY` |
 | **Google Vertex** | planned | `vertex/*` | _(GCP credentials)_ |
-| **vLLM / local** | planned | `local/*` | _(none)_ |
+| **LM Studio, vLLM, llama.cpp, LocalAI, SGLang** | shipped ([self-hosted](docs/local-models.md)) | `ROUTES_JSON` only | `LOCAL_SERVERS` (key optional) |
+| **Hosted OpenAI-compatible** | shipped ([catalogue](docs/providers.md)) | `ROUTES_JSON` only | `HOSTED_PROVIDERS` |
 
 [Adding a provider](docs/architecture.md#adding-a-provider) takes three steps: implement `BaseProvider`, add a routing rule, configure the key.
 
@@ -186,11 +203,11 @@ flowchart TD
     client["OpenAI-compatible client"] --> api["HTTP API surface<br/>flare on Mojo, default<br/>or FastAPI, Python, opt-in"]
     api --> bridge["PythonObject bridge<br/>only in the Mojo path"]
     bridge -->|"single sync function call<br/>returns envelope dict"| logic["Python business logic<br/>auth, validation, provider dispatch"]
-    logic --> adapters["Provider adapters<br/>opengateway/providers/{openai,anthropic,bedrock,...}.py"]
-    adapters --> upstream["Upstream LLM API<br/>OpenAI / Anthropic / Bedrock / ..."]
+    logic --> adapters["Provider adapters<br/>OpenAI-compatible, Anthropic Messages,<br/>hosted registry, local servers"]
+    adapters --> upstream["Upstream LLM API<br/>OpenAI / Anthropic / hosted / local"]
 ```
 
-**Mojo on flare** is the default in the image. Single static binary, sub-50 ms cold start, ~30 MB image, no `pip install` in your container. It hosts health/metrics and chat/dialect routes with flare middleware, SSE, request-id propagation, structured logging, panic safety and graceful drain; management/control-plane routes are bridged in-process to the shared FastAPI application. **FastAPI** stays in-tree as the Python-only dev path for local iteration on the bridge or when you need a debugger attached to the Python stack.
+**Mojo on flare** is the default in the image. Single static binary, no `pip install` in your container. It hosts health/metrics and chat/dialect routes with flare middleware, SSE, request-id propagation, structured logging, panic safety and graceful drain; management/control-plane routes are bridged in-process to the shared FastAPI application. The binary calls Python for authentication and provider requests. **FastAPI** stays in-tree as the Python-only dev path for local iteration on the bridge or when you need a debugger attached to the Python stack.
 
 Both servers share the same provider adapters, auth, config, guardrails and request validation in the Python bridge. The Mojo to PythonObject boundary is a synchronous function call (`bridge.handle_chat_completions_mojo` / `handle_http_request_mojo` / `handle_dashboard_request_mojo`) that returns an envelope dict so the Mojo handler never catches Python exceptions. Known parity details and streaming/decompression boundaries are documented in [docs/capabilities.md](docs/capabilities.md) and [docs/architecture.md](docs/architecture.md).
 
@@ -253,7 +270,7 @@ make mojo-test      # Mojo router tests (requires pixi)
 
 ## Project Status
 
-OpenGateway is alpha (0.x). The core proxy works end-to-end with the OpenAI provider. The Anthropic adapter uses Anthropic's OpenAI-compatible chat completions endpoint. The Bedrock adapter is routed but not yet implemented; Azure OpenAI, Google Vertex, vLLM/local, SAML, IP ACLs, custom branding, response caching and imported third-party guardrail plugins are not implemented. Guardrails are deterministic local rules with chunk-level streaming inspection. Expect breaking changes before 1.0. Watch [releases](https://github.com/echohello-dev/opengateway/releases) for tagged versions, and check the [open issues](https://github.com/echohello-dev/opengateway/issues) for the current picture.
+OpenGateway is alpha (0.x). The core proxy works end-to-end with OpenAI, native Anthropic Messages translation, hosted OpenAI-compatible providers and self-hosted local model servers (LM Studio, vLLM, llama.cpp, LocalAI, SGLang). The Bedrock adapter is routed but not yet implemented; Azure OpenAI, Google Vertex, SAML, IP ACLs, custom branding, response caching and imported third-party guardrail plugins are not implemented. Guardrails are deterministic local rules with chunk-level streaming inspection. Expect breaking changes before 1.0. Watch [releases](https://github.com/echohello-dev/opengateway/releases) for tagged versions, and check the [open issues](https://github.com/echohello-dev/opengateway/issues) for the current picture.
 
 ---
 

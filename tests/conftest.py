@@ -24,6 +24,7 @@ from opengateway.credentials.pools import reset_pool_manager
 from opengateway.credentials.workload import reset_workload_cache
 from opengateway.health import reset_health_tracker
 from opengateway.hotpath import reset_hotpath_state
+from opengateway.log_setup import configure_logging
 from opengateway.otel import reset_otel_exporter
 
 # Stable verifier pepper for the test process. Set at import time too so
@@ -33,6 +34,7 @@ _TEST_VERIFIER_ROOT = "test-verifier-root-0123456789abcdef0123456789abcdef"
 os.environ["VERIFIER_ROOT"] = _TEST_VERIFIER_ROOT
 
 _GATEWAY_ENV_VARS = (
+    "LOCAL_SERVERS",
     "ROOT_KEY",
     "VERIFIER_ROOT",
     "API_KEY_PEPPER",
@@ -76,6 +78,7 @@ _GATEWAY_ENV_VARS = (
     "RATE_LIMIT_FAILURE_POLICY",
     "ROUTING_COST_CONSTRAINT",
     "WORKSPACE_PAUSED",
+    "HOSTED_PROVIDERS",
     "DATABASE_URL",
     "CONTROL_PLANE_STORE",
     "CONTROL_PLANE_DB_PATH",
@@ -291,6 +294,7 @@ _GATEWAY_ENV_VARS = (
     "OG_OUTBOUND_ALLOW_PRIVATE",
     "GUARDRAILS_JSON",
     "GUARDRAIL_EXECUTION",
+    "LOG_LEVEL",
 )
 
 
@@ -325,6 +329,9 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterat
     reset_pool_manager()
     reset_health_tracker()
     reset_workload_cache()
+    # Pass the level in. Calling configure_logging() with no argument
+    # would cache Settings before the test sets env vars.
+    configure_logging("INFO")
     yield
     reset_otel_exporter()
     reset_health_tracker()

@@ -41,18 +41,25 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 from opengateway.errors import (
     GatewayError,
+    InvalidApiKeyError,
     ModelNotFoundError,
     ProviderAdapterMissingError,
     ProviderNotConfiguredError,
+    UpstreamError,
+    error_envelope,
     openai_error_body,
     retry_headers,
     to_gateway_error,
+    upstream_envelope,
+    upstream_error_code,
 )
 from opengateway.fidelity import parse_fidelity_policy
+from opengateway.log_setup import configure_logging
 from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
 from opengateway.mojo_bridge.chat import (
     _validate_request,
@@ -65,9 +72,10 @@ from opengateway.mojo_bridge.models import (
     handle_list_models,
     handle_models_request,
 )
-from opengateway.mojo_bridge.routing import resolve_provider_module
+from opengateway.mojo_bridge.routing import resolve_provider_module, resolve_route
 from opengateway.mojo_bridge.stream import start_streaming_chat
 from opengateway.mojo_bridge.token_metrics import render_token_metrics
+from opengateway.request_log import log_chat_outcome
 from opengateway.traces import TraceContext, new_trace, provider_name
 
 __all__ = [
@@ -95,6 +103,7 @@ __all__ = [
     "DialectStreamHandle",
     "health_check",
     "authenticate_authorization",
+    "check_authorization",
     "validate_startup_config",
     "resolve_provider_module",
     "render_token_metrics",
@@ -153,6 +162,62 @@ def _headers_from_mojo(
     return headers
 
 
+def check_authorization(authorization: str | None) -> dict[str, Any]:
+    """Authenticate a chat request before its body is read.
+
+    Returns ``{"status": 200, "body": ""}`` when the caller is admitted,
+    otherwise the legacy error envelope. A rejection writes the chat log
+    line with no model and ``stream`` false, matching the FastAPI server.
+    """
+    configure_logging()
+    started = time.perf_counter()
+    try:
+        authenticate_authorization(authorization)
+    except Exception as exc:
+        envelope = _authorization_error_envelope(exc)
+        log_chat_outcome(
+            key_id="",
+            model="",
+            status=int(envelope["status"]),
+            started=started,
+            stream=False,
+        )
+        return envelope
+    return {"status": 200, "body": ""}
+
+
+def _authorization_error_envelope(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, (InvalidApiKeyError, PermissionError)):
+        return {
+            "status": 401,
+            "body": _json_dumps(error_envelope("authentication_error", str(exc))),
+        }
+    if isinstance(exc, ValueError):
+        return {
+            "status": 400,
+            "body": _json_dumps(error_envelope("invalid_request_error", str(exc))),
+        }
+    if isinstance(exc, ProviderAdapterMissingError):
+        return {
+            "status": 503,
+            "body": _json_dumps(error_envelope("configuration_error", str(exc))),
+        }
+    if isinstance(exc, ProviderNotConfiguredError):
+        return {
+            "status": 503,
+            "body": _json_dumps(error_envelope("configuration_error", str(exc))),
+        }
+    if isinstance(exc, RuntimeError):
+        return {
+            "status": 502,
+            "body": _json_dumps(upstream_envelope(upstream_error_code(exc))),
+        }
+    return {
+        "status": 500,
+        "body": _json_dumps(error_envelope("internal_error", "internal error")),
+    }
+
+
 def handle_chat_completions(
     body_text: str | bytes,
     authorization: str | None,
@@ -175,6 +240,7 @@ def handle_chat_completions(
     then validate, then resolve the model, then dispatch. A bad key is
     always ``401 invalid_api_key``, whatever the body contains.
     """
+    configure_logging()
     try:
         auth = authenticate_authorization(authorization)
     except Exception as exc:
@@ -319,11 +385,11 @@ def handle_chat(
     retry guidance for that code. Successful responses also carry
     ``x-og-degradation`` when best_effort changed the request.
     """
+    configure_logging()
+    started = time.perf_counter()
     trace = _trace
     try:
         if trace is None:
-            import time
-
             auth = authenticate_authorization(authorization)
             trace = new_trace(
                 request_id=f"req-{time.perf_counter_ns()}",
@@ -343,6 +409,14 @@ def handle_chat(
             _trace=trace,
             max_attempts_header=max_attempts_header,
         )
+        _log_bridge_attempt(
+            body,
+            authorization,
+            200,
+            started,
+            stream=False,
+            usage=_usage_mapping(result),
+        )
         return {"status": 200, "body": _json_dumps(result), "headers": headers}
     except Exception as exc:
         if trace is not None:
@@ -351,7 +425,16 @@ def handle_chat(
                 primary_provider=provider_name(provider_module),
             )
             trace.submit()
-        return _map_exception(exc)
+        envelope = _map_exception(exc)
+        _log_bridge_attempt(
+            body,
+            authorization,
+            int(envelope["status"]),
+            started,
+            stream=False,
+            usage=None,
+        )
+        return envelope
 
 
 def handle_chat_stream(
@@ -375,6 +458,8 @@ def handle_chat_stream(
     (non-SSE) error. Successful streams carry ``x-og-degradation`` when
     best_effort changed the request.
     """
+    configure_logging()
+    started = time.perf_counter()
     try:
         return start_streaming_chat(
             body,
@@ -385,12 +470,62 @@ def handle_chat_stream(
             provider_order_header,
             _trace=_trace,
             max_attempts_header=max_attempts_header,
+            started=started,
         )
     except Exception as exc:
         if _trace is not None:
             _trace.finish_error(exc)
             _trace.submit()
-        return _map_exception(exc)
+        envelope = _map_exception(exc)
+        _log_bridge_attempt(
+            body,
+            authorization,
+            int(envelope["status"]),
+            started,
+            stream=True,
+            usage=None,
+        )
+        return envelope
+
+
+def _log_bridge_attempt(
+    body: dict[str, Any],
+    authorization: str | None,
+    status: int,
+    started: float,
+    *,
+    stream: bool,
+    usage: dict[str, Any] | None,
+) -> None:
+    """Log one Mojo-bridge attempt. Auth is best-effort and never raises."""
+    model = body.get("model")
+    model_name = model if isinstance(model, str) else ""
+    route = None
+    if model_name and usage is not None:
+        route, _module = resolve_route(model_name)
+    log_chat_outcome(
+        key_id=_key_id_for_log(authorization),
+        model=model_name,
+        status=status,
+        started=started,
+        stream=stream,
+        usage=usage,
+        route=route,
+    )
+
+
+def _key_id_for_log(authorization: str | None) -> str:
+    try:
+        return authenticate_authorization(authorization).key_id
+    except Exception:
+        return ""
+
+
+def _usage_mapping(result: dict[str, Any]) -> dict[str, Any] | None:
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        return usage
+    return None
 
 
 def handle_dashboard_request(
@@ -477,6 +612,16 @@ def _map_exception(exc: Exception) -> dict[str, Any]:
         exc, (GatewayError, ProviderNotConfiguredError, PermissionError, ValueError)
     ):
         logger.exception("unhandled error in mojo bridge")
+    if isinstance(exc, UpstreamError):
+        code = upstream_error_code(exc)
+        return {
+            "status": 502,
+            "body": _json_dumps(upstream_envelope(code)),
+            "headers": [
+                ["x-og-error-code", code],
+                ["x-should-retry", "true"],
+            ],
+        }
     return error_response(to_gateway_error(exc))
 
 

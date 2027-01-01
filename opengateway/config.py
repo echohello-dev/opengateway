@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, Self, get_args
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    AnyHttpUrl,
+    BaseModel,
+    Field,
+    HttpUrl,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from opengateway.credentials.models import (
@@ -12,6 +21,23 @@ from opengateway.credentials.models import (
     WorkloadIdentityPrincipal,
     validate_workload_identities,
 )
+
+LocalName = Literal["lmstudio", "vllm", "llamacpp", "localai", "sglang"]
+
+
+class LocalServer(BaseModel, extra="forbid"):
+    base_url: HttpUrl
+    api_key: SecretStr | None = None
+    models: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("base_url")
+    @classmethod
+    def check_endpoint(cls, url: HttpUrl) -> HttpUrl:
+        if url.username or url.password or url.query is not None or url.fragment is not None:
+            raise ValueError("Use a base URL without credentials, query or fragment")
+        if not (url.path or "").rstrip("/").endswith("/v1"):
+            raise ValueError("Include /v1 in the local server base URL")
+        return url
 
 
 class RouteRule(BaseSettings):
@@ -45,6 +71,37 @@ class RouteRule(BaseSettings):
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
+DEFAULT_OUTPUT_TOKENS = 4096
+
+
+def output_token_limit(rule: RouteRule | None, *requested: object) -> object:
+    """The output limit for a request: the first of ``requested`` that was
+    sent, else the route's ``max_output_tokens``, else the gateway default.
+
+    Admission checks and adapters that must send a limit both use this, so
+    the reservation covers what the provider is asked for.
+    """
+    route_limit = rule.max_output_tokens if rule is not None else None
+    for value in (*requested, route_limit):
+        if value is not None:
+            return value
+    return DEFAULT_OUTPUT_TOKENS
+
+
+class HostedProvider(BaseModel):
+    api_key: SecretStr
+    base_url: AnyHttpUrl | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_endpoint(cls, url: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if url and (
+            url.scheme != "https" or url.username or url.password or url.query or url.fragment
+        ):
+            raise ValueError("Expected an HTTPS base URL without credentials, query or fragment")
+        return url
+
+
 class Settings(BaseSettings):
     """Gateway configuration. All values can be overridden via environment variables."""
 
@@ -53,6 +110,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    local_servers: dict[LocalName, LocalServer] = Field(default_factory=dict)
 
     # App
     app_name: str = Field(default="opengateway")
@@ -121,7 +180,6 @@ class Settings(BaseSettings):
 
     # Database (unset = root-key-only auth, no persistence)
     database_url: str | None = Field(default=None)
-    database_pool_size: int = Field(default=10)
     # Control-plane state (ADR-009 / #138): auto uses Postgres when
     # DATABASE_URL is set, otherwise embedded SQLite.
     control_plane_store: str = Field(default="auto")
@@ -131,13 +189,12 @@ class Settings(BaseSettings):
     redis_url: str | None = Field(default=None)
 
     # Providers
+    hosted_providers: dict[str, HostedProvider] = Field(default_factory=dict)
     openai_api_key: str | None = Field(default=None)
     anthropic_api_key: str | None = Field(default=None)
     openai_base_url: str | None = Field(default=None)
     anthropic_base_url: str | None = Field(default=None)
     default_timeout: int = Field(default=60)
-    max_retries: int = Field(default=2)
-    retry_backoff: float = Field(default=1.0)
     # Bounded retry policy (P1 reliability). Same-target retries are applied
     # only when no untried provider target remains (or for continuation
     # requests) so provider fallback is not amplified by duplicate attempts.
@@ -612,6 +669,20 @@ class Settings(BaseSettings):
     # Observability
     enable_metrics: bool = Field(default=True)
     log_level: str = Field(default="INFO")
+
+    @field_validator("hosted_providers")
+    @classmethod
+    def validate_hosted_providers(
+        cls, entries: dict[str, HostedProvider]
+    ) -> dict[str, HostedProvider]:
+        from opengateway.providers.registry import HOSTED_BASE_URLS
+
+        for name, entry in entries.items():
+            if name in HOSTED_BASE_URLS:
+                continue
+            if not name.startswith("hosted_") or not name.isidentifier() or not entry.base_url:
+                raise ValueError("Custom hosted providers require a hosted_ name and base_url")
+        return entries
 
     # Request traces (ADR-010 / issue #141).
     # ``trace_enabled`` is tri-state: unset (None) records metadata by
@@ -1125,6 +1196,15 @@ class Settings(BaseSettings):
         if value < 1 or value > 24 * 30:
             raise ValueError("SSO_SESSION_TTL_HOURS must be between 1 and 720")
         return value
+
+    @model_validator(mode="after")
+    def check_local_routes(self) -> Self:
+        for rule in self.routes:
+            for provider in (rule.primary, rule.fallback):
+                name = (provider or "").removeprefix("opengateway.providers.")
+                if name in get_args(LocalName) and name not in self.local_servers:
+                    raise ValueError(f"Missing LOCAL_SERVERS entry for {name}")
+        return self
 
     @property
     def database_url_str(self) -> str | None:

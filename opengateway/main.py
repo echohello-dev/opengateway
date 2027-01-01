@@ -5,6 +5,7 @@ import contextlib
 import hmac
 import json
 import threading
+import time
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal
 
@@ -83,6 +84,7 @@ from opengateway.dialects.pipeline import (
     save_responses_history,
 )
 from opengateway.errors import (
+    UPSTREAM_MESSAGE,
     BudgetExceededError,
     GatewayError,
     GuardrailBlockedError,
@@ -92,12 +94,14 @@ from opengateway.errors import (
     PermissionDeniedError,
     ProviderAdapterMissingError,
     ReviewRequiredError,
+    UpstreamError,
     code_for_status,
     openai_error_body,
     retry_headers,
     stream_error_frame,
     to_gateway_error,
-    upstream_stream_error_frame,
+    upstream_envelope,
+    upstream_error_code,
 )
 from opengateway.failover import MAX_ATTEMPTS_HEADER, parse_max_attempts_header
 from opengateway.fidelity import (
@@ -118,6 +122,7 @@ from opengateway.guardrails import (
 )
 from opengateway.guardrails_routes import router as guardrails_router
 from opengateway.ingest import ingest_otlp_payload
+from opengateway.log_setup import configure_logging, uvicorn_log_level
 from opengateway.metrics import HttpMetricsMiddleware, observe_tokens, render_metrics
 from opengateway.mojo_bridge.chat import (
     _enforce_rate_limit,
@@ -141,6 +146,7 @@ from opengateway.mojo_bridge.routing import (
 )
 from opengateway.mojo_bridge.stream import _extract_total_tokens
 from opengateway.request_id import RequestIdMiddleware
+from opengateway.request_log import log_chat_outcome
 from opengateway.request_validation import (
     json_content_types,
     parse_json_bytes,
@@ -374,6 +380,7 @@ async def _relay_chat_stream(
     lease: ConcurrencyLease | None = None,
     reservation_id: str | None = None,
     request_body: dict[str, Any] | None = None,
+    started: float | None = None,
 ) -> AsyncGenerator[str, None]:
     """Forward upstream chunks as SSE and always settle consumed usage.
 
@@ -384,6 +391,8 @@ async def _relay_chat_stream(
     """
     from opengateway.usage import extract_completion_delta, settle_stream_usage
 
+    if started is None:
+        started = time.perf_counter()
     total_tokens = 0
     usage: dict[str, int] = {}
     client_gone = False
@@ -463,7 +472,9 @@ async def _relay_chat_stream(
                 )
             # Headers are already sent: report the failure in-stream, in
             # the Chat Completions shape, after any text already relayed.
-            yield upstream_stream_error_frame()
+            code = upstream_error_code(exc.original)
+            yield format_data_event(json.dumps(upstream_envelope(code)))
+            yield "data: [DONE]\n\n"
             return
         except (GeneratorExit, asyncio.CancelledError):
             client_gone = True
@@ -497,6 +508,15 @@ async def _relay_chat_stream(
         settled_total = int(settled_usage.get("total_tokens") or 0)
         record_usage_for(key_id, settled_total)
         observe_tokens(model, settled_total)
+        log_chat_outcome(
+            key_id=key_id,
+            model=model,
+            status=200,
+            started=started,
+            stream=True,
+            usage=settled_usage,
+            route=route,
+        )
         if budget_ctx is not None and settled_total > 0:
             record_spend(
                 budget_ctx,
@@ -611,6 +631,7 @@ async def _response_purge_loop() -> None:
 async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     global _alert_worker_task, _response_purge_task, _retention_task
     settings = get_settings()
+    configure_logging(settings.log_level)
     validate_startup_security(settings)
     with contextlib.suppress(Exception):
         await asyncio.to_thread(run_retention_sweep)
@@ -695,6 +716,19 @@ async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResp
         status_code=exc.status,
         content=dialect_error_body(exc, dialect, request_id_from_state(request)),
         headers=retry_headers(exc),
+    )
+
+
+@app.exception_handler(UpstreamError)
+async def upstream_error_handler(_request: Request, exc: UpstreamError) -> JSONResponse:
+    code = upstream_error_code(exc)
+    return JSONResponse(
+        status_code=502,
+        content=upstream_envelope(code),
+        headers={
+            "x-og-error-code": code,
+            "x-should-retry": "true",
+        },
     )
 
 
@@ -807,13 +841,20 @@ async def chat_completions(
     request: Request,
     virtual_key: VirtualKey = Depends(get_virtual_key),
 ) -> Response:
+    started = time.perf_counter()
     trace = _trace_for_request(request, virtual_key)
     route: Any = None
     primary_module: str | None = None
     lease: ConcurrencyLease | None = None
     reservation_id: str | None = None
+    log_model = ""
+    log_stream = False
     try:
         payload = await _read_json_object(request)
+        raw_model = payload.get("model")
+        if isinstance(raw_model, str):
+            log_model = raw_model
+        log_stream = payload.get("stream") is True
         trace.take_request(payload)
         _validate_request(payload)
         payload = run_input_guardrails(
@@ -828,6 +869,8 @@ async def chat_completions(
             body = ChatCompletionRequest.model_validate(payload)
         except ValidationError as exc:
             raise InvalidRequestError("invalid request body") from exc
+        log_model = body.model
+        log_stream = body.stream
         policy = parse_fidelity_policy(request.headers.get(FIDELITY_HEADER))
         allow, preference = parse_provider_controls(
             request.headers.get("x-og-provider"),
@@ -881,7 +924,7 @@ async def chat_completions(
             virtual_key.key_id,
             virtual_key.tpm_limit,
             requested_body,
-            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+            route=route,
         )
 
         targets = resolved.targets
@@ -935,6 +978,12 @@ async def chat_completions(
                     fallback=fallback_module,
                     error=str(exc),
                 )
+                if isinstance(exc, StreamFallbackError):
+                    raise UpstreamError(
+                        UPSTREAM_MESSAGE, upstream_error_code(exc.original)
+                    ) from exc
+                if isinstance(exc, UpstreamError):
+                    raise
                 raise _upstream_error() from exc
 
             def _log_mid_stream(exc: StreamFallbackError) -> None:
@@ -969,6 +1018,7 @@ async def chat_completions(
                     lease=relay_lease,
                     reservation_id=relay_reservation,
                     request_body=request_body,
+                    started=started,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -998,6 +1048,8 @@ async def chat_completions(
                 fallback=fallback_module,
                 error=str(exc),
             )
+            if isinstance(exc, UpstreamError):
+                raise
             raise _upstream_error() from exc
 
         if used_module != primary_module:
@@ -1042,10 +1094,38 @@ async def chat_completions(
             usage=usage if isinstance(usage, dict) else None,
         )
         trace.submit()
+        log_chat_outcome(
+            key_id=virtual_key.key_id,
+            model=body.model,
+            status=200,
+            started=started,
+            stream=False,
+            usage=usage if isinstance(usage, dict) else None,
+            route=route,
+        )
         return JSONResponse(content=envelope, headers=response_headers)
     except Exception as exc:
         trace.finish_error(exc, route=route, primary_provider=provider_name(primary_module))
         trace.submit()
+        if isinstance(exc, GatewayError):
+            log_status = exc.status
+        elif isinstance(exc, UpstreamError):
+            log_status = 502
+        elif isinstance(exc, PermissionError):
+            log_status = 403
+        elif isinstance(exc, ValueError):
+            log_status = 400
+        else:
+            log_status = 500
+        log_chat_outcome(
+            key_id=virtual_key.key_id,
+            model=log_model,
+            status=log_status,
+            started=started,
+            stream=log_stream,
+            usage=None,
+            route=route,
+        )
         raise
     finally:
         if reservation_id:
@@ -2543,10 +2623,12 @@ def cli() -> None:
     import uvicorn
 
     settings = get_settings()
+    configure_logging(settings.log_level)
     uvicorn.run(
         "opengateway.main:app",
         host=settings.host,
         port=settings.port,
         workers=settings.workers,
         reload=settings.debug,
+        log_level=uvicorn_log_level(settings.log_level),
     )

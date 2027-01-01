@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,8 +8,9 @@ import redis.asyncio as redis
 import structlog
 from fastapi import Request
 
-from opengateway.errors import InvalidApiKeyError
 from opengateway.key_hashes import constant_time_equals, hash_secret
+from opengateway.mojo_bridge.auth import AuthResult, authenticate_authorization
+from opengateway.request_log import log_chat_outcome
 from opengateway.traces import mask_key
 
 logger = structlog.get_logger()
@@ -45,6 +47,41 @@ class VirtualKey:
         if self.max_budget is None:
             return True
         return self.budget_used < self.max_budget
+
+
+def _log_auth_failure(started: float) -> None:
+    """Log a FastAPI 401. The body has not been read, so the model is unknown."""
+    log_chat_outcome(
+        key_id="",
+        model="",
+        status=401,
+        started=started,
+        stream=False,
+    )
+
+
+def _virtual_key_from_result(result: AuthResult, *, key_hash: str) -> VirtualKey:
+    """Copy a bridge auth result onto the FastAPI virtual key."""
+    models = list(result.models) if result.models is not None else None
+    return VirtualKey(
+        key_hash=key_hash,
+        key_id=result.key_id,
+        team_id=result.team_id,
+        org_id=result.org_id,
+        name=result.name,
+        is_admin=result.is_admin,
+        models=models,
+        max_budget=result.max_budget,
+        budget_used=result.budget_used,
+        max_cost_usd=result.max_cost_usd,
+        tpm_limit=result.tpm_limit,
+        rpm_limit=result.rpm_limit,
+        metadata={},
+        workspace_id=result.workspace_id,
+        user_id=result.user_id,
+        groups=list(result.groups) if result.groups is not None else None,
+        role=result.role,
+    )
 
 
 class AuthService:
@@ -119,18 +156,24 @@ class AuthService:
         virtual key store, so the dev server accepts the same keys as
         the Mojo server.
         """
-        from opengateway.mojo_bridge.auth import authenticate_authorization
-
+        started = time.perf_counter()
         token = self._extract_bearer(request)
         if not token:
-            self._audit_auth(
-                actor="anonymous",
-                action="auth.failure",
-                request=request,
-                outcome="denied",
-                details={"error_code": "invalid_api_key", "reason": "missing_token"},
-            )
-            raise InvalidApiKeyError("missing or malformed authorization header")
+            # Shared with the Mojo bridge, including REQUIRE_AUTH=false.
+            try:
+                result = authenticate_authorization(request.headers.get("authorization"))
+            except Exception as exc:
+                code = getattr(exc, "code", "invalid_api_key")
+                self._audit_auth(
+                    actor="anonymous",
+                    action="auth.failure",
+                    request=request,
+                    outcome="denied",
+                    details={"error_code": str(code), "reason": "missing_token"},
+                )
+                _log_auth_failure(started)
+                raise
+            return _virtual_key_from_result(result, key_hash="anonymous")
 
         key_hash = self._hash_key(token)
         # Root key stays a local constant-time compare so the key this service
@@ -174,6 +217,7 @@ class AuthService:
                     "reason": type(exc).__name__,
                 },
             )
+            _log_auth_failure(started)
             raise
 
         if self._records_auth_success(request):
@@ -183,23 +227,4 @@ class AuthService:
                 request=request,
                 outcome="allowed",
             )
-        models = list(result.models) if result.models is not None else None
-        return VirtualKey(
-            key_hash=key_hash,
-            key_id=result.key_id,
-            team_id=result.team_id,
-            org_id=result.org_id,
-            name=result.name,
-            is_admin=result.is_admin,
-            models=models,
-            max_budget=result.max_budget,
-            budget_used=result.budget_used,
-            max_cost_usd=result.max_cost_usd,
-            tpm_limit=result.tpm_limit,
-            rpm_limit=result.rpm_limit,
-            metadata={},
-            workspace_id=result.workspace_id,
-            user_id=result.user_id,
-            groups=list(result.groups) if result.groups is not None else None,
-            role=result.role,
-        )
+        return _virtual_key_from_result(result, key_hash=key_hash)

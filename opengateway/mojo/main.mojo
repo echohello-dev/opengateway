@@ -58,7 +58,13 @@ from flare.http import (
 from flare.net import SocketAddr
 
 from std.python import Python, PythonObject
-from std.python._cpython import GILReleased
+from std.python._cpython import GILAcquired, GILReleased
+
+
+# ── GIL ─────────────────────────────────────────────────────────────────────
+#
+# ``serve`` releases the GIL, so every handler path that touches Python has to
+# take it with ``GILAcquired``. Calling CPython without it segfaults.
 
 from opengateway.mojo.routes import (
     ROUTE_CHAT_COMPLETIONS,
@@ -307,6 +313,12 @@ struct PythonQueueSource(ChunkSource, Copyable, Movable):
         self.handle = handle^
 
     def next(mut self, cancel: Cancel) raises -> Optional[List[UInt8]]:
+        with GILAcquired(Python()):
+            return self._next_locked(cancel)
+
+    def _next_locked(
+        mut self, cancel: Cancel
+    ) raises -> Optional[List[UInt8]]:
         while True:
             var lib = _open_python_lib()
             var state = _gil_ensure(lib)
@@ -667,7 +679,9 @@ def serve(
             String(num_workers),
             "workers",
         )
-        server.serve_tls(stack^)
+        var tls_py = Python()
+        with GILReleased(tls_py):
+            server.serve_tls(stack^)
         return
 
     server = HttpServer.bind(addr)
@@ -688,6 +702,8 @@ def serve(
 
 
 def main() raises:
+    # Loopback unless ``HOST`` says otherwise, so a local run is not exposed
+    # to the network by default. The container image sets ``HOST=0.0.0.0``.
     var host = getenv("HOST")
     if host.byte_length() == 0:
         host = String("127.0.0.1")

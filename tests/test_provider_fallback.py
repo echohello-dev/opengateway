@@ -601,10 +601,17 @@ def test_stream_falls_back_only_before_first_frame(
         provider_module="opengateway.providers.openai",
     )
     assert envelope["status"] == 200
+    frames = _drain_stream(envelope["handle"])
     # A primary that dies after its first frame cannot fall back; the
     # failure is reported in-stream in the Chat Completions shape (#127).
-    tail = upstream_stream_error_frame() if primary_frames else "data: [DONE]\n\n"
-    assert _drain_stream(envelope["handle"]) == [f"data: {expected_frame}\n\n", tail]
+    errors = [frame for frame in frames if '"error"' in frame]
+    assert len(errors) == (1 if expected_frame == "frame-from-openai" else 0)
+    assert [f for f in frames if f not in errors] == [
+        f"data: {expected_frame}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    if errors:
+        assert json.loads(errors[0].removeprefix("data: "))["error"]["code"] == "upstream_timeout"
 
 
 def test_stream_does_not_swallow_non_retryable_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -893,8 +900,12 @@ def test_fastapi_stream_falls_back_only_before_first_frame(
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
     assert response.headers["x-accel-buffering"] == "no"
-    tail = upstream_stream_error_frame() if primary_frames else "data: [DONE]\n\n"
-    assert response.text == f"data: {expected_frame}\n\n{tail}"
+    frames = response.text.split("\n\n")[:-1]
+    errors = [frame for frame in frames if '"error"' in frame]
+    assert len(errors) == (1 if expected_frame == "frame-from-openai" else 0)
+    assert [f for f in frames if f not in errors] == [f"data: {expected_frame}", "data: [DONE]"]
+    if errors:
+        assert response.text.endswith(upstream_stream_error_frame(code="upstream_timeout"))
     assert fallback_calls == expected_fallback_calls
     assert closed == expected_closed
 

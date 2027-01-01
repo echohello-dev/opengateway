@@ -52,6 +52,7 @@ from opengateway.mojo_bridge.routing import (
     ProviderTarget,
     chat_with_fallback,
     estimate_request_cost_usd,
+    estimate_request_tokens,
     resolve_route,
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
@@ -180,7 +181,7 @@ def chat_completion_with_headers(
             auth.key_id,
             auth.tpm_limit,
             body,
-            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+            route=route,
         )
 
         targets = resolved.targets
@@ -394,6 +395,7 @@ def _enforce_tpm_limit(
     body: dict[str, Any],
     *,
     max_output_tokens: int | None = None,
+    route: Any = None,
 ) -> None:
     """Per-key TPM admission check against the distributed limiter.
 
@@ -404,7 +406,6 @@ def _enforce_tpm_limit(
     if tpm_limit is None:
         return
     from opengateway.mojo_bridge.ratelimit import get_limiter
-    from opengateway.usage import estimate_request_tokens
 
     limiter = get_limiter()
     if limiter is None:
@@ -412,7 +413,11 @@ def _enforce_tpm_limit(
     allow_tokens = getattr(limiter, "allow_tokens", None)
     if not callable(allow_tokens):
         return
-    estimated = estimate_request_tokens(body, max_output_tokens=max_output_tokens)
+    if route is None and max_output_tokens is not None:
+        from types import SimpleNamespace
+
+        route = SimpleNamespace(max_output_tokens=max_output_tokens)
+    estimated = estimate_request_tokens(route, body)
     if not allow_tokens(key_id, tpm_limit, estimated):
         raise RateLimitedError(
             f"rate limit exceeded: {tpm_limit} tpm",
@@ -430,6 +435,16 @@ def _seconds_until_next_window() -> float:
     import time
 
     return 60.0 - (time.time() % 60.0)
+
+
+def _enforce_tpm(
+    key_id: str,
+    tpm_limit: int | None,
+    route: Any,
+    body: dict[str, Any],
+) -> None:
+    """Compatibility helper for the route-aware TPM admission check."""
+    _enforce_tpm_limit(key_id, tpm_limit, body, route=route)
 
 
 def _to_chat_request(body: dict[str, Any], *, stream: bool = False) -> ChatRequest:
@@ -518,6 +533,12 @@ def _load_provider_class(provider_module: str) -> Any:
     inside an installed adapter still propagates.
     """
     from opengateway.providers.base import BaseProvider
+    from opengateway.providers.registry import hosted_name
+
+    if hosted_name(provider_module):
+        from opengateway.providers.openai import OpenAIProvider
+
+        return OpenAIProvider
 
     try:
         module = importlib.import_module(provider_module)

@@ -63,11 +63,13 @@ class ChatResponse:
 class BaseProvider:
     """Base class for LLM provider adapters."""
 
+    trust_env = True
+
     def __init__(self, api_key: str, base_url: str | None = None, timeout: int = 60) -> None:
         self.api_key = api_key
         self.base_url = base_url
         self.timeout = timeout
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(timeout=timeout, trust_env=self.trust_env)
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
         raise NotImplementedError

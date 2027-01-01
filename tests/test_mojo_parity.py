@@ -640,6 +640,7 @@ def test_stream_preflight_checks_only_primary_with_workspace(
     monkeypatch.setattr(stream_mod, "_enforce_budget", lambda *a, **k: None)
     monkeypatch.setattr(stream_mod, "_enforce_rate_limit", lambda *a, **k: None)
     monkeypatch.setattr(stream_mod.StreamHandle, "start", lambda self: None)
+    monkeypatch.setattr(stream_mod.StreamHandle, "wait_until_started", lambda self, timeout: None)
 
     handle = stream_mod.start_streaming_chat(
         {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True},

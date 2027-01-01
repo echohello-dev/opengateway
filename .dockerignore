@@ -1,19 +1,26 @@
+# The image copies only pixi.toml and opengateway/. Keep secrets and local
+# build output out of the build context as well.
+.env
+.env.*
 .git
 .github
-.venv
 .pixi
+.venv
 .cache
 .pytest_cache
 .mypy_cache
 .ruff_cache
-__pycache__
-*.pyc
-*.pyo
-.env
-.env.*
+.tmp
+node_modules
+flare
 dist
 dist-mojo
 build
 docs
 helm
 tests
+workspace
+**/__pycache__
+__pycache__
+*.pyc
+*.pyo

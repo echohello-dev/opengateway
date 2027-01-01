@@ -58,7 +58,7 @@ Defaults in the chart (nginx annotations):
 | Setting | Chart default | Rationale |
 |---|---|---|
 | `proxy-body-size` | `10m` | Large chat requests with long histories/tool outputs; raise if your workload needs more. Keep edge limit aligned with your max allowed prompt size; the gateway currently validates JSON shape but does not impose a separate body-size setting. |
-| `proxy-read-timeout` | `600` | Upstream default timeout is 60s with up to 2 retries + backoff (`DEFAULT_TIMEOUT`, `MAX_RETRIES`), so worst-case non-streaming call can exceed 3 minutes; streaming generations can run longer. |
+| `proxy-read-timeout` | `600` | Upstream default timeout is `DEFAULT_TIMEOUT=60s` with bounded same-target retries and backoff, so worst-case non-streaming calls can exceed a minute; streaming generations can run longer. |
 | `proxy-send-timeout` | `600` | Align with client upload behaviour. |
 | `proxy-connect-timeout` | ingress default | Use a few seconds; connect failures should surface as 502 `upstream_error`. |
 

@@ -553,6 +553,7 @@ def test_slack_test_send_and_failed_delivery_retry(
     monkeypatch.setenv("ROOT_KEY", ROOT_KEY)
     monkeypatch.setenv("ALERT_ALLOW_PRIVATE_WEBHOOKS", "1")
     monkeypatch.setenv("ALERT_DELIVERY_BACKOFF_SECONDS", "5")
+    monkeypatch.setenv("ALERT_DELIVERY_WINDOW_HOURS", "8760")
     get_settings.cache_clear()
     with _SlackStub(fail_count=1) as stub:
         with TestClient(app) as client:

@@ -1,6 +1,8 @@
 services:
   gateway:
     build: .
+    # pixi.toml resolves Mojo for linux-64 only.
+    platform: linux/amd64
     image: opengateway:mojo
     ports:
       - "8080:8080"

@@ -43,11 +43,14 @@ from opengateway.catalogue import (
 )
 from opengateway.config import get_settings
 from opengateway.errors import (
+    UPSTREAM_MESSAGE,
     ModelNotFoundError,
     PermissionDeniedError,
     ProviderNotConfiguredError,
+    UpstreamError,
     stream_error_frame,
-    upstream_stream_error_frame,
+    upstream_envelope,
+    upstream_error_code,
 )
 from opengateway.failover import (
     effective_targets,
@@ -76,9 +79,11 @@ from opengateway.mojo_bridge.db import record_usage_for
 from opengateway.mojo_bridge.routing import (
     StreamFallbackError,
     chat_stream_with_fallback,
+    first_frame_deadline_s,
     resolve_route,
 )
 from opengateway.mojo_bridge.token_metrics import observe_bridge_tokens
+from opengateway.request_log import log_chat_outcome
 from opengateway.sse import format_data_event
 from opengateway.traces import TraceContext, provider_name
 
@@ -92,41 +97,62 @@ _EOF = 2
 
 _QUEUE_MAXSIZE = 64
 _DONE_FRAME = "data: [DONE]\n\n"
+# The generator cancels itself at its first-frame deadline. The waiting thread
+# allows it this much longer, as a backstop against a stuck pump.
+_PUMP_GRACE_S = 5.0
 
 
 def _extract_total_tokens(chunk: str) -> int:
     """Pull ``usage.total_tokens`` out of a raw SSE chunk payload.
 
-    Returns 0 when the chunk carries no usage object (every chunk
-    except the final one, when ``stream_options.include_usage`` is
-    set). Parse failures are treated as no-usage — the frame must
-    flow to the client regardless.
+    Returns 0 when the chunk carries no usage object. Kept for callers
+    that only need the scalar total.
     """
     usage = _extract_usage(chunk)
     return int(usage.get("total_tokens", 0)) if usage else 0
 
 
-def _extract_usage(chunk: str) -> dict[str, int]:
-    """Return a parsed usage object from a raw SSE chunk, or ``{}``."""
+def _extract_usage(chunk: str) -> dict[str, int] | None:
+    """Pull token counts out of a raw SSE chunk payload.
+
+    Returns None when the chunk carries no usage object (every chunk
+    except the final one, when ``stream_options.include_usage`` is
+    set). Parse failures are treated as no-usage. The frame must
+    flow to the client regardless.
+    """
     if '"usage"' not in chunk:
-        return {}
+        return None
     import json
 
     try:
         payload = json.loads(chunk)
     except json.JSONDecodeError:
-        return {}
+        return None
     if not isinstance(payload, dict):
-        return {}
-    usage = payload.get("usage")
-    if not isinstance(usage, dict):
-        return {}
-    result: dict[str, int] = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        value = usage.get(key)
-        if isinstance(value, (int, float)):
-            result[key] = int(value)
-    return result
+        return None
+    raw = payload.get("usage")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    prompt = _usage_count(raw.get("prompt_tokens"))
+    completion = _usage_count(raw.get("completion_tokens"))
+    total = _usage_count(raw.get("total_tokens"))
+    if total == 0:
+        total = prompt + completion
+    if total == 0:
+        return None
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+
+
+def _usage_count(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if value < 0:
+        return 0
+    return int(value)
 
 
 class StreamHandle:
@@ -156,6 +182,7 @@ class StreamHandle:
         lease: ConcurrencyLease | None = None,
         workspace_id: str | None = None,
         reservation_id: str | None = None,
+        started: float | None = None,
     ) -> None:
         self._body = body
         self._primary_module = primary_module
@@ -171,8 +198,24 @@ class StreamHandle:
         self._lease = lease
         self._workspace_id = workspace_id
         self._reservation_id = reservation_id
+        model = body.get("model")
+        self._model = model if isinstance(model, str) else ""
+        self._started = time.perf_counter() if started is None else started
+        self._usage: dict[str, int] | None = None
+        self._logged = False
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._cancel = threading.Event()
+        # Set once the stream is known to have started or failed.
+        self._ready = threading.Event()
+        self._failure: BaseException | None = None
+
+    def wait_until_started(self, timeout_s: float) -> None:
+        """Block until the first upstream frame, or raise why there is none."""
+        if not self._ready.wait(timeout_s):
+            self.cancel()
+            raise UpstreamError("no upstream frame before the deadline", "upstream_timeout")
+        if self._failure is not None:
+            raise self._failure
 
     # ── Mojo-facing surface ──────────────────────────────────────────
 
@@ -218,10 +261,30 @@ class StreamHandle:
             import asyncio
 
             asyncio.run(self._run())
-        except Exception:
+        except Exception as exc:
             logger.exception("streaming pump crashed before event loop start")
+            if not self._ready.is_set():
+                self._failure = UpstreamError(UPSTREAM_MESSAGE, upstream_error_code(exc))
+            if self._failure is None:
+                self._emit_log()
         finally:
+            self._ready.set()
             self._offer(None)
+
+    def _emit_log(self, usage: dict[str, int] | None = None) -> None:
+        """One JSON line for this stream. Safe to call twice."""
+        if self._logged:
+            return
+        self._logged = True
+        log_chat_outcome(
+            key_id=self._key_id,
+            model=self._model,
+            status=200,
+            started=self._started,
+            stream=True,
+            usage=usage if usage is not None else self._usage,
+            route=self._route,
+        )
 
     async def _run(self) -> None:
         from opengateway.usage import (
@@ -276,6 +339,7 @@ class StreamHandle:
                 parsed_usage = _extract_usage(chunk)
                 if parsed_usage:
                     usage = parsed_usage
+                    self._usage = parsed_usage
                     total_tokens = int(parsed_usage.get("total_tokens", 0))
                 completion_piece = extract_completion_delta(chunk)
                 if completion_piece:
@@ -286,6 +350,7 @@ class StreamHandle:
                 if piece:
                     content_parts.append(piece)
                 self._offer(format_data_event(chunk))
+                self._ready.set()
             failure: str | None = None
             if not guardrail_blocked:
                 failure = check_structured_output(requirement, "".join(content_parts))
@@ -327,9 +392,12 @@ class StreamHandle:
             # goes out as the dialect-native in-stream error event
             # (``data: {"error": ...}`` then ``[DONE]``), after any text
             # already sent (ADR-005 §6).
-            if not self._cancel.is_set():
-                self._offer(upstream_stream_error_frame())
-        except Exception:
+            code = upstream_error_code(exc.original)
+            if not self._ready.is_set():
+                self._failure = UpstreamError(UPSTREAM_MESSAGE, code)
+            elif not self._cancel.is_set():
+                self._offer_upstream_error(code)
+        except Exception as exc:
             stream_failed = True
             logger.exception("upstream streaming failure")
             if self._trace is not None:
@@ -341,8 +409,11 @@ class StreamHandle:
                     provider=self._provider_from_attempts(),
                     primary_provider=provider_name(self._primary_module),
                 )
-            if not self._cancel.is_set():
-                self._offer(upstream_stream_error_frame())
+            code = upstream_error_code(exc)
+            if not self._ready.is_set():
+                self._failure = UpstreamError(UPSTREAM_MESSAGE, code)
+            elif not self._cancel.is_set():
+                self._offer_upstream_error(code)
         finally:
             observed = dict(usage)
             if total_tokens and not observed:
@@ -396,6 +467,15 @@ class StreamHandle:
                         stream=True,
                     )
                 self._trace.submit()
+            if self._failure is None:
+                self._emit_log(settled_usage or self._usage)
+            self._ready.set()
+
+    def _offer_upstream_error(self, code: str) -> None:
+        import json
+
+        self._offer(format_data_event(json.dumps(upstream_envelope(code))))
+        self._offer(_DONE_FRAME)
 
     def _provider_from_attempts(self) -> str | None:
         if self._trace is None:
@@ -438,6 +518,7 @@ def start_streaming_chat(
     *,
     _trace: TraceContext | None = None,
     max_attempts_header: str | None = None,
+    started: float | None = None,
 ) -> dict[str, Any]:
     """Validate a streaming request and start the pump thread.
 
@@ -446,6 +527,8 @@ def start_streaming_chat(
     ``__init__``), so the Mojo handler can return a non-SSE error
     response before any streaming headers are emitted.
     """
+    if started is None:
+        started = time.perf_counter()
     trace = _trace
     route: Any = None
     primary_module = ""
@@ -518,7 +601,7 @@ def start_streaming_chat(
             auth.key_id,
             auth.tpm_limit,
             body,
-            max_output_tokens=getattr(route, "max_output_tokens", None) if route else None,
+            route=route,
         )
 
         targets = resolved.targets
@@ -567,10 +650,12 @@ def start_streaming_chat(
             lease=lease,
             workspace_id=auth.workspace_id,
             reservation_id=reservation_id,
+            started=started,
         )
         handle.start()
         lease = None
         reservation_id = None
+        handle.wait_until_started(first_frame_deadline_s() + _PUMP_GRACE_S)
         response_headers = dict(evaluation.headers)
         response_headers.update(negotiation.headers())
         response_headers.update(trust_headers_for_model(model_name))

@@ -59,6 +59,16 @@ return 1
 """.strip()
 
 
+def projected_sliding_window(
+    prev_count: int,
+    curr_count: int,
+    elapsed_fraction: float,
+    incoming: int = 0,
+) -> float:
+    """Weighted window: the previous minute decays as the current one elapses."""
+    return prev_count * (1.0 - elapsed_fraction) + curr_count + incoming
+
+
 class RateLimiter(Protocol):
     """Per-key admission check seam."""
 
@@ -141,7 +151,7 @@ class RedisRateLimiter:
         try:
             return await _weighted_allow(
                 client,
-                prefix="opengateway:tpm",
+                prefix="opengateway:ratelimit:tpm",
                 key_id=key_id,
                 limit=tpm_limit,
                 amount=int(tokens),
@@ -169,17 +179,40 @@ async def _weighted_allow(
     elapsed_fraction = (current_time % 60) / 60.0
     curr_bucket = f"{prefix}:{key_id}:{window}"
     prev_bucket = f"{prefix}:{key_id}:{window - 1}"
-    result = await client.eval(
-        _WEIGHTED_ADMIT_LUA,
-        2,
-        curr_bucket,
-        prev_bucket,
-        str(int(limit)),
-        str(int(amount)),
-        f"{elapsed_fraction:.12f}",
-        "120",
-    )
-    return bool(int(result) == 1)
+    evaluator = getattr(client, "eval", None)
+    if callable(evaluator):
+        result = await evaluator(
+            _WEIGHTED_ADMIT_LUA,
+            2,
+            curr_bucket,
+            prev_bucket,
+            str(int(limit)),
+            str(int(amount)),
+            f"{elapsed_fraction:.12f}",
+            "120",
+        )
+        return bool(int(result) == 1)
+    # Compatibility path for lightweight test doubles that only implement the
+    # plain Redis commands. Production clients always use the atomic script.
+    prev_raw = await client.get(prev_bucket)
+    prev_count = int(prev_raw) if prev_raw else 0
+    if prefix.endswith(":tpm"):
+        curr_raw = await client.get(curr_bucket)
+        curr_count = int(curr_raw) if curr_raw else 0
+        projected = projected_sliding_window(
+            prev_count, curr_count, elapsed_fraction, max(int(amount), 0)
+        )
+        if projected > limit or amount <= 0:
+            return bool(projected <= limit)
+        await client.incrby(curr_bucket, int(amount))
+        if curr_raw is None:
+            await client.expire(curr_bucket, 120)
+        return True
+    curr_count = await client.incr(curr_bucket)
+    if curr_count == 1:
+        await client.expire(curr_bucket, 120)
+    estimated = projected_sliding_window(prev_count, curr_count, elapsed_fraction)
+    return bool(estimated <= limit)
 
 
 def get_limiter() -> RateLimiter | None:

@@ -17,6 +17,7 @@ between the streaming and non-streaming paths:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -33,8 +34,8 @@ from opengateway.catalogue import (
     prefix_to_module,
     provider_id_for,
 )
-from opengateway.config import RouteRule, get_settings
-from opengateway.errors import ProviderNotConfiguredError
+from opengateway.config import RouteRule, get_settings, output_token_limit
+from opengateway.errors import ProviderNotConfiguredError, UpstreamError, upstream_error_code
 from opengateway.failover import (
     CONTINUATION_MAX_RETRIES,
     attempt_failure_class,
@@ -51,6 +52,7 @@ from opengateway.health import (
 )
 from opengateway.hotpath import hotpath_generation
 from opengateway.providers.base import BaseProvider
+from opengateway.providers.registry import HOSTED_BASE_URLS, hosted_name
 from opengateway.retry import (
     RetryController,
     RetryPlan,
@@ -260,6 +262,25 @@ def _prefix_to_module(model: str) -> str:
     return prefix_to_module(model)
 
 
+def requires_api_key(provider_module: str) -> bool:
+    return (
+        provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY
+        or hosted_name(provider_module) is not None
+    )
+
+
+def _hosted_entry(provider_module: str) -> tuple[str | None, str | None]:
+    name = hosted_name(provider_module)
+    if name is None:
+        return None, None
+    entry = get_settings().hosted_providers.get(name)
+    if entry is None:
+        return None, HOSTED_BASE_URLS.get(name)
+    api_key = entry.api_key.get_secret_value().strip() or None
+    base_url = str(entry.base_url).rstrip("/") if entry.base_url else HOSTED_BASE_URLS.get(name)
+    return api_key, base_url
+
+
 def resolve_provider_api_key(
     provider_module: str, *, workspace_id: str | None = None
 ) -> str | None:
@@ -267,7 +288,8 @@ def resolve_provider_api_key(
 
     Uses the credential store precedence (workload identity > key pool >
     stored credential > environment), without consuming a rotate-pool
-    cursor or advancing health state.
+    cursor or advancing health state. Hosted providers fall back to
+    ``HOSTED_PROVIDERS`` entries.
     """
     from opengateway.credentials.service import get_credential_service
 
@@ -277,15 +299,21 @@ def resolve_provider_api_key(
         workspace_id=workspace_id,
         advance=False,
     )
-    if dispatch is None:
-        from opengateway.catalogue import configured_api_key_for_module
+    if dispatch is not None:
+        return dispatch.api_key
+    if hosted_name(provider_module) is not None:
+        api_key, _base_url = _hosted_entry(provider_module)
+        return api_key
+    from opengateway.catalogue import configured_api_key_for_module
 
-        return configured_api_key_for_module(provider_module)
-    return dispatch.api_key
+    return configured_api_key_for_module(provider_module)
 
 
 def resolve_provider_base_url(provider_module: str) -> str | None:
     """Return the configured base URL override for ``provider_module``."""
+    if hosted_name(provider_module) is not None:
+        _api_key, base_url = _hosted_entry(provider_module)
+        return base_url
     from opengateway.credentials.service import get_credential_service
 
     service = get_credential_service()
@@ -295,6 +323,8 @@ def resolve_provider_base_url(provider_module: str) -> str | None:
 
 def _provider_requires_credential(provider_module: str) -> bool:
     if provider_module in _PROVIDER_MODULE_TO_SETTINGS_API_KEY:
+        return True
+    if hosted_name(provider_module) is not None:
         return True
     try:
         from opengateway.catalogue import provider_requires_key
@@ -325,6 +355,8 @@ def preflight_provider_credential(
     )
     if result is not None:
         return result
+    if hosted_name(provider_module) is not None:
+        return resolve_provider_api_key(provider_module, workspace_id=workspace_id)
     try:
         from opengateway.catalogue import (
             configured_api_key_for_module,
@@ -351,32 +383,64 @@ def is_credential_failure(exc: BaseException) -> bool:
     return is_retryable_error(exc)
 
 
+def _prompt_tokens(body: dict[str, Any]) -> int:
+    """Upper bound on prompt tokens from the JSON length of ``messages``."""
+    try:
+        prompt_chars = len(json.dumps(body.get("messages", []), default=str))
+    except (TypeError, ValueError):
+        prompt_chars = 0
+    return max(1, prompt_chars // _CHARS_PER_TOKEN)
+
+
+def _completion_ceiling(rule: RouteRule | None, body: dict[str, Any]) -> int:
+    """Worst-case completion tokens for a cap.
+
+    Both ``max_tokens`` and ``max_completion_tokens`` count. When a client
+    sends both, the larger is reserved, since providers differ on which one
+    wins. With neither, the limit is :func:`output_token_limit`.
+    """
+    requested = [
+        limit
+        for key in ("max_tokens", "max_completion_tokens")
+        if (limit := _as_int(body.get(key))) is not None
+    ]
+    if requested:
+        return max(requested)
+    return int(str(output_token_limit(rule)))
+
+
+def _as_int(value: Any) -> int | None:
+    """A client limit as an int. Anything else is left for the provider to reject."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def estimate_request_tokens(rule: RouteRule | None, body: dict[str, Any]) -> int:
+    """Upper-bound token reservation for a per-key TPM check.
+
+    Prompt tokens use the same characters-per-token estimate as the
+    cost cap. Completion tokens use :func:`_completion_ceiling`. The
+    reservation is spent when the request is admitted. Actual usage is
+    not added on top.
+    """
+    return _prompt_tokens(body) + _completion_ceiling(rule, body)
+
+
 def estimate_request_cost_usd(rule: RouteRule, body: dict[str, Any]) -> float:
     """Upper-bound estimate of the upstream dollar cost for ``body``.
 
     Inputs are estimated by JSON-serialising the messages and dividing
     by ``_CHARS_PER_TOKEN``; outputs are bounded by either the
-    request's ``max_tokens`` (when present) or the rule's
-    ``max_output_tokens`` (when set). Worst-case is the right bias for
-    a cost cap.
+    request's ``max_tokens`` / ``max_completion_tokens`` (when present)
+    or the rule's ``max_output_tokens`` (when set). Worst-case is the
+    right bias for a cost cap.
     """
-    try:
-        prompt_chars = len(json.dumps(body.get("messages", []), default=str))
-    except (TypeError, ValueError):
-        prompt_chars = 0
-    prompt_tokens = max(1, prompt_chars // _CHARS_PER_TOKEN)
-
-    max_completion = body.get("max_tokens")
-    if max_completion is None:
-        max_completion = rule.max_output_tokens
-    if max_completion is None:
-        # Last-resort ceiling so a misconfigured rule can't make the
-        # estimate silently zero. 4k is a common default for cheap
-        # models and won't over-estimate by orders of magnitude.
-        max_completion = 4096
-
+    prompt_tokens = _prompt_tokens(body)
+    max_completion = _completion_ceiling(rule, body)
     prompt_cost = (prompt_tokens / 1000.0) * rule.input_price_per_1k
-    output_cost = (int(max_completion) / 1000.0) * rule.output_price_per_1k
+    output_cost = (max_completion / 1000.0) * rule.output_price_per_1k
     return prompt_cost + output_cost
 
 
@@ -426,6 +490,15 @@ def _resolve_dispatch(
         affinity_key=affinity_key,
     )
     if dispatch is None:
+        if hosted_name(provider_module) is not None:
+            hosted_key, hosted_url = _hosted_entry(provider_module)
+            if not hosted_key:
+                raise ProviderNotConfiguredError(provider_module)
+            return ResolvedDispatch(
+                api_key=hosted_key,
+                base_url=hosted_url,
+                source="environment",
+            )
         try:
             from opengateway.catalogue import (
                 configured_api_key_for_module,
@@ -458,6 +531,12 @@ def _resolve_dispatch(
             base_url=resolve_provider_base_url(provider_module),
             source="unset",
         )
+    if hosted_name(provider_module) is not None and dispatch.base_url is None:
+        _api_key, hosted_url = _hosted_entry(provider_module)
+        if hosted_url:
+            from dataclasses import replace
+
+            dispatch = replace(dispatch, base_url=hosted_url)
     return dispatch
 
 
@@ -477,6 +556,26 @@ def _provider_call_kwargs(
     """
     dispatch = _resolve_dispatch(provider_module, workspace_id)
     return dispatch.api_key, dispatch.base_url
+
+
+def _build_provider_instance(
+    provider_cls: Any,
+    *,
+    api_key: str,
+    base_url: str | None,
+) -> Any:
+    """Instantiate a provider with DEFAULT_TIMEOUT, tolerating legacy constructors."""
+    try:
+        return provider_cls(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=get_settings().default_timeout,
+        )
+    except TypeError as exc:
+        message = str(exc)
+        if "timeout" in message and "unexpected keyword" in message:
+            return provider_cls(api_key=api_key, base_url=base_url)
+        raise
 
 
 async def _close_provider(provider: Any) -> None:
@@ -521,7 +620,11 @@ async def _provider_chat(
                 raise _RetryableError(last_exc) from last_exc
             raise
         provider_cls = _load_provider_class(provider_module)
-        provider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+        provider = _build_provider_instance(
+            provider_cls,
+            api_key=dispatch.api_key,
+            base_url=dispatch.base_url,
+        )
         try:
             request = _to_chat_request(body)
             response = await provider.chat(request)
@@ -550,9 +653,12 @@ async def _provider_chat(
                 # the bridge should return 502 upstream_error, not 500
                 # internal_error, since this is the provider failing, not
                 # us.
-                raise RuntimeError(
-                    f"upstream provider {provider_module} returned {exc.response.status_code}"
+                raise UpstreamError(
+                    f"upstream provider {provider_module} returned {exc.response.status_code}",
+                    upstream_error_code(exc),
                 ) from exc
+            if isinstance(exc, json.JSONDecodeError):
+                raise _provider_failure(provider_module, exc) from exc
             raise
         else:
             if dispatch.pool_provider and dispatch.pool_entry_id:
@@ -904,9 +1010,12 @@ async def chat_with_fallback(
     raise failure from (primary_error or last_error)
 
 
-def _provider_failure(provider_module: str, exc: BaseException) -> RuntimeError:
-    """Build the ``RuntimeError`` the bridge maps to 502. Caller does the raise."""
-    return RuntimeError(f"upstream provider {provider_module} failed: {exc!r}")
+def _provider_failure(provider_module: str, exc: BaseException) -> UpstreamError:
+    """Build the error both servers map to 502. Caller does the raise."""
+    return UpstreamError(
+        f"upstream provider {provider_module} failed: {exc!r}",
+        upstream_error_code(exc),
+    )
 
 
 # ── Streaming variant (pre-first-frame fallback only) ─────────────────────
@@ -923,6 +1032,30 @@ class StreamFallbackError(Exception):
         super().__init__(str(original))
         self.original = original
         self.on_fallback = on_fallback
+
+
+def first_frame_deadline_s() -> float:
+    """Longest wait for a stream's first frame: one provider timeout for the
+    primary, one for the fallback, and some slack.
+    """
+    return 2 * get_settings().default_timeout + 5.0
+
+
+class _EmptyStreamError(UpstreamError):
+    """The provider closed a stream before sending any data."""
+
+    def __init__(self) -> None:
+        super().__init__("upstream stream ended with no data", "upstream_invalid_response")
+
+
+async def _first_chunk(iterator: AsyncGenerator[str, None]) -> str:
+    """Pull the first frame. A stream that ends without one is a failure,
+    not an empty success.
+    """
+    first = await _anext_or_none(iterator)
+    if first is None:
+        raise _EmptyStreamError
+    return first
 
 
 async def chat_stream_with_fallback(
@@ -974,6 +1107,7 @@ async def chat_stream_with_fallback(
     attempts_used = 0
     target_index = 0
     same_provider_retries = 0
+    deadline = asyncio.get_running_loop().time() + first_frame_deadline_s()
 
     while target_index < len(targets) and attempts_used < cap:
         target = targets[target_index]
@@ -1044,9 +1178,9 @@ async def chat_stream_with_fallback(
         try:
             request = _to_chat_request(_body_for_target(body, target), stream=True)
             provider_iter = provider.chat_stream(request)
-            first = await _anext_or_none(provider_iter)
-            if first is not None:
-                started = True
+            async with asyncio.timeout_at(deadline):
+                first = await _first_chunk(provider_iter)
+            started = True
             tracker.record_success(health_key)
             if dispatch.pool_provider and dispatch.pool_entry_id:
                 service.report_pool_success(
@@ -1055,19 +1189,6 @@ async def chat_stream_with_fallback(
                     affinity_key=affinity_key,
                     workspace_id=workspace_id,
                 )
-            if first is None:
-                attempts_used += 1
-                _note_attempt(
-                    attempts,
-                    provider=target.module,
-                    model=model,
-                    outcome="success",
-                    started=started_at,
-                    attempt_number=attempts_used,
-                    extra={"health_state": health_reason},
-                )
-                attempt_noted = True
-                return
             yield _rewrite_stream_chunk_model(first, requested)
             if cancel.is_set():
                 if not attempt_noted:
@@ -1142,7 +1263,11 @@ async def chat_stream_with_fallback(
                     extra={"health_state": health_reason},
                 )
                 attempt_noted = True
-            if started or not is_fallback_error(exc):
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and (
+                asyncio.get_running_loop().time() >= deadline
+            ):
+                raise StreamFallbackError(exc, on_fallback=on_fallback) from exc
+            if started or not (is_fallback_error(exc) or isinstance(exc, _EmptyStreamError)):
                 raise StreamFallbackError(exc, on_fallback=on_fallback) from (
                     exc
                     if target_index == 0 and same_provider_retries == 0
@@ -1215,7 +1340,11 @@ def _instantiate_provider_with_dispatch(
 
     dispatch = _resolve_dispatch(provider_module, workspace_id, affinity_key)
     provider_cls = _load_provider_class(provider_module)
-    instance: BaseProvider = provider_cls(api_key=dispatch.api_key, base_url=dispatch.base_url)
+    instance: BaseProvider = _build_provider_instance(
+        provider_cls,
+        api_key=dispatch.api_key,
+        base_url=dispatch.base_url,
+    )
     return instance, dispatch
 
 
