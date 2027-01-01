@@ -14,7 +14,7 @@ Design notes:
   run in one atomic Lua script so concurrent replicas cannot both pass at
   the boundary and rejected requests never increment a bucket (a rejected
   retry cannot extend its own lockout).
-- One connection per check, same one-shot-``asyncio.run`` rationale as
+- One connection per check, same one-connection-per-call rationale as
   the virtual key store (see ``db.py``'s module docstring).
 - Failure policy is configurable via ``RATE_LIMIT_FAILURE_MODE``:
   ``fail-open`` (default, log and admit) or ``fail-closed`` (log and
@@ -27,10 +27,11 @@ tests monkeypatch it with an in-memory fake.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from typing import Any, Protocol
+
+from opengateway.async_utils import run_sync
 
 logger = logging.getLogger("opengateway.mojo_bridge.ratelimit")
 
@@ -117,7 +118,7 @@ class RedisRateLimiter:
 
     def allow(self, key_id: str, rpm_limit: int) -> bool:
         try:
-            return asyncio.run(self._allow(key_id, rpm_limit))
+            return run_sync(self._allow(key_id, rpm_limit))
         except Exception:
             return self._on_failure("rate-limit")
 
@@ -125,7 +126,7 @@ class RedisRateLimiter:
         if tokens <= 0:
             return True
         try:
-            return asyncio.run(self._allow_tokens(key_id, tpm_limit, tokens))
+            return run_sync(self._allow_tokens(key_id, tpm_limit, tokens))
         except Exception:
             return self._on_failure("tpm")
 

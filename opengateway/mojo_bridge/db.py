@@ -17,10 +17,11 @@ tests monkeypatch it with an in-memory fake.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Protocol
+
+from opengateway.async_utils import run_sync
 
 logger = logging.getLogger("opengateway.mojo_bridge.db")
 
@@ -123,7 +124,7 @@ class PostgresVirtualKeyStore:
         self._database_url = database_url
 
     def lookup(self, key_hash: str) -> VirtualKeyRecord | None:
-        return asyncio.run(self._lookup(key_hash))
+        return run_sync(self._lookup(key_hash))
 
     async def _lookup(self, key_hash: str) -> VirtualKeyRecord | None:
         import asyncpg
@@ -157,7 +158,7 @@ class PostgresVirtualKeyStore:
     def update_key_hash(self, key_id: str, old_hash: str, new_hash: str) -> None:
         """Upgrade a legacy hash row after successful authentication (best-effort)."""
         try:
-            asyncio.run(self._update_key_hash(key_id, old_hash, new_hash))
+            run_sync(self._update_key_hash(key_id, old_hash, new_hash))
         except Exception:
             logger.warning("failed to upgrade key hash for %s", key_id, exc_info=True)
 
@@ -194,7 +195,7 @@ class PostgresVirtualKeyStore:
         if total_tokens <= 0:
             return
         try:
-            asyncio.run(self._record_usage(key_id, total_tokens))
+            run_sync(self._record_usage(key_id, total_tokens))
         except Exception:
             logger.warning("failed to record usage for %s", key_id, exc_info=True)
 
