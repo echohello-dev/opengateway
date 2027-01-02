@@ -13,7 +13,7 @@ Build the image locally first (or set `image.repository`/`image.tag` to a
 registry image you can pull):
 
 ```bash
-docker build -t opengateway:mojo .
+docker build --platform linux/amd64 --provenance=false -t opengateway:mojo .
 kind create cluster --name opengateway
 kind load docker-image opengateway:mojo --name opengateway
 
@@ -24,9 +24,21 @@ kubectl -n opengateway rollout status deploy/og-opengateway
 helm test og -n opengateway
 ```
 
+On an arm64 host (Apple Silicon), `kind load` reports success but imports
+nothing for the amd64 image. Import it into the node instead:
+
+```bash
+docker save --platform linux/amd64 opengateway:mojo |
+  docker exec -i opengateway-control-plane \
+    ctr -n k8s.io images import --platform linux/amd64 -
+```
+
+`scripts/kind-smoke.sh` runs install, upgrade, backup and restore on a
+throwaway cluster.
+
 `values-kind.yaml` is for local smoke tests only: it creates dev secrets,
-allows HTTP for `http://localhost:8080`, disables persistence/PDB/topology
-spread and runs migrations as a hook. Do not use it in production.
+allows HTTP for `http://localhost:8080`, disables Postgres persistence, PDB
+and topology spread, and has the chart run migrations. Do not use it in production.
 
 ## Production install
 
@@ -53,8 +65,8 @@ helm install og ./helm/opengateway -n opengateway \
 #    See docs/operations/migrations.md.
 ```
 
-For a single-replica install `--set migrations.mode=hook` runs migrations
-as a pre-install/pre-upgrade Helm hook Job. Every gateway pod still runs
+For a single-replica install `--set migrations.mode=hook` has the chart
+run a migration Job on each install and upgrade. Every gateway pod still runs
 the read-only `python -m opengateway.migrate check` initContainer before
 starting.
 
@@ -70,7 +82,7 @@ starting.
 | `credentialKek.mode` | `file` | `file` (RWX/PVC mount at `credentialKek.mountPath`) or `kms` (`keyId` + `region` required). |
 | `postgres.enabled` | `true` | Bundled Postgres StatefulSet; set `false` and use `postgres.external.*` for managed DB. |
 | `redis.enabled` | `true` | Bundled Redis; set `false` and use `redis.external.*` for managed Redis. |
-| `migrations.mode` | `manual` | `manual` (operator Job + pod `check`) or `hook` (pre-install/pre-upgrade Job). |
+| `migrations.mode` | `manual` | `manual` (operator Job + pod `check`) or `hook` (chart Job per revision + pod `check`). |
 | `networkPolicy.enabled` | `true` | Gateway egress allow-list + isolation of bundled Postgres/Redis. |
 | `ingress.enabled` | `false` | Sets streaming-safe nginx annotations; host defaults to `gateway.publicUrl` host. |
 | `hpa.enabled` | `false` | Optional CPU/memory HPA. |

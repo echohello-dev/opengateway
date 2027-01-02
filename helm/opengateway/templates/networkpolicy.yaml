@@ -82,6 +82,10 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "opengateway.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 14 }}
+        # Migration Jobs (chart-managed or the documented manual Job).
+        - podSelector:
+            matchLabels:
+              {{- include "opengateway.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 14 }}
       ports:
         - protocol: TCP
           port: 5432

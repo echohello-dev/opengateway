@@ -174,7 +174,7 @@ jobs:
             --set redis.enabled=false >/dev/null
 
       - name: Validate backup/restore scripts
-        run: bash -n scripts/backup.sh scripts/restore.sh scripts/verify-restore.sh
+        run: bash -n scripts/backup.sh scripts/restore.sh scripts/verify-restore.sh scripts/kind-smoke.sh
 
   sdks:
     name: Client SDKs

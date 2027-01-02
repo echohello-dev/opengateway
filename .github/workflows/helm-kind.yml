@@ -1,0 +1,39 @@
+name: Helm on kind
+
+on:
+  pull_request:
+    paths: &paths
+      - ".github/workflows/helm-kind.yml"
+      - "Dockerfile"
+      - "helm/**"
+      - "opengateway/**"
+      - "pixi.toml"
+      - "scripts/backup.sh"
+      - "scripts/kind-smoke.sh"
+      - "scripts/restore.sh"
+      - "scripts/verify-restore.sh"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helm-kind-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Install, upgrade, backup and restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Build image
+        run: docker build --provenance=false -t opengateway:mojo .
+
+      # kind, kubectl and helm ship with the ubuntu-latest runner image.
+      - name: Rehearse on kind
+        run: scripts/kind-smoke.sh
