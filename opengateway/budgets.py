@@ -551,7 +551,7 @@ _SCHEMA_STATEMENTS = [
         scope TEXT NOT NULL,
         target TEXT NOT NULL,
         "window" TEXT NOT NULL,
-        limit_usd REAL NOT NULL,
+        limit_usd DOUBLE PRECISION NOT NULL,
         on_limit TEXT NOT NULL DEFAULT 'refuse',
         unknown_price TEXT NOT NULL DEFAULT 'deny',
         thresholds TEXT,
@@ -577,7 +577,7 @@ _SCHEMA_STATEMENTS = [
         prompt_tokens INTEGER NOT NULL DEFAULT 0,
         completion_tokens INTEGER NOT NULL DEFAULT 0,
         total_tokens INTEGER NOT NULL DEFAULT 0,
-        cost_usd REAL NOT NULL DEFAULT 0,
+        cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
         priced INTEGER NOT NULL DEFAULT 1,
         request_id TEXT,
         metadata TEXT
@@ -591,7 +591,7 @@ _SCHEMA_STATEMENTS = [
         id TEXT PRIMARY KEY,
         group_id TEXT NOT NULL,
         budget_id TEXT NOT NULL,
-        cost_usd REAL NOT NULL DEFAULT 0,
+        cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
         accepted_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
     )
@@ -610,9 +610,9 @@ _SCHEMA_STATEMENTS = [
         window_end TEXT,
         resets_at TEXT,
         thresholds TEXT,
-        threshold_percent REAL NOT NULL,
-        limit_usd REAL NOT NULL,
-        spent_usd REAL NOT NULL,
+        threshold_percent DOUBLE PRECISION NOT NULL,
+        limit_usd DOUBLE PRECISION NOT NULL,
+        spent_usd DOUBLE PRECISION NOT NULL,
         message TEXT,
         key_id TEXT,
         person_id TEXT,
@@ -681,6 +681,27 @@ _SCHEMA_STATEMENTS = [
     )
     """,
 ]
+
+
+# Postgres REAL is float4, which rounds money to about seven digits. Widen the
+# columns created by earlier releases. The text cast keeps the value as written
+# (100.1 rather than 100.0999984741211). SQLite REAL is already float8.
+_PG_WIDEN_REAL_COLUMNS = """
+DO $$
+DECLARE col record;
+BEGIN
+    FOR col IN
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name LIKE 'governance\\_%' AND data_type = 'real'
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I ALTER COLUMN %I TYPE DOUBLE PRECISION USING %I::text::double precision',
+            col.table_name, col.column_name, col.column_name
+        );
+    END LOOP;
+END $$
+"""
 
 
 _ENCRYPTED_SECRETS_KEY = "__og_encrypted_secrets__"
@@ -1688,6 +1709,7 @@ class PostgresGovernanceStore(_SQLGovernanceStore):
                 try:
                     for statement in _SCHEMA_STATEMENTS:
                         await conn.execute(statement)
+                    await conn.execute(_PG_WIDEN_REAL_COLUMNS)
                 finally:
                     await conn.close()
 
