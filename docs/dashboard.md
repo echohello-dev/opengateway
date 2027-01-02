@@ -150,7 +150,15 @@ Primary flows use native form controls with labels, semantic landmarks
 modal dialogs for review/secrets (Escape closes; focus moves into the dialog),
 `aria-live` status/toast regions, text badges alongside colour, and wrapping
 responsive layout for narrow screens. No custom drag/drop or hover-only
-actions are required.
+actions are required. Re-rendering a page after an action keeps keyboard focus
+on the control that started it, and opening an edit panel moves focus into it.
+
+`npm run test:dashboard` checks this in headless Chromium. It completes
+bootstrap, provider credential, workspace, API key, first request, trace and
+spend with the keyboard alone, and runs an axe scan over every page. It needs
+`uv`, starts its own gateway and mock upstream on ports 4175 and 9175 with
+temporary SQLite state, and contacts no provider. Screen reader output and
+browsers other than Chromium are not covered.
 
 ## Privacy notes
 
