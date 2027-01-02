@@ -46,6 +46,51 @@ jobs:
       - name: Test
         run: uv run pytest -v --tb=short
 
+  integration:
+    name: Integration (Postgres, Redis)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: opengateway
+          POSTGRES_PASSWORD: opengateway
+          POSTGRES_DB: opengateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U opengateway"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://opengateway:opengateway@127.0.0.1:5432/opengateway
+      TEST_REDIS_URL: redis://127.0.0.1:6379/0
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev --python 3.12
+
+      - name: Integration tests
+        run: uv run --python 3.12 pytest -v --tb=short tests/test_integration_postgres_redis.py
+
   workspace:
     name: Workspace
     runs-on: ubuntu-latest
@@ -210,12 +255,12 @@ jobs:
           cargo test
 
   # Convergence job — the single required status check on the main
-  # branch. Waits for the full Python matrix, workspace, Mojo build/tests,
+  # branch. Waits for the full Python matrix, integration, workspace, Mojo build/tests,
   # Helm and SDK jobs; any failure blocks the check.
   ci:
     name: CI
     runs-on: ubuntu-latest
-    needs: [python, workspace, mojo, helm, sdks]
+    needs: [python, integration, workspace, mojo, helm, sdks]
     if: always()
     steps:
       - name: Python matrix result
@@ -224,6 +269,15 @@ jobs:
           echo "Python matrix result: $result"
           if [ "$result" != "success" ]; then
             echo "::error::Python matrix did not succeed (result=$result)."
+            exit 1
+          fi
+
+      - name: Integration result
+        run: |
+          result="${{ needs.integration.result }}"
+          echo "Integration job result: $result"
+          if [ "$result" != "success" ]; then
+            echo "::error::Postgres and Redis integration tests did not succeed (result=$result)."
             exit 1
           fi
 
