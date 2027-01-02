@@ -13,6 +13,8 @@ const state = {
   quickstartKey: null,
   pendingReview: null,
   hashBound: false,
+  renderedRoute: '',
+  returnFocus: '',
 };
 
 class ApiError extends Error {
@@ -89,7 +91,8 @@ function table(headers, rows, emptyMessage = 'Nothing to show yet.') {
   if (!rows.length) return `<p class="muted">${esc(emptyMessage)}</p>`;
   const head = headers.map((label) => `<th scope="col">${esc(label)}</th>`).join('');
   const body = rows
-    .map((cells) => `<tr>${cells.map((cell) => `<td>${cell}</td>`).join('')}</tr>`)
+    // A row is either a list of cell HTML or a ready-made <tr> with its own attributes.
+    .map((row) => (Array.isArray(row) ? `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>` : row))
     .join('');
   return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
@@ -186,11 +189,30 @@ function wsQuery(extra = {}) {
   return text ? `?${text}` : '';
 }
 
+// A selector that finds the same control again after the view is re-rendered.
+function focusKey(element) {
+  if (!element || element === document.body) return '';
+  if (element.id) return `#${CSS.escape(element.id)}`;
+  const data = Array.from(element.attributes).filter((attr) => attr.name.startsWith('data-'));
+  if (data.length) return data.map((attr) => `[${attr.name}="${CSS.escape(attr.value)}"]`).join('');
+  if (element.type === 'submit' && element.form && element.form.id) {
+    return `#${CSS.escape(element.form.id)} button[type="submit"]`;
+  }
+  return '';
+}
+
+function restoreFocus(key) {
+  const target = (key && $(key)) || $('#main-content');
+  if (target) target.focus({ preventScroll: true });
+}
+
 function onSubmit(form, handler) {
   if (!form) return;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const buttons = $$('button[type="submit"]', form);
+    const focused = document.activeElement;
+    state.returnFocus = focusKey(event.submitter || focused);
     buttons.forEach((button) => { button.disabled = true; });
     try {
       await handler(event, form);
@@ -200,6 +222,11 @@ function onSubmit(form, handler) {
       buttons.forEach((button) => {
         if (document.body.contains(button)) button.disabled = false;
       });
+      // Disabling the focused button drops focus to <body>; put it back.
+      if (document.activeElement === document.body) {
+        if (document.body.contains(focused)) focused.focus({ preventScroll: true });
+        else restoreFocus(state.returnFocus);
+      }
     }
   });
 }
@@ -208,6 +235,7 @@ function onClick(element, handler) {
   if (!element) return;
   element.addEventListener('click', async (event) => {
     event.preventDefault();
+    state.returnFocus = focusKey(element);
     try {
       await handler(event, element);
     } catch (err) {
@@ -311,6 +339,7 @@ async function mutate(method, path, body = {}, successMessage = '') {
 }
 
 function showSecret(title, secret, note) {
+  $('#secret-status').textContent = '';
   $('#secret-title').textContent = title;
   $('#secret-note').textContent = note || '';
   const input = $('#secret-value');
@@ -357,7 +386,7 @@ function showLogin() {
   state.workspaces = [];
   const app = $('#app');
   app.innerHTML = `
-    <div class="login-wrap">
+    <main class="login-wrap" id="main-content" tabindex="-1">
       <div class="page-heading">
         <h1>OpenGateway Dashboard</h1>
         <p>Sign in with a dashboard session, bootstrap the first owner account with the master key,
@@ -413,7 +442,7 @@ function showLogin() {
           </form>
         </section>
       </div>
-    </div>
+    </main>
   `;
 
   onSubmit($('#bootstrap-form'), async () => {
@@ -565,10 +594,23 @@ function updateActiveNav() {
   });
 }
 
-async function renderRoute() {
+// Pages load their data as they render, so run one render at a time; otherwise a
+// slow page finishing late overwrites the one the user has since opened.
+let renderQueue = Promise.resolve();
+
+function renderRoute() {
+  renderQueue = renderQueue.then(renderCurrentRoute, renderCurrentRoute);
+  return renderQueue;
+}
+
+async function renderCurrentRoute() {
   if (!state.me) return;
   updateActiveNav();
   const view = $('#view');
+  // Re-rendering the same page keeps the keyboard user's place; a new page starts at the top.
+  const samePage = state.renderedRoute === state.route;
+  const keepFocus = samePage ? focusKey(document.activeElement) || state.returnFocus : '';
+  state.renderedRoute = state.route;
   if (!canSeeRoute(state.route)) {
     view.innerHTML = `
       <div class="page-heading"><h1>Not available</h1>
@@ -598,8 +640,7 @@ async function renderRoute() {
       <div class="note danger">${esc(err.message || 'Request failed')}</div>
     `;
   }
-  const main = $('#main-content');
-  if (main) main.focus({ preventScroll: true });
+  if (!$('dialog[open]')) restoreFocus(keepFocus);
 }
 
 async function loadMe() {
@@ -622,7 +663,7 @@ async function enterApp() {
   renderShell();
   parseHash();
   if (!canSeeRoute(state.route)) state.route = 'quickstart';
-  await renderRoute();
+  // Bind before the first render, or navigation during that load is ignored.
   if (!state.hashBound) {
     state.hashBound = true;
     window.addEventListener('hashchange', async () => {
@@ -630,6 +671,7 @@ async function enterApp() {
       await renderRoute();
     });
   }
+  await renderRoute();
 }
 
 // ── Shared render helpers ────────────────────────────────────────────────────
@@ -818,7 +860,7 @@ async function renderQuickstart(view) {
         ${canWs ? `
           <form id="qs-ws-form" class="form-grid">
             <div class="field"><label for="qs-ws-slug">Workspace slug</label>
-              <input id="qs-ws-slug" name="slug" type="text" required pattern="[a-z0-9][a-z0-9-]*" /></div>
+              <input id="qs-ws-slug" name="slug" type="text" required pattern="[a-z0-9][a-z0-9\\-]*" /></div>
             <div class="field"><label for="qs-ws-name">Workspace name</label>
               <input id="qs-ws-name" name="name" type="text" required /></div>
             <div class="field"><button type="submit" class="btn btn-primary">Create workspace</button></div>
@@ -867,13 +909,13 @@ async function renderQuickstart(view) {
           <input id="qs-model" type="text" value="${esc(defaultModel)}" list="qs-model-list" />
           <datalist id="qs-model-list">${availableModels.map((row) => `<option value="${esc(row.id)}"></option>`).join('')}</datalist>
         </div>
-        <div class="field">
-          <button type="button" id="qs-send" class="btn btn-primary" ${sendDisabled}>Send test request</button>
-        </div>
       </div>
       <div class="field mt-sm">
         <label for="qs-prompt">Prompt</label>
         <textarea id="qs-prompt" rows="2">Say hello from OpenGateway</textarea>
+      </div>
+      <div class="btn-row mt-sm">
+        <button type="button" id="qs-send" class="btn btn-primary" ${sendDisabled}>Send test request</button>
       </div>
       <h3>Copy the curl request</h3>
       <pre id="qs-curl">curl -X POST ${esc(window.location.origin)}/v1/chat/completions \\
@@ -1488,6 +1530,8 @@ async function renderKeys(view) {
           </div>
           <p class="muted">Reducing models, limits, budgets or expiry requires review-before-apply.</p>
         </form>`;
+      // Panels open below the table, so take focus there instead of leaving it on the row.
+      $('#edit-key-name').focus();
       onSubmit($('#key-edit-form'), async () => {
         const values = formValues($('#key-edit-form'));
         const body = {
@@ -1613,7 +1657,7 @@ async function renderWorkspaces(view) {
         <h2 id="ws-create-title">Create workspace</h2>
         <form id="ws-create-form" class="form-grid">
           <div class="field"><label for="ws-slug">Slug (immutable)</label>
-            <input id="ws-slug" name="slug" type="text" required pattern="[a-z0-9][a-z0-9-]*" /></div>
+            <input id="ws-slug" name="slug" type="text" required pattern="[a-z0-9][a-z0-9\\-]*" /></div>
           <div class="field"><label for="ws-name">Name</label>
             <input id="ws-name" name="name" type="text" required /></div>
           <div class="field"><label for="ws-purpose">Purpose</label>
@@ -1740,6 +1784,7 @@ async function renderWorkspaces(view) {
             <div class="field"><button type="submit" class="btn btn-primary">Save name</button></div>
           </div>
         </form>`;
+      $('#ws-rename-name').focus();
       onSubmit($('#ws-rename-form'), async () => {
         const values = formValues($('#ws-rename-form'));
         await mutate('PATCH', `/admin/v1/workspaces/${encodeURIComponent(ws.id)}`, { name: values.name }, 'Workspace renamed');
@@ -1991,6 +2036,7 @@ async function renderSpend(view) {
             <div class="field"><button type="submit" class="btn btn-primary">Save budget</button></div>
           </div>
         </form>`;
+      $('#budget-edit-limit').focus();
       onSubmit($('#budget-edit-form'), async () => {
         const values = formValues($('#budget-edit-form'));
         const body = {
@@ -2584,6 +2630,17 @@ async function renderAdminKeys(view) {
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 function bindDialogs() {
+  // The hash is the router, so the skip link must move focus without changing it.
+  $('.skip-link').addEventListener('click', (event) => {
+    event.preventDefault();
+    $('#main-content').focus();
+  });
+  // A dialog cannot return focus to a control that was re-rendered while it was open.
+  $$('dialog').forEach((dialog) => {
+    dialog.addEventListener('close', () => {
+      if (document.activeElement === document.body) restoreFocus(state.returnFocus);
+    });
+  });
   const copyButton = $('#secret-copy');
   if (copyButton) {
     copyButton.addEventListener('click', async () => {
@@ -2591,9 +2648,10 @@ function bindDialogs() {
       input.select();
       try {
         await navigator.clipboard.writeText(input.value);
-        toast('Secret copied to clipboard', 'success');
+        // Toasts are inert behind a modal dialog, so report the result inside it.
+        $('#secret-status').textContent = 'Secret copied to clipboard';
       } catch {
-        toast('Select the secret and copy it manually', 'error');
+        $('#secret-status').textContent = 'Select the secret and copy it manually';
       }
     });
   }
