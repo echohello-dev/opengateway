@@ -11,7 +11,8 @@ can be set to 0 by in-process tests.
 
 For SDK tests, unary requests that declare ``tools`` return a deterministic
 tool call until a ``tool`` result message is present (then return
-``tool:<content>``), and requests asking for structured output return a small
+``tool:<content>``), streaming requests that declare ``tools`` stream the
+same call as argument fragments, and requests asking for structured output return a small
 JSON object. Default text and streaming behaviour are unchanged.
 """
 
@@ -127,7 +128,22 @@ class Handler(BaseHTTPRequestHandler):
             return f"{len(payload):x}\r\n".encode() + payload + b"\r\n"
 
         fail_mid_stream = "midstream-fail" in str(body.get("model", ""))
-        for token in TOKENS:
+        deltas: list[dict[str, object]] = [{"content": token} for token in TOKENS]
+        finish_reason = None
+        if body.get("tools") and not any(
+            m.get("role") == "tool" for m in body.get("messages") or []
+        ):
+            name = body["tools"][0]["function"]["name"]
+            first = {
+                "index": 0,
+                "id": "call_mock_1",
+                "type": "function",
+                "function": {"name": name, "arguments": '{"city":'},
+            }
+            rest = {"index": 0, "function": {"arguments": ' "Sydney"}'}}
+            deltas = [{"tool_calls": [first]}, {"tool_calls": [rest]}]
+            finish_reason = "tool_calls"
+        for index, delta in enumerate(deltas):
             chunk = {
                 "id": "chatcmpl-mock",
                 "object": "chat.completion.chunk",
@@ -136,8 +152,8 @@ class Handler(BaseHTTPRequestHandler):
                 "choices": [
                     {
                         "index": 0,
-                        "delta": {"content": token},
-                        "finish_reason": None,
+                        "delta": delta,
+                        "finish_reason": finish_reason if index == len(deltas) - 1 else None,
                     }
                 ],
             }
