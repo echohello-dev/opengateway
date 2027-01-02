@@ -20,7 +20,7 @@ Migration modes in the chart:
 | `migrations.mode` | Behavior | Recommended for |
 |---|---|---|
 | `manual` (default) | No Helm hook. Operator runs `migrate`; pods run `check`. | Multi-replica upgrades, production |
-| `hook` | Helm pre-install/pre-upgrade Job runs `migrate`; pods run `check`. | Single-replica installs, local clusters |
+| `hook` | The chart runs one `migrate` Job per release revision alongside the other resources; pods wait on `check`. | Single-replica installs, local clusters |
 
 ## Single-replica upgrade
 
@@ -31,6 +31,7 @@ NAMESPACE=opengateway RELEASE=og BACKUP_DIR=./backup-pre-upgrade scripts/backup.
 # 2. Apply migrations (hook mode does this automatically on helm upgrade)
 #    manual mode: run a one-off Job using the new image
 kubectl -n opengateway run og-migrate --rm -it --restart=Never \
+  --labels=app.kubernetes.io/name=opengateway,app.kubernetes.io/instance=og,app.kubernetes.io/component=migrate \
   --image=<new-image> --env=DATABASE_URL=... -- \
   python -m opengateway.migrate migrate
 #    or apply the rendered chart Job from the target release values.
@@ -68,6 +69,13 @@ metadata:
 spec:
   backoffLimit: 3
   template:
+    metadata:
+      labels:
+        # Required: the bundled Postgres NetworkPolicy only admits the
+        # gateway and migrate components of this release.
+        app.kubernetes.io/name: opengateway
+        app.kubernetes.io/instance: og
+        app.kubernetes.io/component: migrate
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -118,7 +126,7 @@ spec:
 | New pods stuck in `Init:0/1` (`schema check failed`) | `kubectl logs <pod> -c migrate-check`; run `migrate` with the intended image; if the schema is ahead of the binary, roll back the image or apply the matching migration. |
 | New pods CrashLoop after migration | `kubectl rollout undo deploy/<fullname>` / `helm rollback <release> <revision>` only if the schema is backward compatible. Additive migrations allow old binary to run. If not compatible, restore the pre-upgrade backup (see backup-restore.md) before rolling back. |
 | Bad config values (public URL validation, KMS key) | `helm rollback` restores the previous rendered manifests; chart validation fails closed at template time before cluster mutation. |
-| Helm release stuck `pending-upgrade` after interrupted hook | Inspect `helm history`; if no resources changed, `helm rollback` or delete the stuck hook Job (`kubectl delete job -l app.kubernetes.io/instance=<release>`) and retry `helm upgrade --atomic` (or rollback). |
+| Helm release stuck `pending-upgrade` after an interrupted upgrade | Inspect `helm history`; if no resources changed, `helm rollback` or delete the stuck migration Job (`kubectl delete job -l app.kubernetes.io/instance=<release>`) and retry `helm upgrade --atomic` (or rollback). |
 | Image pull or readiness failure | Check `kubectl describe pod`; roll back with `helm rollback` while keeping data intact. |
 
 Backup restoration is the recovery path of last resort; always take a

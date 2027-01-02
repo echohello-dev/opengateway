@@ -46,7 +46,8 @@ postgres:
 redis:
   enabled: true
   persistence:
-    enabled: false
+    # Needed to rehearse restore.sh, which restores Redis into a PVC.
+    enabled: true
 
 ingress:
   enabled: false

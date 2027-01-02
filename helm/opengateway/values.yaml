@@ -183,9 +183,10 @@ credentialKek:
 # Database migration posture. "manual" is recommended for multi-replica:
 # run `python -m opengateway.migrate migrate` (or the rendered Job) before
 # upgrading the Deployment; every gateway pod then runs
-# `python -m opengateway.migrate check` in an initContainer. "hook" runs
-# migrations as a Helm pre-install/pre-upgrade hook Job. Single-replica
-# installs may use "hook"; see docs/operations/migrations.md.
+# `python -m opengateway.migrate check` in an initContainer. "hook" (not a
+# Helm hook, despite the name) has the chart create one migration Job per
+# release revision, and pods wait for it. Single-replica installs may use
+# "hook"; see docs/operations/migrations.md.
 migrations:
   mode: manual
   backoffLimit: 6

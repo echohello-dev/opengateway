@@ -337,6 +337,11 @@ wait_for_redis_pods_gone() {
   done
 }
 
+redis_security_field() {
+  kubectl -n "$NAMESPACE" get deploy "$REDIS_DEPLOY" \
+    -o jsonpath="{.spec.template.spec.securityContext.$1}"
+}
+
 verify_redis_loaded() {
   local pod="$1"
   local expected="$2"
@@ -368,6 +373,12 @@ restore_redis_k8s_offline() {
   kubectl -n "$NAMESPACE" scale deploy "$REDIS_DEPLOY" --replicas=0 >/dev/null
   wait_for_redis_pods_gone
 
+  # Run as the Redis Deployment's user so the Job can replace Redis-owned files.
+  local redis_uid redis_gid redis_fsgroup
+  redis_uid="$(redis_security_field runAsUser)"
+  redis_gid="$(redis_security_field runAsGroup)"
+  redis_fsgroup="$(redis_security_field fsGroup)"
+
   kubectl -n "$NAMESPACE" delete job "$job" --ignore-not-found --wait=true >/dev/null
   log "creating temporary Redis restore Job $job on PVC $REDIS_PVC"
   cat <<EOF | kubectl apply -f - >/dev/null
@@ -385,9 +396,9 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
+        runAsUser: ${redis_uid:-999}
+        runAsGroup: ${redis_gid:-999}
+        fsGroup: ${redis_fsgroup:-999}
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: restore

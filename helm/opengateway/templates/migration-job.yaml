@@ -1,14 +1,14 @@
+{{- /* Not a Helm hook: a pre-install hook runs before the ServiceAccount, ConfigMap,
+     Secret and bundled Postgres exist, and a post-install hook deadlocks with --wait.
+     Gateway pods wait on the `migrate check` initContainer instead. */ -}}
 {{- if and (eq (include "opengateway.databaseEnabled" .) "true") (eq .Values.migrations.mode "hook") }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "opengateway.fullname" . }}-migrate
+  # One Job per release revision, because a Job's pod template is immutable.
+  name: {{ include "opengateway.fullname" . | trunc 48 | trimSuffix "-" }}-migrate-{{ .Release.Revision }}
   labels:
     {{- include "opengateway.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
-  annotations:
-    helm.sh/hook: pre-install,pre-upgrade
-    helm.sh/hook-weight: "-5"
-    helm.sh/hook-delete-policy: before-hook-creation
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
   ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}

@@ -5,8 +5,20 @@ targets Kubernetes 1.25+.
 
 ## Local cluster smoke test (kind / k3s)
 
+`scripts/kind-smoke.sh` runs the whole rehearsal on a throwaway kind
+cluster that it creates and deletes: install, `helm test`, upgrade,
+backup and restore into a clean namespace. CI runs it for chart, script
+and gateway changes. Build the image first, then run the script:
+
 ```bash
-docker build -t opengateway:mojo .
+docker build --platform linux/amd64 --provenance=false -t opengateway:mojo .
+scripts/kind-smoke.sh
+```
+
+To do it by hand:
+
+```bash
+docker build --platform linux/amd64 --provenance=false -t opengateway:mojo .
 kind create cluster --name opengateway
 kind load docker-image opengateway:mojo --name opengateway
 
@@ -18,8 +30,18 @@ kubectl -n opengateway get pods,jobs,pvc,networkpolicy
 helm test og -n opengateway
 ```
 
-`values-kind.yaml` uses one replica, bundled Postgres and Redis without
-persistence, a hook migration Job, an `ReadWriteOnce` KEK PVC and
+On an arm64 host (Apple Silicon), `kind load` reports success but imports
+nothing for the amd64 image. Import it into the node instead:
+
+```bash
+docker save --platform linux/amd64 opengateway:mojo |
+  docker exec -i opengateway-control-plane \
+    ctr -n k8s.io images import --platform linux/amd64 -
+```
+
+`values-kind.yaml` uses one replica, bundled Postgres (no persistence) and
+Redis (persistent, so restore can be rehearsed), a chart-run migration
+Job, a `ReadWriteOnce` KEK PVC and
 `http://localhost:8080` (explicitly allowed for local smoke tests). It
 creates dev-only secrets. With port-forward
 (`kubectl -n opengateway port-forward svc/og-opengateway 8080:8080`) you
@@ -77,8 +99,11 @@ upgrading the Deployment; every pod runs
 `python -m opengateway.migrate check` in an initContainer. See
 [migrations.md](migrations.md).
 
-`migrations.mode=hook` runs the migration Job as a Helm pre-install and
-pre-upgrade hook. Suitable for single-replica or early installs; for
+`migrations.mode=hook` renders one migration Job per release revision,
+created with the other resources; gateway pods wait in the `check`
+initContainer until it finishes. It is not a Helm hook, because a
+pre-install hook would run before the ServiceAccount, ConfigMap, Secret
+and bundled Postgres exist. Suitable for single-replica or early installs; for
 multi-replica upgrades use `manual` so old replicas drain before the
 schema changes.
 

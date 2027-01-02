@@ -25,7 +25,7 @@ Next steps:
      with the same DATABASE_URL as the release. See docs/operations/migrations.md.
      Gateway pods run the read-only schema `check` initContainer before starting.
 {{- else if eq .Values.migrations.mode "hook" }}
-1. Migrations ran as a pre-install/pre-upgrade Helm hook Job.
+1. Migrations run in Job {{ include "opengateway.fullname" . | trunc 48 | trimSuffix "-" }}-migrate-{{ .Release.Revision }}; gateway pods wait for it before starting.
 {{- end }}
 2. Check rollout:
      kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "opengateway.fullname" . }}

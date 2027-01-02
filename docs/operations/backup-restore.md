@@ -163,9 +163,14 @@ touches schema or storage:
 
 ### File-KEK rehearsal
 
+`scripts/kind-smoke.sh` runs this rehearsal end to end on a throwaway
+kind cluster. By hand:
+
 1. On a seeded dev release, create a virtual key row with a known
    `budget_used` and `max_budget` (or use existing data), and generate
-   the KEK file in its PVC.
+   the KEK file in its PVC (see [secrets.md](secrets.md)). `backup.sh`
+   fails in file mode until that file exists. Bundled Redis needs
+   `redis.persistence.enabled=true` on the restore target.
 2. `KEK_MODE=file scripts/backup.sh` and inspect the directory
    (`postgres.sql`, `redis-data.tar`, `secrets.json`, `credential-kek`,
    `backup.json`, `verify.json`, `redis-verify.json`).

@@ -48,13 +48,24 @@ gateway Secret, or in the backup directory unencrypted.
 - Mounted read-only at `credentialKek.mountPath` (default
   `/etc/opengateway/kek`); the chart sets
   `CREDENTIAL_KEK_FILE=/etc/opengateway/kek/credential-kek`.
-- Provision the file before relying on it (or restore from backup):
+- Provision the file before relying on it (or restore from backup). The
+  gateway mounts the claim read-only, so write it from a one-off pod. This
+  keeps an existing file:
 
 ```bash
-kubectl -n opengateway run kek-init --rm -it --restart=Never \
-  --image=busybox:1.36 \
-  --overrides='{"spec":{"securityContext":{"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000},"volumes":[{"name":"kek","persistentVolumeClaim":{"claimName":"og-opengateway-kek"}}]}}' \
-  -- sh -c 'head -c 32 /dev/urandom | base64 > /tmp/kek && mkdir -p /etc/opengateway/kek && cp /tmp/kek /etc/opengateway/kek/credential-kek && chmod 600 /etc/opengateway/kek/credential-kek'
+kubectl -n opengateway run kek-init --rm -i --restart=Never --image=busybox:1.36 --overrides='{
+  "spec": {
+    "automountServiceAccountToken": false,
+    "securityContext": {"runAsNonRoot": true, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000},
+    "containers": [{
+      "name": "kek-init",
+      "image": "busybox:1.36",
+      "command": ["sh", "-c", "umask 077; test -e /kek/credential-kek || head -c 32 /dev/urandom | base64 > /kek/credential-kek"],
+      "volumeMounts": [{"name": "kek", "mountPath": "/kek"}]
+    }],
+    "volumes": [{"name": "kek", "persistentVolumeClaim": {"claimName": "og-opengateway-kek"}}]
+  }
+}'
 ```
 
 (Adjust claim name to `<fullname>-kek`; the PVC has
