@@ -346,7 +346,11 @@ def _parse_tools(raw_tools: Any) -> list[dict[str, Any]]:
                 name = decl.get("name")
                 if not isinstance(name, str) or not name:
                     raise error_param("function declaration needs a name", "tools")
-                parameters = decl.get("parametersJsonSchema", decl.get("parameters"))
+                # google-genai sends the JSON Schema field in snake_case, and its
+                # ``parameters`` form spells types in upper case ("OBJECT").
+                parameters = decl.get("parametersJsonSchema", decl.get("parameters_json_schema"))
+                if parameters is None:
+                    parameters = _normalize_schema(decl.get("parameters"))
                 if parameters is None:
                     parameters = {"type": "object", "properties": {}}
                 if not isinstance(parameters, dict):
@@ -505,9 +509,12 @@ def _normalize_schema(value: Any) -> Any:
         return value
     result: dict[str, Any] = {}
     for key, item in value.items():
-        if key in {"propertyOrdering", "title", "default"}:
+        if key in {"propertyOrdering", "property_ordering", "title", "default"}:
             continue
-        if key == "type" and isinstance(item, str):
+        if key in {"properties", "$defs", "definitions"} and isinstance(item, dict):
+            # These keys are caller-chosen names, not schema keywords.
+            result[key] = {name: _normalize_schema(sub) for name, sub in item.items()}
+        elif key == "type" and isinstance(item, str):
             result[key] = item.lower()
         else:
             result[key] = _normalize_schema(item)
