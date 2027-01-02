@@ -17,6 +17,7 @@ tests monkeypatch it with an in-memory fake.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Protocol
@@ -117,6 +118,11 @@ class VirtualKeyStore(Protocol):
         ...
 
 
+def _string_list(value: str | None) -> list[str] | None:
+    """Decode a JSONB column, which asyncpg returns as JSON text."""
+    return None if value is None else json.loads(value)
+
+
 class PostgresVirtualKeyStore:
     """asyncpg-backed store. One connection per lookup (see module docstring)."""
 
@@ -141,7 +147,7 @@ class PostgresVirtualKeyStore:
             key_id=row["key_id"],
             name=row["name"],
             is_admin=row["is_admin"],
-            models=list(row["models"]) if row["models"] is not None else None,
+            models=_string_list(row["models"]),
             max_budget=row["max_budget"],
             budget_used=row["budget_used"],
             max_cost_usd=row["max_cost_usd"],
@@ -151,7 +157,7 @@ class PostgresVirtualKeyStore:
             org_id=row["org_id"],
             workspace_id=row["workspace_id"],
             user_id=row["user_id"],
-            groups=list(row["groups"]) if row["groups"] is not None else None,
+            groups=_string_list(row["groups"]),
             role=row["role"],
         )
 
